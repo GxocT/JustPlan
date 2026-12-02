@@ -1,0 +1,29 @@
+# OpenSpec artifacts
+openspec/
+
+# Agent files and folders
+IDEA.md
+.agents/
+.claude/
+.cursor/
+.cursorrules
+.codex/
+.opencode/
+opencode.json
+opencode.jsonc
+AGENTS.md
+CLAUDE.md
+.aider*
+.windsurfrules
+
+# Build artifacts (Tauri / Vite)
+node_modules/
+dist/
+src-tauri/target/
+
+# Runtime data (portable DB and WAL sidecars)
+/data/
+
+# Windows junk
+Thumbs.db
+desktop.ini
