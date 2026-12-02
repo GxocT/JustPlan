@@ -1,6 +1,9 @@
 # OpenSpec artifacts
 openspec/
 
+# Private project config - never commit
+opencode.json
+
 # Agent files and folders
 IDEA.md
 .agents/
