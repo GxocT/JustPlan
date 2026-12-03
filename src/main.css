@@ -1,0 +1,83 @@
+@import "tailwindcss";
+
+/* Class-based dark variant: the `dark` class on <html> drives the theme,
+   not prefers-color-scheme (the app persists an explicit choice). */
+@custom-variant dark (&:where(.dark, .dark *));
+
+/* Semantic theme tokens + the 12-entry chip palette. light-dark() resolves
+   against the element's `color-scheme`, which the `.dark` class flips. */
+@theme {
+  --color-surface: light-dark(#f4f5f8, #15171c);
+  --color-raised: light-dark(#ffffff, #20232a);
+  --color-sunken: light-dark(#eceef2, #1a1d23);
+  --color-input: light-dark(#ffffff, #272a32);
+  --color-line: light-dark(#d7dae1, #3a3f49);
+  --color-ink: light-dark(#1b1d22, #e9ebef);
+  --color-muted: light-dark(#666b74, #9aa1ac);
+  --color-accent: light-dark(#3b66c4, #82a7ef);
+  --color-danger: light-dark(#b3261e, #ef7167);
+
+  --color-chip-0: light-dark(#f8d3d7, #5b2a35);
+  --color-chip-1: light-dark(#f7e1c2, #57452a);
+  --color-chip-2: light-dark(#d2ecca, #31492f);
+  --color-chip-3: light-dark(#cbe2f6, #26405c);
+  --color-chip-4: light-dark(#e0d3f3, #403458);
+  --color-chip-5: light-dark(#c9ebe3, #244944);
+  --color-chip-6: light-dark(#f6d2e9, #57294a);
+  --color-chip-7: light-dark(#e2efc3, #414c27);
+  --color-chip-8: light-dark(#ced7f3, #2c3459);
+  --color-chip-9: light-dark(#f8dbc0, #593c25);
+  --color-chip-10: light-dark(#c9e8f1, #22454f);
+  --color-chip-11: light-dark(#dce1e9, #38414c);
+}
+
+:root {
+  color-scheme: light;
+}
+.dark {
+  color-scheme: dark;
+}
+
+html,
+body,
+#root {
+  block-size: 100%;
+}
+
+body {
+  margin: 0;
+  background: var(--color-surface);
+  color: var(--color-ink);
+  font-family: system-ui, sans-serif;
+}
+
+/* Native modal dialogs: keep scrolling from chaining to the page behind. */
+dialog:modal {
+  overscroll-behavior: contain;
+}
+dialog::backdrop {
+  overflow: hidden;
+  overscroll-behavior: contain;
+}
+
+/* Rail chip list: centering is done by the list's flex `items-center` — no
+   gutter reservation or inline padding: a thin scrollbar (~11px, only when
+   shown) leaves the 44px chips room in the 64px rail, so scrolling can never
+   squeeze the list into a horizontal overflow at any rail width. */
+.chip-list {
+  scrollbar-width: thin;
+}
+
+/* Project chip context menu: anchored at the cursor, flipped when it would
+   overflow the window. */
+.chip-anchor {
+  position: fixed;
+  inline-size: 0;
+  block-size: 0;
+}
+.chip-menu {
+  margin: 0;
+  inset: auto;
+  position-area: block-end span-inline-end;
+  position-try: flip-inline, flip-block, flip-start;
+}
