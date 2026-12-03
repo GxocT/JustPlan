@@ -76,6 +76,15 @@ function validateTitle(title: string): string {
   return trimmed;
 }
 
+// Port of tasks.rs::validate_description.
+function validateDescription(description: string): string {
+  const trimmed = description.trim();
+  if (trimmed === "") {
+    throw new Error("task description must not be empty");
+  }
+  return trimmed;
+}
+
 function validateStatus(status: TaskStatus): void {
   if (!STATUSES.includes(status)) {
     throw new Error(`unknown status ${JSON.stringify(status)}`);
@@ -129,16 +138,22 @@ export function deleteProject(id: number): void {
   tasks = tasks.filter((t) => t.projectId !== id);
 }
 
-export function addTask(projectId: number, status: TaskStatus, title: string): TaskDto {
+export function addTask(
+  projectId: number,
+  status: TaskStatus,
+  title: string,
+  description: string,
+): TaskDto {
   validateStatus(status);
   const trimmed = validateTitle(title);
+  const desc = validateDescription(description);
   const column = orderedColumn(projectId, status);
   const position = column.length === 0 ? 0 : column.at(-1)!.position + 1;
   const task: TaskRow = {
     id: nextTaskId++,
     projectId,
     title: trimmed,
-    description: null,
+    description: desc,
     status,
     position,
   };
@@ -146,10 +161,9 @@ export function addTask(projectId: number, status: TaskStatus, title: string): T
   return taskRowCopy(task);
 }
 
-export function updateTask(id: number, title: string, description: string | null): TaskDto {
+export function updateTask(id: number, title: string, description: string): TaskDto {
   const trimmed = validateTitle(title);
-  // An empty description is stored as none, matching tasks.rs.
-  const desc = description === null ? null : (description.trim() === "" ? null : description.trim());
+  const desc = validateDescription(description);
   const task = tasks.find((t) => t.id === id);
   if (!task) throw new Error(`task ${id} not found`);
   task.title = trimmed;

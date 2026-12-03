@@ -34,11 +34,11 @@ export const api = {
     hasTauriIpc
       ? invoke<void>("delete_project", { id })
       : (mock(m => m.deleteProject(id)) as Promise<void>),
-  addTask: (projectId: number, status: TaskStatus, title: string) =>
+  addTask: (projectId: number, status: TaskStatus, title: string, description: string) =>
     hasTauriIpc
-      ? invoke<TaskDto>("add_task", { projectId, status, title })
-      : (mock(m => m.addTask(projectId, status, title)) as Promise<TaskDto>),
-  updateTask: (id: number, title: string, description: string | null) =>
+      ? invoke<TaskDto>("add_task", { projectId, status, title, description })
+      : (mock(m => m.addTask(projectId, status, title, description)) as Promise<TaskDto>),
+  updateTask: (id: number, title: string, description: string) =>
     hasTauriIpc
       ? invoke<TaskDto>("update_task", { id, title, description })
       : (mock(m => m.updateTask(id, title, description)) as Promise<TaskDto>),

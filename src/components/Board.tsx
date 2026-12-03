@@ -1,4 +1,4 @@
-import { useState, useRef } from "react";
+import { useRef } from "react";
 import {
   DndContext,
   PointerSensor,
@@ -38,7 +38,7 @@ function columnTasks(board: BoardDto, status: TaskStatus): TaskDto[] {
 
 interface BoardProps {
   board: BoardDto;
-  onQuickAdd(status: TaskStatus, title: string): void;
+  onAddTask(): void;
   onOpenTask(taskId: number): void;
   onMove(taskId: number, targetStatus: TaskStatus, targetIndex: number): void;
 }
@@ -53,7 +53,7 @@ const collisionDetection: CollisionDetection = (args) => {
   return pointerWithin(args);
 };
 
-export function Board({ board, onQuickAdd, onOpenTask, onMove }: BoardProps) {
+export function Board({ board, onAddTask, onOpenTask, onMove }: BoardProps) {
   const sensors = useSensors(
     useSensor(PointerSensor, { activationConstraint: { distance: 6 } }),
   );
@@ -135,7 +135,8 @@ export function Board({ board, onQuickAdd, onOpenTask, onMove }: BoardProps) {
             status={status}
             label={t(labelKey)}
             tasks={columnTasks(board, status)}
-            onQuickAdd={(title) => onQuickAdd(status, title)}
+            canAdd={status === "backlog"}
+            onAddTask={onAddTask}
             onOpenTask={guardedOpen}
           />
         ))}
@@ -148,49 +149,29 @@ interface ColumnProps {
   status: TaskStatus;
   label: string;
   tasks: TaskDto[];
-  onQuickAdd(title: string): void;
+  canAdd: boolean;
+  onAddTask(): void;
   onOpenTask(taskId: number): void;
 }
 
-function BoardColumn({ status, label, tasks, onQuickAdd, onOpenTask }: ColumnProps) {
-  const [adding, setAdding] = useState(false);
-  const [title, setTitle] = useState("");
+function BoardColumn({ status, label, tasks, canAdd, onAddTask, onOpenTask }: ColumnProps) {
   const { setNodeRef, isOver } = useDroppable({ id: `column:${status}` });
-
-  function submit(e: React.FormEvent) {
-    e.preventDefault();
-    const trimmed = title.trim();
-    if (trimmed === "") return; // an empty title creates nothing
-    onQuickAdd(trimmed);
-    setTitle("");
-  }
 
   return (
     <div className="flex min-h-0 min-w-0 flex-col rounded-xl bg-sunken p-2">
       <header className="flex items-center justify-between px-1 pb-2">
         <h2 className="text-sm font-semibold text-muted">{label}</h2>
-        <button
-          type="button"
-          aria-label={t("column.addTask")}
-          onClick={() => setAdding(true)}
-          className="grid size-7 place-items-center rounded-lg text-muted hover:bg-raised hover:text-ink"
-        >
-          <PlusIcon className="size-3.5" />
-        </button>
+        {canAdd && (
+          <button
+            type="button"
+            aria-label={t("column.addTask")}
+            onClick={onAddTask}
+            className="grid size-7 place-items-center rounded-lg text-muted hover:bg-raised hover:text-ink"
+          >
+            <PlusIcon className="size-3.5" />
+          </button>
+        )}
       </header>
-      {adding && (
-        <form onSubmit={submit} className="mb-2">
-          <input
-            autoFocus
-            value={title}
-            onChange={(e) => setTitle(e.target.value)}
-            onKeyDown={(e) => e.key === "Escape" && setAdding(false)}
-            onBlur={() => setAdding(false)}
-            placeholder={t("column.quickAdd.placeholder")}
-            className="w-full rounded-lg border border-line bg-input px-2 py-1.5 text-sm text-ink"
-          />
-        </form>
-      )}
       <SortableContext items={tasks.map((task) => task.id)} strategy={verticalListSortingStrategy}>
         <div
           ref={setNodeRef}

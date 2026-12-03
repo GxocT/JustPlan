@@ -3,7 +3,7 @@ import { api, SETTINGS_KEYS } from "./api";
 import { Board } from "./components/Board";
 import { ConfirmDialog, NameDialog } from "./components/Dialogs";
 import { Rail } from "./components/Rail";
-import { TaskDetail } from "./components/TaskDetail";
+import { TaskDetail, type DetailState } from "./components/TaskDetail";
 import { WeekStrip } from "./components/WeekStrip";
 import { t } from "./i18n";
 import type { BoardDto, ProjectDto, TaskDto, TaskStatus, WeekViewDto } from "./types";
@@ -28,7 +28,7 @@ export default function App() {
   const [weekCollapsed, setWeekCollapsed] = useState(false);
   const [theme, setTheme] = useState<Theme>("light");
   const themeExplicit = useRef(false);
-  const [detailTask, setDetailTask] = useState<TaskDto | null>(null);
+  const [detail, setDetail] = useState<DetailState | null>(null);
   const [nameDialog, setNameDialog] = useState<NameDialogState | null>(null);
   const [confirmProjectId, setConfirmProjectId] = useState<number | null>(null);
 
@@ -146,11 +146,18 @@ export default function App() {
     refreshWeek();
   }
 
-  async function quickAdd(status: TaskStatus, title: string) {
-    if (activeProjectId === null) return;
-    await api.addTask(activeProjectId, status, title);
-    refreshBoard();
-    refreshWeek();
+  async function createTask(title: string, description: string): Promise<boolean> {
+    if (activeProjectId === null) return false;
+    try {
+      // New work always enters through Backlog.
+      await api.addTask(activeProjectId, "backlog", title, description);
+      refreshBoard();
+      refreshWeek();
+      return true;
+    } catch (error) {
+      console.error("task creation rejected", error);
+      return false;
+    }
   }
 
   async function moveTask(taskId: number, targetStatus: TaskStatus, targetIndex: number) {
@@ -162,33 +169,39 @@ export default function App() {
   function openTaskFromBoard(taskId: number) {
     if (!board) return;
     const task = allTasks(board).find((x) => x.id === taskId);
-    if (task) setDetailTask(task);
+    if (task) setDetail({ mode: "edit", task });
   }
 
   async function openTaskFromStrip(taskId: number, projectId: number) {
     const boardOfTask = await api.getBoard(projectId);
     const task = allTasks(boardOfTask).find((x) => x.id === taskId);
-    if (task) setDetailTask(task);
+    if (task) setDetail({ mode: "edit", task });
   }
 
-  async function saveDetail(title: string, description: string | null): Promise<boolean> {
-    if (!detailTask) return false;
+  // A successful save closes the card; a rejected one leaves it open.
+  async function saveDetail(title: string, description: string): Promise<boolean> {
+    if (!detail) return false;
+    if (detail.mode === "create") {
+      const ok = await createTask(title, description);
+      if (ok) setDetail(null);
+      return ok;
+    }
     try {
-      const updated = await api.updateTask(detailTask.id, title, description);
-      setDetailTask(updated);
+      await api.updateTask(detail.task.id, title, description);
       refreshBoard();
       refreshWeek();
+      setDetail(null);
       return true;
     } catch (error) {
-      console.error("task update rejected", error);
+      console.error("task save rejected", error);
       return false;
     }
   }
 
   function deleteDetailTask() {
-    if (!detailTask) return;
-    void api.deleteTask(detailTask.id);
-    setDetailTask(null);
+    if (detail?.mode !== "edit") return;
+    void api.deleteTask(detail.task.id);
+    setDetail(null);
     refreshBoard();
     refreshWeek();
   }
@@ -221,7 +234,7 @@ export default function App() {
         {board ? (
           <Board
             board={board}
-            onQuickAdd={quickAdd}
+            onAddTask={() => setDetail({ mode: "create" })}
             onOpenTask={openTaskFromBoard}
             onMove={moveTask}
           />
@@ -248,10 +261,11 @@ export default function App() {
           onConfirm={() => void confirmDeleteProject(confirmProjectId)}
         />
       )}
-      {detailTask && (
+      {detail && (
         <TaskDetail
-          task={detailTask}
-          onClose={() => setDetailTask(null)}
+          key={detail.mode === "edit" ? detail.task.id : "create"}
+          detail={detail}
+          onClose={() => setDetail(null)}
           onSave={saveDetail}
           onDelete={deleteDetailTask}
         />
