@@ -1,6 +1,7 @@
-import { useState, useRef } from "react";
+import { useRef, useState } from "react";
 import {
   DndContext,
+  DragOverlay,
   PointerSensor,
   useDroppable,
   useSensor,
@@ -8,6 +9,7 @@ import {
   pointerWithin,
   type CollisionDetection,
   type DragEndEvent,
+  type DragStartEvent,
 } from "@dnd-kit/core";
 import { SortableContext, useSortable, verticalListSortingStrategy } from "@dnd-kit/sortable";
 import { CSS } from "@dnd-kit/utilities";
@@ -38,7 +40,7 @@ function columnTasks(board: BoardDto, status: TaskStatus): TaskDto[] {
 
 interface BoardProps {
   board: BoardDto;
-  onQuickAdd(status: TaskStatus, title: string): void;
+  onAddTask(): void;
   onOpenTask(taskId: number): void;
   onMove(taskId: number, targetStatus: TaskStatus, targetIndex: number): void;
 }
@@ -53,7 +55,7 @@ const collisionDetection: CollisionDetection = (args) => {
   return pointerWithin(args);
 };
 
-export function Board({ board, onQuickAdd, onOpenTask, onMove }: BoardProps) {
+export function Board({ board, onAddTask, onOpenTask, onMove }: BoardProps) {
   const sensors = useSensors(
     useSensor(PointerSensor, { activationConstraint: { distance: 6 } }),
   );
@@ -62,6 +64,13 @@ export function Board({ board, onQuickAdd, onOpenTask, onMove }: BoardProps) {
   // The dragged card's own rect collides with itself in multi-container mode,
   // so remember the last real target seen during the drag.
   const lastOverRef = useRef<string | number | null>(null);
+  // The card whose preview the DragOverlay follows; purely visual, never a
+  // droppable target, so collision detection is unaffected.
+  const [activeTask, setActiveTask] = useState<TaskDto | null>(null);
+  // The optimistically-moved card renders invisible while the preview flies to
+  // its slot, so only one copy is visible mid-flight. The node must stay in the
+  // DOM: dnd-kit measures its rect as the drop animation's landing point.
+  const [landingId, setLandingId] = useState<number | null>(null);
 
   function guardedOpen(taskId: number) {
     if (suppressClick.current) {
@@ -71,7 +80,20 @@ export function Board({ board, onQuickAdd, onOpenTask, onMove }: BoardProps) {
     onOpenTask(taskId);
   }
 
+  function handleDragStart(e: DragStartEvent) {
+    suppressClick.current = true;
+    const id = Number(e.active.id);
+    const task = COLUMNS.flatMap((c) => columnTasks(board, c.status)).find((x) => x.id === id);
+    setActiveTask(task ?? null);
+  }
+
   function handleDragEnd(e: DragEndEvent) {
+    // The overlay is deliberately NOT cleared here: it stays mounted until the
+    // drop animation ends (DragOverlay dropAnimation.sideEffects cleanup below),
+    // so the preview flies from the release point into the landing slot. The
+    // local board changes in the same frame (App.moveTask is optimistic), so the
+    // landing slot is the card's real new position; the card sitting in it is
+    // held invisible (landingId) until the preview lands.
     // A drag that ends under the pointer may still produce one click on a card;
     // let that click pass through guardedOpen, then restore normal clicks.
     setTimeout(() => {
@@ -111,6 +133,9 @@ export function Board({ board, onQuickAdd, onOpenTask, onMove }: BoardProps) {
       const current = columnTasks(board, targetStatus).findIndex((x) => x.id === activeId);
       if (current === targetIndex) return;
     }
+    // The board moves in this same frame, so hide the card the preview is
+    // flying to until the animation cleanup reveals it.
+    setLandingId(activeId);
     onMove(activeId, targetStatus, targetIndex);
   }
 
@@ -118,15 +143,15 @@ export function Board({ board, onQuickAdd, onOpenTask, onMove }: BoardProps) {
     <DndContext
       sensors={sensors}
       collisionDetection={collisionDetection}
-      onDragStart={() => {
-        suppressClick.current = true;
-      }}
+      onDragStart={handleDragStart}
       onDragOver={(e) => {
         if (e.over && e.over.id !== e.active.id) lastOverRef.current = e.over.id;
       }}
       onDragEnd={handleDragEnd}
       onDragCancel={() => {
         suppressClick.current = false;
+        setActiveTask(null);
+        setLandingId(null);
       }}    >
       <div className="grid min-h-0 flex-1 grid-cols-4 gap-3 p-3">
         {COLUMNS.map(({ status, labelKey }) => (
@@ -135,11 +160,33 @@ export function Board({ board, onQuickAdd, onOpenTask, onMove }: BoardProps) {
             status={status}
             label={t(labelKey)}
             tasks={columnTasks(board, status)}
-            onQuickAdd={(title) => onQuickAdd(status, title)}
+            canAdd={status === "backlog"}
+            landingId={landingId}
+            onAddTask={onAddTask}
             onOpenTask={guardedOpen}
           />
         ))}
       </div>
+      <DragOverlay
+        // dnd-kit's default drop timing. sideEffects runs at animation start;
+        // the cleanup it returns runs when the animation finishes — that is
+        // where the preview and the invisible landing card are cleared (cancel
+        // clears both immediately).
+        dropAnimation={{
+          duration: 250,
+          easing: "cubic-bezier(0.18, 0.67, 0.6, 1.22)",
+          sideEffects: () => () => {
+            setActiveTask(null);
+            setLandingId(null);
+          },
+        }}
+      >
+        {activeTask && (
+          <div className="rounded-xl border border-line bg-raised p-3 text-sm shadow-xl scale-[1.03]">
+            <TaskCardSurface task={activeTask} />
+          </div>
+        )}
+      </DragOverlay>
     </DndContext>
   );
 }
@@ -148,49 +195,30 @@ interface ColumnProps {
   status: TaskStatus;
   label: string;
   tasks: TaskDto[];
-  onQuickAdd(title: string): void;
+  canAdd: boolean;
+  landingId: number | null;
+  onAddTask(): void;
   onOpenTask(taskId: number): void;
 }
 
-function BoardColumn({ status, label, tasks, onQuickAdd, onOpenTask }: ColumnProps) {
-  const [adding, setAdding] = useState(false);
-  const [title, setTitle] = useState("");
+function BoardColumn({ status, label, tasks, canAdd, landingId, onAddTask, onOpenTask }: ColumnProps) {
   const { setNodeRef, isOver } = useDroppable({ id: `column:${status}` });
-
-  function submit(e: React.FormEvent) {
-    e.preventDefault();
-    const trimmed = title.trim();
-    if (trimmed === "") return; // an empty title creates nothing
-    onQuickAdd(trimmed);
-    setTitle("");
-  }
 
   return (
     <div className="flex min-h-0 min-w-0 flex-col rounded-xl bg-sunken p-2">
       <header className="flex items-center justify-between px-1 pb-2">
         <h2 className="text-sm font-semibold text-muted">{label}</h2>
-        <button
-          type="button"
-          aria-label={t("column.addTask")}
-          onClick={() => setAdding(true)}
-          className="grid size-7 place-items-center rounded-lg text-muted hover:bg-raised hover:text-ink"
-        >
-          <PlusIcon className="size-3.5" />
-        </button>
+        {canAdd && (
+          <button
+            type="button"
+            aria-label={t("column.addTask")}
+            onClick={onAddTask}
+            className="grid size-7 place-items-center rounded-lg text-muted hover:bg-raised hover:text-ink"
+          >
+            <PlusIcon className="size-3.5" />
+          </button>
+        )}
       </header>
-      {adding && (
-        <form onSubmit={submit} className="mb-2">
-          <input
-            autoFocus
-            value={title}
-            onChange={(e) => setTitle(e.target.value)}
-            onKeyDown={(e) => e.key === "Escape" && setAdding(false)}
-            onBlur={() => setAdding(false)}
-            placeholder={t("column.quickAdd.placeholder")}
-            className="w-full rounded-lg border border-line bg-input px-2 py-1.5 text-sm text-ink"
-          />
-        </form>
-      )}
       <SortableContext items={tasks.map((task) => task.id)} strategy={verticalListSortingStrategy}>
         <div
           ref={setNodeRef}
@@ -200,7 +228,12 @@ function BoardColumn({ status, label, tasks, onQuickAdd, onOpenTask }: ColumnPro
           )}
         >
           {tasks.map((task) => (
-            <TaskCard key={task.id} task={task} onOpen={() => onOpenTask(task.id)} />
+            <TaskCard
+              key={task.id}
+              task={task}
+              isLanding={task.id === landingId}
+              onOpen={() => onOpenTask(task.id)}
+            />
           ))}
         </div>
       </SortableContext>
@@ -210,10 +243,22 @@ function BoardColumn({ status, label, tasks, onQuickAdd, onOpenTask }: ColumnPro
 
 interface CardProps {
   task: TaskDto;
+  // Hidden (but still laid out) while the drag preview flies into its slot.
+  isLanding?: boolean;
   onOpen(): void;
 }
 
-function TaskCard({ task, onOpen }: CardProps) {
+// Presentational card body, shared by the sortable card and the drag preview.
+function TaskCardSurface({ task }: { task: TaskDto }) {
+  return (
+    <>
+      <div className="font-medium break-words text-ink">{task.title}</div>
+      {task.description && <div className="mt-1 text-xs break-words text-muted">{task.description}</div>}
+    </>
+  );
+}
+
+function TaskCard({ task, isLanding = false, onOpen }: CardProps) {
   const { attributes, listeners, setNodeRef, transform, transition, isDragging } = useSortable({
     id: task.id,
     data: { status: task.status },
@@ -228,11 +273,13 @@ function TaskCard({ task, onOpen }: CardProps) {
       onClick={onOpen}
       className={cn(
         "cursor-grab touch-none rounded-xl border border-line bg-raised p-3 text-sm active:cursor-grabbing",
-        isDragging && "opacity-60",
+        isDragging && "opacity-40",
+        // Invisible, not removed: dnd-kit still measures this rect as the drop
+        // animation's landing point, but only the preview should be visible.
+        isLanding && "opacity-0",
       )}
     >
-      <div className="font-medium break-words text-ink">{task.title}</div>
-      {task.description && <div className="mt-1 text-xs break-words text-muted">{task.description}</div>}
+      <TaskCardSurface task={task} />
     </article>
   );
 }

@@ -52,7 +52,7 @@ export function Rail({
         <PlusIcon className="size-4" />
       </button>
 
-      <ul className="flex flex-1 flex-col items-center gap-2 overflow-y-auto">
+      <ul className="chip-list flex w-full flex-1 flex-col items-center gap-2 overflow-y-auto">
         {projects.map((project) => (
           <ProjectChip
             key={project.id}
@@ -128,7 +128,9 @@ function ProjectChip({ project, active, onSelect, onRename, onDelete }: ChipProp
         className={cn(
           "grid size-11 cursor-pointer place-items-center rounded-full text-sm font-semibold text-ink",
           CHIP_CLASSES[project.colorIndex % CHIP_CLASSES.length],
-          active && "ring-2 ring-accent",
+          // Inset indicator: the active marker must stay inside the 44px chip
+          // box so it can never cross the rail edge or clip in the scroll list.
+          active && "ring-2 ring-inset ring-accent",
         )}
       >
         {project.label}

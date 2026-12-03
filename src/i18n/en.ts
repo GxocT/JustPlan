@@ -10,7 +10,6 @@ const catalog = {
   "column.inProgress": "In-Progress",
   "column.done": "Done",
   "column.addTask": "Add task",
-  "column.quickAdd.placeholder": "Task title",
   "empty.title": "No projects yet",
   "empty.hint": "Add your first project with the “+” button at the top of the rail.",
   "week.collapse": "Collapse week strip",
@@ -27,12 +26,12 @@ const catalog = {
   "dialog.deleteTask.title": "Delete task?",
   "dialog.deleteTask.body": "This permanently deletes the task from its board and from the week strip.",
   "dialog.deleteTask.confirm": "Delete task",
+  "detail.createTitle": "New task",
   "detail.titleField": "Title",
   "detail.descriptionField": "Description",
   "detail.save": "Save",
   "detail.delete": "Delete task",
-  "detail.close": "Close",
-  "detail.titleRequired": "The title must not be empty.",
+  "detail.fieldsRequired": "Title and description are both required.",
 } as const;
 
 export type MessageKey = keyof typeof catalog;

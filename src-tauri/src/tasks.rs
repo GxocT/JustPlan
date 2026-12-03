@@ -20,6 +20,14 @@ fn validate_title(title: &str) -> Result<String, String> {
     Ok(trimmed.to_string())
 }
 
+fn validate_description(description: &str) -> Result<String, String> {
+    let trimmed = description.trim();
+    if trimmed.is_empty() {
+        return Err("task description must not be empty".to_string());
+    }
+    Ok(trimmed.to_string())
+}
+
 fn task_row(conn: &Connection, id: i64) -> Result<TaskDto, String> {
     conn.query_row(
         "SELECT id, project_id, title, description, status, position FROM tasks WHERE id = ?1",
@@ -60,20 +68,23 @@ fn tasks_in(conn: &Connection, project_id: i64, status: &str) -> Result<Vec<Task
     rows.collect::<Result<Vec<_>, _>>().map_err(|e| e.to_string())
 }
 
-/// Creates a task appended at the end of its column.
+/// Creates a task appended at the end of its column. Both title and
+/// description are mandatory; legacy NULL descriptions stay readable.
 pub fn add_task(
     conn: &Connection,
     project_id: i64,
     status: &str,
     title: &str,
+    description: &str,
 ) -> Result<TaskDto, String> {
     let status = validate_status(status)?;
     let title = validate_title(title)?;
+    let description = validate_description(description)?;
     conn.execute(
         "INSERT INTO tasks (project_id, title, description, status, position, created_at)
-         SELECT ?1, ?2, NULL, ?3, COALESCE(MAX(position) + 1, 0), ?4 FROM tasks
-         WHERE project_id = ?1 AND status = ?3",
-        params![project_id, title, status, now_iso()],
+         SELECT ?1, ?2, ?3, ?4, COALESCE(MAX(position) + 1, 0), ?5 FROM tasks
+         WHERE project_id = ?1 AND status = ?4",
+        params![project_id, title, description, status, now_iso()],
     )
     .map_err(|e| e.to_string())?;
     task_row(conn, conn.last_insert_rowid())
@@ -83,11 +94,10 @@ pub fn update_task(
     conn: &Connection,
     id: i64,
     title: &str,
-    description: Option<&str>,
+    description: &str,
 ) -> Result<TaskDto, String> {
     let title = validate_title(title)?;
-    // An empty description is stored as none, so the card shows the title only.
-    let description = description.map(str::trim).filter(|d| !d.is_empty());
+    let description = validate_description(description)?;
     let changed = conn
         .execute(
             "UPDATE tasks SET title = ?1, description = ?2 WHERE id = ?3",
@@ -222,15 +232,15 @@ mod tests {
     #[test]
     fn create_update_delete_round_trip() {
         let (conn, project_id) = seeded_db("tasks-roundtrip");
-        let created = add_task(&conn, project_id, "todo", "Write draft").unwrap();
+        let created = add_task(&conn, project_id, "todo", "Write draft", "with notes").unwrap();
         assert_eq!(created.title, "Write draft");
         assert_eq!(created.status, "todo");
         assert_eq!(created.position, 0);
-        assert!(created.description.is_none());
+        assert_eq!(created.description.as_deref(), Some("with notes"));
 
-        let updated = update_task(&conn, created.id, "Final draft", Some("with notes")).unwrap();
+        let updated = update_task(&conn, created.id, "Final draft", "more notes").unwrap();
         assert_eq!(updated.title, "Final draft");
-        assert_eq!(updated.description.as_deref(), Some("with notes"));
+        assert_eq!(updated.description.as_deref(), Some("more notes"));
 
         delete_task(&conn, created.id).unwrap();
         assert!(get_board(&conn, project_id).unwrap().todo.is_empty());
@@ -239,23 +249,61 @@ mod tests {
     #[test]
     fn empty_titles_are_rejected_on_add_and_update() {
         let (conn, project_id) = seeded_db("titles");
-        assert!(add_task(&conn, project_id, "todo", "   ").is_err());
-        let task = add_task(&conn, project_id, "todo", "Keep me").unwrap();
-        assert!(update_task(&conn, task.id, "  ", None).is_err());
+        assert!(add_task(&conn, project_id, "todo", "   ", "Notes").is_err());
+        let task = add_task(&conn, project_id, "todo", "Keep me", "Notes").unwrap();
+        assert!(update_task(&conn, task.id, "  ", "Notes").is_err());
         let board = get_board(&conn, project_id).unwrap();
         assert_eq!(board.todo[0].title, "Keep me");
     }
 
     #[test]
+    fn blank_descriptions_are_rejected_on_add_and_update() {
+        let (conn, project_id) = seeded_db("descriptions");
+        assert!(add_task(&conn, project_id, "todo", "Title", "   ").is_err());
+        let task = add_task(&conn, project_id, "todo", "Title", "Notes").unwrap();
+        assert_eq!(task.description.as_deref(), Some("Notes"));
+        assert!(update_task(&conn, task.id, "Title", " \n ").is_err());
+        let board = get_board(&conn, project_id).unwrap();
+        assert_eq!(board.todo[0].description.as_deref(), Some("Notes"));
+    }
+
+    #[test]
+    fn legacy_null_description_is_read_and_untouched_until_saved() {
+        let (conn, project_id) = seeded_db("tasks-legacy");
+        conn.execute(
+            "INSERT INTO tasks (project_id, title, description, status, position, created_at)
+             VALUES (?1, ?2, NULL, ?3, 0, ?4)",
+            params![project_id, "Old task", "todo", now_iso()],
+        )
+        .unwrap();
+
+        let board = get_board(&conn, project_id).unwrap();
+        assert_eq!(board.todo[0].description, None);
+
+        // A move does not touch the description.
+        let moved = move_task(&conn, board.todo[0].id, "in_progress", 0).unwrap();
+        assert_eq!(moved.description, None);
+
+        // Saving without a description is rejected; the row stays NULL.
+        let id = board.todo[0].id;
+        assert!(update_task(&conn, id, "Old task", "").is_err());
+        assert_eq!(task_row(&conn, id).unwrap().description, None);
+
+        // Saving with one fills it in.
+        let saved = update_task(&conn, id, "Old task", "Added later").unwrap();
+        assert_eq!(saved.description.as_deref(), Some("Added later"));
+    }
+
+    #[test]
     fn new_card_lands_last_in_its_column() {
         let (conn, project_id) = seeded_db("tasks-append");
-        add_task(&conn, project_id, "backlog", "First").unwrap();
-        add_task(&conn, project_id, "backlog", "Second").unwrap();
-        let third = add_task(&conn, project_id, "backlog", "Third").unwrap();
+        add_task(&conn, project_id, "backlog", "First", "D").unwrap();
+        add_task(&conn, project_id, "backlog", "Second", "D").unwrap();
+        let third = add_task(&conn, project_id, "backlog", "Third", "D").unwrap();
         assert_eq!(third.position, 2);
         // An unrelated column does not shift the append position.
-        add_task(&conn, project_id, "done", "Old").unwrap();
-        let fourth = add_task(&conn, project_id, "backlog", "Fourth").unwrap();
+        add_task(&conn, project_id, "done", "Old", "D").unwrap();
+        let fourth = add_task(&conn, project_id, "backlog", "Fourth", "D").unwrap();
         assert_eq!(fourth.position, 3);
         let board = get_board(&conn, project_id).unwrap();
         let titles: Vec<&str> = board.backlog.iter().map(|t| t.title.as_str()).collect();
@@ -265,8 +313,8 @@ mod tests {
     #[test]
     fn moves_between_columns_land_in_the_right_column() {
         let (conn, project_id) = seeded_db("tasks-move");
-        let task = add_task(&conn, project_id, "todo", "Task A").unwrap();
-        add_task(&conn, project_id, "in_progress", "Task B").unwrap();
+        let task = add_task(&conn, project_id, "todo", "Task A", "D").unwrap();
+        add_task(&conn, project_id, "in_progress", "Task B", "D").unwrap();
 
         let moved = move_task(&conn, task.id, "in_progress", 0).unwrap();
         assert_eq!(moved.status, "in_progress");
@@ -286,9 +334,9 @@ mod tests {
     #[test]
     fn same_column_drop_reorders_within_the_column() {
         let (conn, project_id) = seeded_db("tasks-reorder");
-        let a = add_task(&conn, project_id, "backlog", "A").unwrap();
-        add_task(&conn, project_id, "backlog", "B").unwrap();
-        add_task(&conn, project_id, "backlog", "C").unwrap();
+        let a = add_task(&conn, project_id, "backlog", "A", "D").unwrap();
+        add_task(&conn, project_id, "backlog", "B", "D").unwrap();
+        add_task(&conn, project_id, "backlog", "C", "D").unwrap();
 
         move_task(&conn, a.id, "backlog", 2).unwrap();
         let board = get_board(&conn, project_id).unwrap();
@@ -301,8 +349,8 @@ mod tests {
     #[test]
     fn column_order_survives_a_simulated_restart() {
         let (conn, project_id) = seeded_db("tasks-persist");
-        let a = add_task(&conn, project_id, "todo", "A").unwrap();
-        add_task(&conn, project_id, "todo", "B").unwrap();
+        let a = add_task(&conn, project_id, "todo", "A", "D").unwrap();
+        add_task(&conn, project_id, "todo", "B", "D").unwrap();
         move_task(&conn, a.id, "todo", 1).unwrap();
         let db_path = conn.path().unwrap().to_string();
         drop(conn);
@@ -316,8 +364,8 @@ mod tests {
     #[test]
     fn invalid_status_and_missing_task_are_rejected() {
         let (conn, project_id) = seeded_db("tasks-invalid");
-        assert!(add_task(&conn, project_id, "planned", "X").is_err());
-        let task = add_task(&conn, project_id, "todo", "X").unwrap();
+        assert!(add_task(&conn, project_id, "planned", "X", "D").is_err());
+        let task = add_task(&conn, project_id, "todo", "X", "D").unwrap();
         assert!(move_task(&conn, task.id, "someday", 0).is_err());
         assert!(move_task(&conn, 9999, "todo", 0).is_err());
     }

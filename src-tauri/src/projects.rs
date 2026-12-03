@@ -190,8 +190,8 @@ mod tests {
     fn deleting_a_project_cascades_to_its_tasks() {
         let conn = seeded_db("projects-cascade");
         let project = add_project(&conn, "Garden").unwrap();
-        crate::tasks::add_task(&conn, project.id, "todo", "Water plants").unwrap();
-        crate::tasks::add_task(&conn, project.id, "done", "Buy soil").unwrap();
+        crate::tasks::add_task(&conn, project.id, "todo", "Water plants", "Morning routine").unwrap();
+        crate::tasks::add_task(&conn, project.id, "done", "Buy soil", "Garden store").unwrap();
 
         delete_project(&conn, project.id).unwrap();
 

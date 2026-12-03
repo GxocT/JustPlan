@@ -60,6 +60,14 @@ dialog::backdrop {
   overscroll-behavior: contain;
 }
 
+/* Rail chip list: centering is done by the list's flex `items-center` — no
+   gutter reservation or inline padding: a thin scrollbar (~11px, only when
+   shown) leaves the 44px chips room in the 64px rail, so scrolling can never
+   squeeze the list into a horizontal overflow at any rail width. */
+.chip-list {
+  scrollbar-width: thin;
+}
+
 /* Project chip context menu: anchored at the cursor, flipped when it would
    overflow the window. */
 .chip-anchor {

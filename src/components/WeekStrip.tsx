@@ -61,7 +61,7 @@ export function WeekStrip({ view, collapsed, onToggleCollapse, onOpenTask }: Wee
         onClick={onToggleCollapse}
         className="grid size-9 shrink-0 place-items-center rounded-lg border border-line bg-raised text-ink hover:bg-sunken"
       >
-        <ChevronIcon className="size-4" direction={collapsed ? "right" : "left"} />
+        <ChevronIcon className="size-4" direction={collapsed ? "down" : "up"} />
       </button>
     </section>
   );

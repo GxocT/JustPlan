@@ -3,7 +3,7 @@ import { api, SETTINGS_KEYS } from "./api";
 import { Board } from "./components/Board";
 import { ConfirmDialog, NameDialog } from "./components/Dialogs";
 import { Rail } from "./components/Rail";
-import { TaskDetail } from "./components/TaskDetail";
+import { TaskDetail, type DetailState } from "./components/TaskDetail";
 import { WeekStrip } from "./components/WeekStrip";
 import { t } from "./i18n";
 import type { BoardDto, ProjectDto, TaskDto, TaskStatus, WeekViewDto } from "./types";
@@ -20,6 +20,45 @@ function allTasks(board: BoardDto): TaskDto[] {
   return [...board.backlog, ...board.todo, ...board.inProgress, ...board.done];
 }
 
+// Local mirror of the backend's move-with-renumbering, so an optimistically
+// dropped card is already in its new slot when the DragOverlay animates there.
+function applyBoardMove(
+  board: BoardDto,
+  taskId: number,
+  targetStatus: TaskStatus,
+  targetIndex: number,
+): BoardDto {
+  const keys = ["backlog", "todo", "inProgress", "done"] as const;
+  const statusOf: Record<(typeof keys)[number], TaskStatus> = {
+    backlog: "backlog",
+    todo: "todo",
+    inProgress: "in_progress",
+    done: "done",
+  };
+  const cols: Record<(typeof keys)[number], TaskDto[]> = {
+    backlog: [...board.backlog],
+    todo: [...board.todo],
+    inProgress: [...board.inProgress],
+    done: [...board.done],
+  };
+  let moved: TaskDto | undefined;
+  for (const key of keys) {
+    const i = cols[key].findIndex((t) => t.id === taskId);
+    if (i !== -1) moved = cols[key].splice(i, 1)[0];
+  }
+  if (!moved) return board;
+  const targetKey = keys.find((k) => statusOf[k] === targetStatus) ?? "backlog";
+  const target = cols[targetKey];
+  target.splice(Math.max(0, Math.min(targetIndex, target.length)), 0, moved);
+  const next: BoardDto = { backlog: [], todo: [], inProgress: [], done: [] };
+  for (const key of keys) {
+    next[key] = cols[key].map((t, i) =>
+      t.position === i && t.status === statusOf[key] ? t : { ...t, position: i, status: statusOf[key] },
+    );
+  }
+  return next;
+}
+
 export default function App() {
   const [projects, setProjects] = useState<ProjectDto[]>([]);
   const [activeProjectId, setActiveProjectId] = useState<number | null>(null);
@@ -28,7 +67,7 @@ export default function App() {
   const [weekCollapsed, setWeekCollapsed] = useState(false);
   const [theme, setTheme] = useState<Theme>("light");
   const themeExplicit = useRef(false);
-  const [detailTask, setDetailTask] = useState<TaskDto | null>(null);
+  const [detail, setDetail] = useState<DetailState | null>(null);
   const [nameDialog, setNameDialog] = useState<NameDialogState | null>(null);
   const [confirmProjectId, setConfirmProjectId] = useState<number | null>(null);
 
@@ -146,15 +185,32 @@ export default function App() {
     refreshWeek();
   }
 
-  async function quickAdd(status: TaskStatus, title: string) {
-    if (activeProjectId === null) return;
-    await api.addTask(activeProjectId, status, title);
-    refreshBoard();
-    refreshWeek();
+  async function createTask(title: string, description: string): Promise<boolean> {
+    if (activeProjectId === null) return false;
+    try {
+      // New work always enters through Backlog.
+      await api.addTask(activeProjectId, "backlog", title, description);
+      refreshBoard();
+      refreshWeek();
+      return true;
+    } catch (error) {
+      console.error("task creation rejected", error);
+      return false;
+    }
   }
 
   async function moveTask(taskId: number, targetStatus: TaskStatus, targetIndex: number) {
-    await api.moveTask(taskId, targetStatus, targetIndex);
+    // Optimistic reorder: the DragOverlay's drop animation needs the card to be
+    // in its new slot in the same frame the drop happens, so the local board is
+    // updated synchronously first and the API call lands in the background.
+    // The refreshBoard() below replaces the optimistic state with server truth;
+    // a rejected command is therefore rolled back by the same path.
+    setBoard((prev) => (prev ? applyBoardMove(prev, taskId, targetStatus, targetIndex) : prev));
+    try {
+      await api.moveTask(taskId, targetStatus, targetIndex);
+    } catch (error) {
+      console.error("task move rejected", error);
+    }
     refreshBoard();
     refreshWeek();
   }
@@ -162,33 +218,39 @@ export default function App() {
   function openTaskFromBoard(taskId: number) {
     if (!board) return;
     const task = allTasks(board).find((x) => x.id === taskId);
-    if (task) setDetailTask(task);
+    if (task) setDetail({ mode: "edit", task });
   }
 
   async function openTaskFromStrip(taskId: number, projectId: number) {
     const boardOfTask = await api.getBoard(projectId);
     const task = allTasks(boardOfTask).find((x) => x.id === taskId);
-    if (task) setDetailTask(task);
+    if (task) setDetail({ mode: "edit", task });
   }
 
-  async function saveDetail(title: string, description: string | null): Promise<boolean> {
-    if (!detailTask) return false;
+  // A successful save closes the card; a rejected one leaves it open.
+  async function saveDetail(title: string, description: string): Promise<boolean> {
+    if (!detail) return false;
+    if (detail.mode === "create") {
+      const ok = await createTask(title, description);
+      if (ok) setDetail(null);
+      return ok;
+    }
     try {
-      const updated = await api.updateTask(detailTask.id, title, description);
-      setDetailTask(updated);
+      await api.updateTask(detail.task.id, title, description);
       refreshBoard();
       refreshWeek();
+      setDetail(null);
       return true;
     } catch (error) {
-      console.error("task update rejected", error);
+      console.error("task save rejected", error);
       return false;
     }
   }
 
   function deleteDetailTask() {
-    if (!detailTask) return;
-    void api.deleteTask(detailTask.id);
-    setDetailTask(null);
+    if (detail?.mode !== "edit") return;
+    void api.deleteTask(detail.task.id);
+    setDetail(null);
     refreshBoard();
     refreshWeek();
   }
@@ -221,7 +283,7 @@ export default function App() {
         {board ? (
           <Board
             board={board}
-            onQuickAdd={quickAdd}
+            onAddTask={() => setDetail({ mode: "create" })}
             onOpenTask={openTaskFromBoard}
             onMove={moveTask}
           />
@@ -248,10 +310,11 @@ export default function App() {
           onConfirm={() => void confirmDeleteProject(confirmProjectId)}
         />
       )}
-      {detailTask && (
+      {detail && (
         <TaskDetail
-          task={detailTask}
-          onClose={() => setDetailTask(null)}
+          key={detail.mode === "edit" ? detail.task.id : "create"}
+          detail={detail}
+          onClose={() => setDetail(null)}
           onSave={saveDetail}
           onDelete={deleteDetailTask}
         />
