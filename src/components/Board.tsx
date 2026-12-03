@@ -1,6 +1,7 @@
-import { useRef } from "react";
+import { useRef, useState } from "react";
 import {
   DndContext,
+  DragOverlay,
   PointerSensor,
   useDroppable,
   useSensor,
@@ -8,6 +9,7 @@ import {
   pointerWithin,
   type CollisionDetection,
   type DragEndEvent,
+  type DragStartEvent,
 } from "@dnd-kit/core";
 import { SortableContext, useSortable, verticalListSortingStrategy } from "@dnd-kit/sortable";
 import { CSS } from "@dnd-kit/utilities";
@@ -62,6 +64,9 @@ export function Board({ board, onAddTask, onOpenTask, onMove }: BoardProps) {
   // The dragged card's own rect collides with itself in multi-container mode,
   // so remember the last real target seen during the drag.
   const lastOverRef = useRef<string | number | null>(null);
+  // The card whose preview the DragOverlay follows; purely visual, never a
+  // droppable target, so collision detection is unaffected.
+  const [activeTask, setActiveTask] = useState<TaskDto | null>(null);
 
   function guardedOpen(taskId: number) {
     if (suppressClick.current) {
@@ -71,7 +76,15 @@ export function Board({ board, onAddTask, onOpenTask, onMove }: BoardProps) {
     onOpenTask(taskId);
   }
 
+  function handleDragStart(e: DragStartEvent) {
+    suppressClick.current = true;
+    const id = Number(e.active.id);
+    const task = COLUMNS.flatMap((c) => columnTasks(board, c.status)).find((x) => x.id === id);
+    setActiveTask(task ?? null);
+  }
+
   function handleDragEnd(e: DragEndEvent) {
+    setActiveTask(null);
     // A drag that ends under the pointer may still produce one click on a card;
     // let that click pass through guardedOpen, then restore normal clicks.
     setTimeout(() => {
@@ -118,15 +131,14 @@ export function Board({ board, onAddTask, onOpenTask, onMove }: BoardProps) {
     <DndContext
       sensors={sensors}
       collisionDetection={collisionDetection}
-      onDragStart={() => {
-        suppressClick.current = true;
-      }}
+      onDragStart={handleDragStart}
       onDragOver={(e) => {
         if (e.over && e.over.id !== e.active.id) lastOverRef.current = e.over.id;
       }}
       onDragEnd={handleDragEnd}
       onDragCancel={() => {
         suppressClick.current = false;
+        setActiveTask(null);
       }}    >
       <div className="grid min-h-0 flex-1 grid-cols-4 gap-3 p-3">
         {COLUMNS.map(({ status, labelKey }) => (
@@ -141,6 +153,13 @@ export function Board({ board, onAddTask, onOpenTask, onMove }: BoardProps) {
           />
         ))}
       </div>
+      <DragOverlay>
+        {activeTask && (
+          <div className="rounded-xl border border-line bg-raised p-3 text-sm shadow-xl scale-[1.03]">
+            <TaskCardSurface task={activeTask} />
+          </div>
+        )}
+      </DragOverlay>
     </DndContext>
   );
 }
@@ -194,6 +213,16 @@ interface CardProps {
   onOpen(): void;
 }
 
+// Presentational card body, shared by the sortable card and the drag preview.
+function TaskCardSurface({ task }: { task: TaskDto }) {
+  return (
+    <>
+      <div className="font-medium break-words text-ink">{task.title}</div>
+      {task.description && <div className="mt-1 text-xs break-words text-muted">{task.description}</div>}
+    </>
+  );
+}
+
 function TaskCard({ task, onOpen }: CardProps) {
   const { attributes, listeners, setNodeRef, transform, transition, isDragging } = useSortable({
     id: task.id,
@@ -209,11 +238,10 @@ function TaskCard({ task, onOpen }: CardProps) {
       onClick={onOpen}
       className={cn(
         "cursor-grab touch-none rounded-xl border border-line bg-raised p-3 text-sm active:cursor-grabbing",
-        isDragging && "opacity-60",
+        isDragging && "opacity-40",
       )}
     >
-      <div className="font-medium break-words text-ink">{task.title}</div>
-      {task.description && <div className="mt-1 text-xs break-words text-muted">{task.description}</div>}
+      <TaskCardSurface task={task} />
     </article>
   );
 }

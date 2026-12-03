@@ -60,6 +60,14 @@ dialog::backdrop {
   overscroll-behavior: contain;
 }
 
+/* Rail chip list: the list is the vertical scroll container, so reserve the
+   scrollbar gutter up front and pad the sides — a scrollbar appearing can
+   then never squeeze the 44px chips into a horizontal overflow. */
+.chip-list {
+  scrollbar-gutter: stable;
+  padding-inline: 2px;
+}
+
 /* Project chip context menu: anchored at the cursor, flipped when it would
    overflow the window. */
 .chip-anchor {

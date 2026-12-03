@@ -1,12 +1,15 @@
 // Browser stand-in for the Rust command layer (test harness only; never active
 // under Tauri - see api.ts). Mirrors src-tauri/src/{projects,tasks,week}.rs
-// rules: name/title validation, chip_label, append-at-end, move-with-
-// renumbering, and the week view that attaches every `todo` task to today.
-// State is in-memory: a reload starts from a fresh-install state, by design.
+// rules: name/title/description validation, chip_label, append-at-end,
+// move-with-renumbering, and the week view that attaches every `todo` task to
+// today. State persists in localStorage["tp.mock.v1"] so a reload restores the
+// same projects, tasks, column order and settings; `?mockreset` on the URL or
+// window.__tpMock.reset() drops it back to the fresh-install empty state.
 
 import type { BoardDto, ProjectDto, TaskDto, TaskStatus, WeekViewDto } from "./types";
 
 const PALETTE_LEN = 12;
+const STORAGE_KEY = "tp.mock.v1";
 
 interface ProjectRow {
   id: number;
@@ -25,12 +28,55 @@ interface TaskRow {
 
 const STATUSES: TaskStatus[] = ["backlog", "todo", "in_progress", "done"];
 
-let projects: ProjectRow[] = [];
-let tasks: TaskRow[] = [];
-let nextProjectId = 1;
-let nextTaskId = 1;
-let colorCursor = 0;
-const settings = new Map<string, string>();
+interface MockState {
+  projects: ProjectRow[];
+  tasks: TaskRow[];
+  nextProjectId: number;
+  nextTaskId: number;
+  colorCursor: number;
+  settings: Record<string, string>;
+}
+
+function emptyState(): MockState {
+  return { projects: [], tasks: [], nextProjectId: 1, nextTaskId: 1, colorCursor: 0, settings: {} };
+}
+
+// Hydrate once from storage; `?mockreset` discards the stored entry first.
+function hydrate(): MockState {
+  if (new URLSearchParams(window.location.search).has("mockreset")) {
+    localStorage.removeItem(STORAGE_KEY);
+    return emptyState();
+  }
+  const raw = localStorage.getItem(STORAGE_KEY);
+  if (raw !== null) {
+    try {
+      return JSON.parse(raw) as MockState;
+    } catch {
+      // A corrupt entry is treated like no stored state.
+    }
+  }
+  return emptyState();
+}
+
+let state: MockState = hydrate();
+
+// Rewrite the storage entry after every mutation.
+function persist(): void {
+  localStorage.setItem(STORAGE_KEY, JSON.stringify(state));
+}
+
+// Discard the stored state and return to the fresh-install state in memory.
+function reset(): void {
+  localStorage.removeItem(STORAGE_KEY);
+  state = emptyState();
+}
+
+declare global {
+  interface Window {
+    __tpMock?: { reset(): void };
+  }
+}
+window.__tpMock = { reset };
 
 const graphemes = new Intl.Segmenter(undefined, { granularity: "grapheme" });
 const graphemeCount = (s: string) => [...graphemes.segment(s)].length;
@@ -100,7 +146,7 @@ function taskRowCopy(t: TaskRow): TaskDto {
 }
 
 function orderedColumn(projectId: number, status: TaskStatus): TaskRow[] {
-  return tasks
+  return state.tasks
     .filter((t) => t.projectId === projectId && t.status === status)
     .toSorted((a, b) => a.position - b.position || a.id - b.id);
 }
@@ -112,30 +158,34 @@ function renumber(column: TaskRow[]): void {
 }
 
 export function listProjects(): ProjectDto[] {
-  return projects.map(projectRow);
+  return state.projects.map(projectRow);
 }
 
 export function addProject(name: string): ProjectDto {
   const trimmed = validateName(name);
   // Divergence from the backend's random palette pick: the harness assigns
-  // colors round-robin so screenshots are reproducible across runs.
-  const project = { id: nextProjectId++, name: trimmed, colorIndex: colorCursor++ % PALETTE_LEN };
-  projects.push(project);
+  // colors round-robin from the persisted cursor so screenshots stay
+  // reproducible across reloads.
+  const project = { id: state.nextProjectId++, name: trimmed, colorIndex: state.colorCursor++ % PALETTE_LEN };
+  state.projects.push(project);
+  persist();
   return projectRow(project);
 }
 
 export function renameProject(id: number, name: string): ProjectDto {
   const trimmed = validateName(name);
-  const project = projects.find((p) => p.id === id);
+  const project = state.projects.find((p) => p.id === id);
   if (!project) throw new Error(`project ${id} not found`);
   project.name = trimmed;
+  persist();
   return projectRow(project);
 }
 
 export function deleteProject(id: number): void {
   // Mirrors the FK ON DELETE CASCADE: tasks of the project go with it.
-  projects = projects.filter((p) => p.id !== id);
-  tasks = tasks.filter((t) => t.projectId !== id);
+  state.projects = state.projects.filter((p) => p.id !== id);
+  state.tasks = state.tasks.filter((t) => t.projectId !== id);
+  persist();
 }
 
 export function addTask(
@@ -150,29 +200,32 @@ export function addTask(
   const column = orderedColumn(projectId, status);
   const position = column.length === 0 ? 0 : column.at(-1)!.position + 1;
   const task: TaskRow = {
-    id: nextTaskId++,
+    id: state.nextTaskId++,
     projectId,
     title: trimmed,
     description: desc,
     status,
     position,
   };
-  tasks.push(task);
+  state.tasks.push(task);
+  persist();
   return taskRowCopy(task);
 }
 
 export function updateTask(id: number, title: string, description: string): TaskDto {
   const trimmed = validateTitle(title);
   const desc = validateDescription(description);
-  const task = tasks.find((t) => t.id === id);
+  const task = state.tasks.find((t) => t.id === id);
   if (!task) throw new Error(`task ${id} not found`);
   task.title = trimmed;
   task.description = desc;
+  persist();
   return taskRowCopy(task);
 }
 
 export function deleteTask(id: number): void {
-  tasks = tasks.filter((t) => t.id !== id);
+  state.tasks = state.tasks.filter((t) => t.id !== id);
+  persist();
 }
 
 export function getBoard(projectId: number): BoardDto {
@@ -189,7 +242,7 @@ export function getBoard(projectId: number): BoardDto {
 // excluding itself, renumbering the affected columns 0..n.
 export function moveTask(taskId: number, targetStatus: TaskStatus, targetIndex: number): TaskDto {
   validateStatus(targetStatus);
-  const task = tasks.find((t) => t.id === taskId);
+  const task = state.tasks.find((t) => t.id === taskId);
   if (!task) throw new Error(`task ${taskId} not found`);
 
   if (task.status !== targetStatus) {
@@ -209,6 +262,7 @@ export function moveTask(taskId: number, targetStatus: TaskStatus, targetIndex: 
   after.forEach((t, i) => {
     t.position = index + 1 + i;
   });
+  persist();
   return taskRowCopy(task);
 }
 
@@ -226,7 +280,7 @@ export function getWeekView(): WeekViewDto {
     date: localDate(new Date(now.getFullYear(), now.getMonth(), now.getDate() + offset)),
     tasks: [] as { id: number; projectId: number; title: string }[],
   }));
-  const todoTasks = tasks
+  const todoTasks = state.tasks
     .filter((t) => t.status === "todo")
     .toSorted(
       (a, b) =>
@@ -238,9 +292,10 @@ export function getWeekView(): WeekViewDto {
 }
 
 export function getSetting(key: string): string | null {
-  return settings.get(key) ?? null;
+  return state.settings[key] ?? null;
 }
 
 export function setSetting(key: string, value: string): void {
-  settings.set(key, value);
+  state.settings[key] = value;
+  persist();
 }
