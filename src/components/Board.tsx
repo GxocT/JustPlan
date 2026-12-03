@@ -84,7 +84,11 @@ export function Board({ board, onAddTask, onOpenTask, onMove }: BoardProps) {
   }
 
   function handleDragEnd(e: DragEndEvent) {
-    setActiveTask(null);
+    // The overlay is deliberately NOT cleared here: it stays mounted until the
+    // drop animation completes (DragOverlay dropAnimation.onComplete below), so
+    // the preview flies from the release point into the landing slot. The local
+    // board changes in the same frame (App.moveTask is optimistic), so the
+    // landing slot is the card's real new position.
     // A drag that ends under the pointer may still produce one click on a card;
     // let that click pass through guardedOpen, then restore normal clicks.
     setTimeout(() => {
@@ -153,7 +157,16 @@ export function Board({ board, onAddTask, onOpenTask, onMove }: BoardProps) {
           />
         ))}
       </div>
-      <DragOverlay>
+      <DragOverlay
+        // dnd-kit's default drop timing. sideEffects runs at animation start;
+        // the cleanup it returns runs when the animation finishes — that is
+        // where the preview is cleared (cancel clears immediately).
+        dropAnimation={{
+          duration: 250,
+          easing: "cubic-bezier(0.18, 0.67, 0.6, 1.22)",
+          sideEffects: () => () => setActiveTask(null),
+        }}
+      >
         {activeTask && (
           <div className="rounded-xl border border-line bg-raised p-3 text-sm shadow-xl scale-[1.03]">
             <TaskCardSurface task={activeTask} />

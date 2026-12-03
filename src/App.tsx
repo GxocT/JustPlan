@@ -20,6 +20,45 @@ function allTasks(board: BoardDto): TaskDto[] {
   return [...board.backlog, ...board.todo, ...board.inProgress, ...board.done];
 }
 
+// Local mirror of the backend's move-with-renumbering, so an optimistically
+// dropped card is already in its new slot when the DragOverlay animates there.
+function applyBoardMove(
+  board: BoardDto,
+  taskId: number,
+  targetStatus: TaskStatus,
+  targetIndex: number,
+): BoardDto {
+  const keys = ["backlog", "todo", "inProgress", "done"] as const;
+  const statusOf: Record<(typeof keys)[number], TaskStatus> = {
+    backlog: "backlog",
+    todo: "todo",
+    inProgress: "in_progress",
+    done: "done",
+  };
+  const cols: Record<(typeof keys)[number], TaskDto[]> = {
+    backlog: [...board.backlog],
+    todo: [...board.todo],
+    inProgress: [...board.inProgress],
+    done: [...board.done],
+  };
+  let moved: TaskDto | undefined;
+  for (const key of keys) {
+    const i = cols[key].findIndex((t) => t.id === taskId);
+    if (i !== -1) moved = cols[key].splice(i, 1)[0];
+  }
+  if (!moved) return board;
+  const targetKey = keys.find((k) => statusOf[k] === targetStatus) ?? "backlog";
+  const target = cols[targetKey];
+  target.splice(Math.max(0, Math.min(targetIndex, target.length)), 0, moved);
+  const next: BoardDto = { backlog: [], todo: [], inProgress: [], done: [] };
+  for (const key of keys) {
+    next[key] = cols[key].map((t, i) =>
+      t.position === i && t.status === statusOf[key] ? t : { ...t, position: i, status: statusOf[key] },
+    );
+  }
+  return next;
+}
+
 export default function App() {
   const [projects, setProjects] = useState<ProjectDto[]>([]);
   const [activeProjectId, setActiveProjectId] = useState<number | null>(null);
@@ -161,7 +200,17 @@ export default function App() {
   }
 
   async function moveTask(taskId: number, targetStatus: TaskStatus, targetIndex: number) {
-    await api.moveTask(taskId, targetStatus, targetIndex);
+    // Optimistic reorder: the DragOverlay's drop animation needs the card to be
+    // in its new slot in the same frame the drop happens, so the local board is
+    // updated synchronously first and the API call lands in the background.
+    // The refreshBoard() below replaces the optimistic state with server truth;
+    // a rejected command is therefore rolled back by the same path.
+    setBoard((prev) => (prev ? applyBoardMove(prev, taskId, targetStatus, targetIndex) : prev));
+    try {
+      await api.moveTask(taskId, targetStatus, targetIndex);
+    } catch (error) {
+      console.error("task move rejected", error);
+    }
     refreshBoard();
     refreshWeek();
   }
