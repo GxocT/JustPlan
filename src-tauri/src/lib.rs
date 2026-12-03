@@ -53,8 +53,9 @@ fn add_task(
     project_id: i64,
     status: String,
     title: String,
+    description: String,
 ) -> Result<TaskDto, String> {
-    state.with_conn(|conn| tasks::add_task(conn, project_id, &status, &title))
+    state.with_conn(|conn| tasks::add_task(conn, project_id, &status, &title, &description))
 }
 
 #[tauri::command]
@@ -62,9 +63,9 @@ fn update_task(
     state: State<AppState>,
     id: i64,
     title: String,
-    description: Option<String>,
+    description: String,
 ) -> Result<TaskDto, String> {
-    state.with_conn(|conn| tasks::update_task(conn, id, &title, description.as_deref()))
+    state.with_conn(|conn| tasks::update_task(conn, id, &title, &description))
 }
 
 #[tauri::command]
