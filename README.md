@@ -1,6 +1,6 @@
-# Time Planner
+# JustPlan
 
-A personal, fully offline time planner: a kanban board per project plus a week strip that
+A personal, fully offline planner: a kanban board per project plus a week strip that
 surfaces every To-Do task. Single-user, no accounts, no network.
 
 ## ✨ Features
@@ -29,4 +29,4 @@ npm install
 npm run tauri build
 ```
 
-The binary lands in `src-tauri\target\release\time-planner.exe`.
+The binary lands in `src-tauri\target\release\justplan.exe`.

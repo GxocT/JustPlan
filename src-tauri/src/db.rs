@@ -113,7 +113,7 @@ pub fn now_iso() -> String {
 #[cfg(test)]
 pub fn temp_dir(tag: &str) -> PathBuf {
     let unique = format!(
-        "time-planner-test-{tag}-{}-{}",
+        "justplan-test-{tag}-{}-{}",
         std::process::id(),
         std::time::SystemTime::now()
             .duration_since(std::time::UNIX_EPOCH)
