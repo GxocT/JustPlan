@@ -52,9 +52,16 @@ export function MoonIcon({ className }: IconProps) {
   );
 }
 
-export function ChevronIcon({ className, direction }: IconProps & { direction: "left" | "right" }) {
+// The base path points right; the week strip toggle needs the vertical pair,
+// because the strip opens downward and closes upward.
+const CHEVRON_ROTATION = { down: "90deg", up: "270deg" } as const;
+
+export function ChevronIcon({
+  className,
+  direction,
+}: IconProps & { direction: keyof typeof CHEVRON_ROTATION }) {
   return (
-    <svg viewBox="0 0 16 16" className={className} aria-hidden="true" style={{ rotate: direction === "left" ? "180deg" : "0deg" }}>
+    <svg viewBox="0 0 16 16" className={className} aria-hidden="true" style={{ rotate: CHEVRON_ROTATION[direction] }}>
       <path d="M6 3l5 5-5 5" fill="none" stroke="currentColor" strokeWidth="2" strokeLinecap="round" strokeLinejoin="round" />
     </svg>
   );
