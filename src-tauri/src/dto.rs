@@ -8,6 +8,9 @@ pub struct ProjectDto {
     /// Two-character chip label, always derived from the current name.
     pub label: String,
     pub color_index: i64,
+    /// Optional downscaled raster image as a data URL; replaces the label and
+    /// background on the chip when set.
+    pub icon_image: Option<String>,
 }
 
 #[derive(Serialize, Deserialize, Clone, Debug, PartialEq)]
@@ -46,6 +49,16 @@ pub struct DayColumnDto {
 }
 
 #[derive(Serialize, Deserialize, Clone, Debug, PartialEq)]
+#[serde(rename_all = "camelCase")]
+pub struct DatabaseInfoDto {
+    /// Directory containing the active `planner.db`.
+    pub directory: String,
+    /// Full path of the active database file.
+    pub path: String,
+}
+
+#[derive(Serialize, Deserialize, Clone, Debug, PartialEq)]
+#[serde(rename_all = "camelCase")]
 pub struct WeekViewDto {
     pub days: Vec<DayColumnDto>,
 }
