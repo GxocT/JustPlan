@@ -52,12 +52,12 @@ export const ru: Catalog = {
   "settings.language.en": "Английский",
   "settings.language.ru": "Русский",
   "settings.general.database": "База данных",
-  "settings.general.currentDirectory": "Текущий каталог базы данных",
-  "settings.general.chooseDirectory": "Выбрать папку",
+  "settings.general.currentFile": "Текущий файл базы данных",
+  "settings.general.chooseFile": "Выбрать файл",
   "settings.general.load": "Загрузить",
   "settings.general.loading": "Загрузка…",
   "settings.general.databaseHint":
-    "Загрузка открывает существующую базу JustPlan. Текущие данные не изменятся до нажатия «Загрузить».",
+    "Загрузка открывает существующий файл базы JustPlan. Имя файла может быть любым. Текущие данные не изменятся до нажатия «Загрузить».",
   "settings.general.loadFailed":
     "Не удалось загрузить базу данных. Текущая база остаётся активной.",
 };

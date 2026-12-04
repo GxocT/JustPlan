@@ -29,13 +29,16 @@ surfaces every To-Do task. Single-user, no accounts, no network.
 SQLite, portable by default: the database is `data\planner.db` next to the executable.
 Delete the folder and the app is a fresh install. Windows only.
 
-Settings → Database can point the app at another directory that contains a `planner.db`.
-The directory is validated before Load is enabled; loading a different database keeps the
-current data untouched until Load is activated.
+Settings → Database can point the app at another database file. The picker selects a
+file, and any file name works — `my plan.sqlite` is as valid as `planner.db`. What matters
+is the content: the file must be a SQLite database with the JustPlan schema and a schema
+version this build understands. That check runs as soon as you pick the file; until it
+passes, Load stays inactive and nothing on disk changes.
 
-The chosen directory is stored in `planner.config.json` next to the executable. If that
-location is not writable, the config falls back to the OS app-data directory; a missing or
-corrupt config simply means the portable default is used.
+The chosen file is stored as `databasePath` in `planner.config.json` next to the
+executable. If that location is not writable, the config falls back to the OS app-data
+directory; a missing, corrupt or unreachable configured file simply means the portable
+default is used.
 
 ## 🔧 Building
 

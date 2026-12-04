@@ -102,22 +102,32 @@ export const api = {
     hasTauriIpc
       ? invoke<DatabaseInfoDto>("get_database_info")
       : (mock(m => m.getDatabaseInfo()) as Promise<DatabaseInfoDto>),
-  validateDatabase: (directory: string) =>
+  validateDatabase: (path: string) =>
     hasTauriIpc
-      ? invoke<boolean>("validate_database", { directory })
-      : (mock(m => m.validateDatabase(directory)) as Promise<boolean>),
-  loadDatabase: (directory: string) =>
+      ? invoke<boolean>("validate_database", { path })
+      : (mock(m => m.validateDatabase(path)) as Promise<boolean>),
+  loadDatabase: (path: string) =>
     hasTauriIpc
-      ? invoke<DatabaseInfoDto>("load_database", { directory })
-      : (mock(m => m.loadDatabase(directory)) as Promise<DatabaseInfoDto>),
-  // Native folder picker under Tauri; a simulated path prompt in the harness,
-  // where no filesystem exists.
-  pickDatabaseDirectory: async (): Promise<string | null> => {
+      ? invoke<DatabaseInfoDto>("load_database", { path })
+      : (mock(m => m.loadDatabase(path)) as Promise<DatabaseInfoDto>),
+  // Native file picker under Tauri: any file name is allowed, only the file
+  // content decides whether it is a JustPlan database. The harness has no
+  // filesystem, so it prompts for a simulated path instead.
+  pickDatabaseFile: async (): Promise<string | null> => {
     if (!hasTauriIpc) {
-      return (await mock(m => m.pickDatabaseDirectory())) as string | null;
+      return (await mock(m => m.pickDatabaseFile())) as string | null;
     }
     const { open } = await import("@tauri-apps/plugin-dialog");
-    const selected = await open({ directory: true, multiple: false });
+    const selected = await open({
+      directory: false,
+      multiple: false,
+      filters: [
+        {
+          name: "JustPlan database",
+          extensions: ["db", "sqlite", "sqlite3"],
+        },
+      ],
+    });
     return typeof selected === "string" ? selected : null;
   },
 };

@@ -7,12 +7,12 @@ use serde::{Deserialize, Serialize};
 pub const CONFIG_FILE_NAME: &str = "planner.config.json";
 
 /// The bootstrap config sits outside the database, because it stores which
-/// database the app should open. A missing field means "use the portable
-/// default".
+/// database file the app should open. A missing field means "use the portable
+/// default". The path is the database file itself, so any file name works.
 #[derive(Serialize, Deserialize, Clone, Debug, Default, PartialEq, Eq)]
 #[serde(rename_all = "camelCase", default)]
 pub struct AppConfig {
-    pub database_directory: Option<String>,
+    pub database_path: Option<String>,
 }
 
 /// The two locations the config may live in: preferably next to the
@@ -100,7 +100,7 @@ mod tests {
     fn config_round_trips_through_the_executable_adjacent_file() {
         let (_, paths) = paths("config-roundtrip");
         let config = AppConfig {
-            database_directory: Some(r"C:\Planner Data".to_string()),
+            database_path: Some(r"C:\Planner Data\myplan.db".to_string()),
         };
 
         let written = write_config(&paths, &config).unwrap();
@@ -130,7 +130,7 @@ mod tests {
         fs::create_dir_all(paths.fallback.parent().unwrap()).unwrap();
         fs::write(&paths.primary, "not json").unwrap();
         let config = AppConfig {
-            database_directory: Some("D:\\Elsewhere".to_string()),
+            database_path: Some("D:\\Elsewhere\\planner.db".to_string()),
         };
         fs::write(&paths.fallback, serde_json::to_string(&config).unwrap()).unwrap();
 
@@ -148,7 +148,7 @@ mod tests {
             fallback: root.join("appdata").join(CONFIG_FILE_NAME),
         };
         let config = AppConfig {
-            database_directory: Some("E:\\Planner".to_string()),
+            database_path: Some("E:\\Planner".to_string()),
         };
 
         let written = write_config(&paths, &config).unwrap();

@@ -55,15 +55,15 @@ fn try_open_in(dir: &Path) -> Option<DbHandle> {
     Some(DbHandle { path, conn })
 }
 
-/// Opens an existing JustPlan database in `dir` without creating anything.
-/// Missing files, non-JustPlan databases and databases from a newer build are
-/// rejected with distinct errors; older valid databases are migrated.
-pub fn open_existing(dir: &Path) -> Result<DbHandle, String> {
-    let path = dir.join(DB_FILE_NAME);
+/// Opens an existing JustPlan database file without creating anything. The file
+/// may have any name. Missing files, non-JustPlan databases and databases from
+/// a newer build are rejected with distinct errors; older valid databases are
+/// migrated.
+pub fn open_existing(path: &Path) -> Result<DbHandle, String> {
     if !path.is_file() {
-        return Err(format!("{} does not contain {DB_FILE_NAME}", dir.display()));
+        return Err(format!("no database file at {}", path.display()));
     }
-    let conn = Connection::open_with_flags(&path, OpenFlags::SQLITE_OPEN_READ_WRITE)
+    let conn = Connection::open_with_flags(path, OpenFlags::SQLITE_OPEN_READ_WRITE)
         .map_err(|e| format!("could not open {}: {e}", path.display()))?;
     inspect_schema(&conn)?;
     conn.pragma_update(None, "journal_mode", "WAL")
@@ -71,20 +71,22 @@ pub fn open_existing(dir: &Path) -> Result<DbHandle, String> {
     conn.pragma_update(None, "foreign_keys", "ON")
         .map_err(|e| format!("could not enable foreign keys on {}: {e}", path.display()))?;
     migrate(&conn)?;
-    let handle = DbHandle { path, conn };
+    let handle = DbHandle {
+        path: path.to_path_buf(),
+        conn,
+    };
     log_chosen_path(&handle);
     Ok(handle)
 }
 
-/// Quick, non-migrating check used by the database picker: the directory must
-/// contain `planner.db`, it must be a JustPlan database and its schema must not
-/// be newer than this build. Never mutates the file.
-pub fn validate_database(dir: &Path) -> bool {
-    let path = dir.join(DB_FILE_NAME);
+/// Quick, non-migrating check used by the database picker: the file must exist,
+/// be a JustPlan database and its schema must not be newer than this build.
+/// Never mutates the file.
+pub fn validate_database(path: &Path) -> bool {
     if !path.is_file() {
         return false;
     }
-    let Ok(conn) = Connection::open_with_flags(&path, OpenFlags::SQLITE_OPEN_READ_WRITE) else {
+    let Ok(conn) = Connection::open_with_flags(path, OpenFlags::SQLITE_OPEN_READ_WRITE) else {
         return false;
     };
     if conn.pragma_update(None, "query_only", true).is_err() {
@@ -277,9 +279,9 @@ mod tests {
         assert!(log.contains(&handle.path.display().to_string()));
     }
 
-    fn write_v1_database(dir: &Path) {
-        fs::create_dir_all(dir).unwrap();
-        let conn = Connection::open(dir.join(DB_FILE_NAME)).unwrap();
+    fn write_v1_database_at(path: &Path) {
+        fs::create_dir_all(path.parent().unwrap()).unwrap();
+        let conn = Connection::open(path).unwrap();
         conn.execute_batch(SCHEMA_V1).unwrap();
         conn.execute_batch("CREATE TABLE schema_version (version INTEGER NOT NULL);")
             .unwrap();
@@ -290,12 +292,12 @@ mod tests {
     #[test]
     fn open_existing_migrates_an_older_valid_database() {
         let root = temp_dir("open-existing-v1");
-        let dir = root.join("data");
-        write_v1_database(&dir);
+        let path = root.join("data").join(DB_FILE_NAME);
+        write_v1_database_at(&path);
 
-        let handle = open_existing(&dir).unwrap();
+        let handle = open_existing(&path).unwrap();
 
-        assert_eq!(handle.path, dir.join(DB_FILE_NAME));
+        assert_eq!(handle.path, path);
         assert_eq!(current_version(&handle.conn).unwrap(), CURRENT_SCHEMA_VERSION);
         let columns: Vec<String> = handle
             .conn
@@ -309,10 +311,22 @@ mod tests {
     }
 
     #[test]
-    fn open_existing_rejects_a_directory_without_a_database() {
+    fn open_existing_accepts_a_renamed_database_file() {
+        let root = temp_dir("open-existing-renamed");
+        let path = root.join("data").join("my plan.sqlite");
+        write_v1_database_at(&path);
+
+        let handle = open_existing(&path).unwrap();
+
+        assert_eq!(handle.path, path);
+        assert_eq!(current_version(&handle.conn).unwrap(), CURRENT_SCHEMA_VERSION);
+    }
+
+    #[test]
+    fn open_existing_rejects_a_missing_file() {
         let dir = temp_dir("open-existing-missing");
-        let error = open_existing(&dir).unwrap_err();
-        assert!(error.contains(DB_FILE_NAME), "unexpected error: {error}");
+        let error = open_existing(&dir.join(DB_FILE_NAME)).unwrap_err();
+        assert!(error.contains("no database file"), "unexpected error: {error}");
     }
 
     #[test]
@@ -324,7 +338,7 @@ mod tests {
             .unwrap();
         drop(conn);
 
-        let error = open_existing(&dir).unwrap_err();
+        let error = open_existing(&dir.join(DB_FILE_NAME)).unwrap_err();
         assert!(
             error.contains("not a JustPlan database"),
             "unexpected error: {error}"
@@ -342,7 +356,7 @@ mod tests {
             .unwrap();
         drop(conn);
 
-        let error = open_existing(&dir).unwrap_err();
+        let error = open_existing(&dir.join(DB_FILE_NAME)).unwrap_err();
         assert!(error.contains("newer"), "unexpected error: {error}");
     }
 
@@ -352,7 +366,7 @@ mod tests {
         fs::create_dir_all(&dir).unwrap();
         fs::write(dir.join(DB_FILE_NAME), b"definitely not sqlite").unwrap();
 
-        let error = open_existing(&dir).unwrap_err();
+        let error = open_existing(&dir.join(DB_FILE_NAME)).unwrap_err();
         assert!(
             error.contains("not a JustPlan database"),
             "unexpected error: {error}"
@@ -365,18 +379,18 @@ mod tests {
         let dir = root.join("data");
         drop(open_database(&dir, &root.join("appdata")).unwrap());
 
-        assert!(validate_database(&dir));
+        assert!(validate_database(&dir.join(DB_FILE_NAME)));
     }
 
     #[test]
-    fn validate_accepts_an_older_database_without_migrating_it() {
+    fn validate_accepts_an_older_renamed_database_without_migrating_it() {
         let root = temp_dir("validate-older");
-        let dir = root.join("data");
-        write_v1_database(&dir);
+        let path = root.join("data").join("archive.db");
+        write_v1_database_at(&path);
 
-        assert!(validate_database(&dir));
+        assert!(validate_database(&path));
 
-        let conn = Connection::open(dir.join(DB_FILE_NAME)).unwrap();
+        let conn = Connection::open(&path).unwrap();
         assert_eq!(current_version(&conn).unwrap(), 1);
     }
 
@@ -386,7 +400,7 @@ mod tests {
 
         let missing = root.join("missing");
         fs::create_dir_all(&missing).unwrap();
-        assert!(!validate_database(&missing));
+        assert!(!validate_database(&missing.join(DB_FILE_NAME)));
 
         let foreign = root.join("foreign");
         fs::create_dir_all(&foreign).unwrap();
@@ -394,7 +408,7 @@ mod tests {
             .unwrap()
             .execute_batch("CREATE TABLE other (x INTEGER);")
             .unwrap();
-        assert!(!validate_database(&foreign));
+        assert!(!validate_database(&foreign.join(DB_FILE_NAME)));
 
         let newer = root.join("newer");
         fs::create_dir_all(&newer).unwrap();
@@ -404,11 +418,11 @@ mod tests {
         conn.execute("INSERT INTO schema_version (version) VALUES (99)", [])
             .unwrap();
         drop(conn);
-        assert!(!validate_database(&newer));
+        assert!(!validate_database(&newer.join(DB_FILE_NAME)));
 
         let garbage = root.join("garbage");
         fs::create_dir_all(&garbage).unwrap();
         fs::write(garbage.join(DB_FILE_NAME), b"not sqlite").unwrap();
-        assert!(!validate_database(&garbage));
+        assert!(!validate_database(&garbage.join(DB_FILE_NAME)));
     }
 }

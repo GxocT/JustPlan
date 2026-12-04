@@ -355,7 +355,7 @@ export default function App() {
           <SettingsScreen
             language={language}
             onLanguageChange={changeLanguage}
-            databaseDirectory={dbInfo?.directory ?? ""}
+            databasePath={dbInfo?.path ?? ""}
             onDatabaseLoaded={() => void reloadAll()}
           />
         ) : (

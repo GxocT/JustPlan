@@ -47,12 +47,12 @@ const catalog = {
   "settings.language.en": "English",
   "settings.language.ru": "Russian",
   "settings.general.database": "Database",
-  "settings.general.currentDirectory": "Current database directory",
-  "settings.general.chooseDirectory": "Choose folder",
+  "settings.general.currentFile": "Current database file",
+  "settings.general.chooseFile": "Choose file",
   "settings.general.load": "Load",
   "settings.general.loading": "Loading…",
   "settings.general.databaseHint":
-    "Load opens an existing JustPlan database. The current data stays unchanged until Load is activated.",
+    "Load opens an existing JustPlan database file. Any file name works; the current data stays unchanged until Load is activated.",
   "settings.general.loadFailed":
     "Could not load that database. The current database is still active.",
 } as const;

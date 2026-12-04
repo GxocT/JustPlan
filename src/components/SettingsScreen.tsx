@@ -10,7 +10,7 @@ type Section = "general";
 interface SettingsScreenProps {
   language: Language;
   onLanguageChange(language: Language): void;
-  databaseDirectory: string;
+  databasePath: string;
   // App re-reads every piece of state after a successful database switch.
   onDatabaseLoaded(): void;
 }
@@ -20,29 +20,29 @@ interface SettingsScreenProps {
 export function SettingsScreen({
   language,
   onLanguageChange,
-  databaseDirectory,
+  databasePath,
   onDatabaseLoaded,
 }: SettingsScreenProps) {
   const t = useT();
   const [section, setSection] = useState<Section>("general");
-  const [pendingDirectory, setPendingDirectory] = useState<string | null>(null);
+  const [pendingPath, setPendingPath] = useState<string | null>(null);
   const [pendingValid, setPendingValid] = useState(false);
   const [loading, setLoading] = useState(false);
   const [loadError, setLoadError] = useState("");
   const selection = useRef(0);
 
   const canLoad =
-    pendingDirectory !== null &&
+    pendingPath !== null &&
     pendingValid &&
-    pendingDirectory !== databaseDirectory &&
+    pendingPath !== databasePath &&
     !loading;
 
-  async function chooseDirectory() {
-    const selected = await api.pickDatabaseDirectory();
+  async function chooseFile() {
+    const selected = await api.pickDatabaseFile();
     if (!selected) return;
     const request = ++selection.current;
     setLoadError("");
-    setPendingDirectory(selected);
+    setPendingPath(selected);
     setPendingValid(false);
     // Invalid selections leave Load inactive and show no error dialog.
     const valid = await api.validateDatabase(selected);
@@ -50,12 +50,12 @@ export function SettingsScreen({
   }
 
   async function handleLoad() {
-    if (!canLoad || pendingDirectory === null) return;
+    if (!canLoad || pendingPath === null) return;
     setLoading(true);
     setLoadError("");
     try {
-      await api.loadDatabase(pendingDirectory);
-      setPendingDirectory(null);
+      await api.loadDatabase(pendingPath);
+      setPendingPath(null);
       setPendingValid(false);
       onDatabaseLoaded();
     } catch (error) {
@@ -120,25 +120,25 @@ export function SettingsScreen({
               {t("settings.general.database")}
             </legend>
             <label
-              htmlFor="database-directory"
+              htmlFor="database-path"
               className="mb-1 block text-xs text-muted"
             >
-              {t("settings.general.currentDirectory")}
+              {t("settings.general.currentFile")}
             </label>
             <div className="flex items-center gap-2">
               <input
-                id="database-directory"
+                id="database-path"
                 readOnly
-                value={pendingDirectory ?? databaseDirectory}
+                value={pendingPath ?? databasePath}
                 aria-describedby="database-hint"
                 className="min-w-0 flex-1 rounded-lg border border-line bg-input px-3 py-2 text-sm text-ink"
               />
               <button
                 type="button"
-                onClick={chooseDirectory}
+                onClick={chooseFile}
                 className="shrink-0 rounded-lg border border-line px-3 py-1.5 text-sm hover:bg-sunken"
               >
-                {t("settings.general.chooseDirectory")}
+                {t("settings.general.chooseFile")}
               </button>
               <button
                 type="button"

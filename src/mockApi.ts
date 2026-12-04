@@ -318,37 +318,42 @@ export function setSetting(key: string, value: string): void {
   persist();
 }
 
-// Simulated database location: the harness never touches real files. The path
-// lives in settings so it survives reloads like the real bootstrap config.
-const DB_DIRECTORY_KEY = "database_directory";
-const DEFAULT_DB_DIRECTORY = "C:\\JustPlan\\data";
+// Simulated database file: the harness never touches real files. The path lives
+// in settings so it survives reloads like the real bootstrap config.
+const DB_PATH_KEY = "database_path";
+const DEFAULT_DB_PATH = "C:\\JustPlan\\data\\planner.db";
+
+function parentDirectory(path: string): string {
+  const index = Math.max(path.lastIndexOf("\\"), path.lastIndexOf("/"));
+  return index > 0 ? path.slice(0, index) : path;
+}
 
 export function getDatabaseInfo(): DatabaseInfoDto {
-  const directory = state.settings[DB_DIRECTORY_KEY] ?? DEFAULT_DB_DIRECTORY;
-  return { directory, path: `${directory}\\planner.db` };
+  const path = state.settings[DB_PATH_KEY] ?? DEFAULT_DB_PATH;
+  return { directory: parentDirectory(path), path };
 }
 
 // Any non-empty path without the word "invalid" validates, so the disabled
 // Load path stays testable in the harness.
-export function validateDatabase(directory: string): boolean {
-  const trimmed = directory.trim();
+export function validateDatabase(path: string): boolean {
+  const trimmed = path.trim();
   return trimmed !== "" && !trimmed.toLowerCase().includes("invalid");
 }
 
-export function loadDatabase(directory: string): DatabaseInfoDto {
-  const trimmed = directory.trim();
+export function loadDatabase(path: string): DatabaseInfoDto {
+  const trimmed = path.trim();
   if (!validateDatabase(trimmed)) {
-    throw new Error("not a valid JustPlan database directory");
+    throw new Error("not a valid JustPlan database file");
   }
-  state.settings[DB_DIRECTORY_KEY] = trimmed;
+  state.settings[DB_PATH_KEY] = trimmed;
   persist();
   return getDatabaseInfo();
 }
 
-export function pickDatabaseDirectory(): string | null {
+export function pickDatabaseFile(): string | null {
   const next = window.prompt(
-    'Simulated database directory (include "invalid" to test a rejected path)',
-    getDatabaseInfo().directory,
+    'Simulated database file (include "invalid" to test a rejected path)',
+    getDatabaseInfo().path,
   );
   const trimmed = next?.trim() ?? "";
   return trimmed === "" ? null : trimmed;

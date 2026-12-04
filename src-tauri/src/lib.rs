@@ -49,29 +49,29 @@ fn database_info(db: &DatabaseState) -> Result<DatabaseInfoDto, String> {
     })
 }
 
-/// Re-validates a candidate directory, opens it, writes the bootstrap config
-/// and only then swaps the live connection. Any failure leaves the current
-/// database active and untouched.
+/// Re-validates a candidate database file, opens it, writes the bootstrap
+/// config and only then swaps the live connection. Any failure leaves the
+/// current database active and untouched.
 fn swap_database(
     current: &mut DatabaseState,
     config_paths: &ConfigPaths,
-    directory: &str,
+    path: &str,
 ) -> Result<DatabaseInfoDto, String> {
-    let dir = Path::new(directory);
-    if !db::validate_database(dir) {
-        return Err(format!(
-            "{} does not contain a supported {}",
-            dir.display(),
-            db::DB_FILE_NAME
-        ));
+    let file = Path::new(path);
+    if !db::validate_database(file) {
+        return Err(format!("{path} is not a supported JustPlan database"));
     }
-    let handle = db::open_existing(dir)?;
+    let handle = db::open_existing(file)?;
     let config = AppConfig {
-        database_directory: Some(directory.to_string()),
+        database_path: Some(path.to_string()),
     };
     config::write_config(config_paths, &config)?;
     let info = DatabaseInfoDto {
-        directory: directory.to_string(),
+        directory: file
+            .parent()
+            .ok_or_else(|| "the database path has no parent directory".to_string())?
+            .display()
+            .to_string(),
         path: handle.path.display().to_string(),
     };
     let previous = std::mem::replace(
@@ -180,17 +180,17 @@ fn get_database_info(state: State<AppState>) -> Result<DatabaseInfoDto, String> 
     database_info(&current)
 }
 
-/// Non-migrating check for the picker: invalid directories are simply `false`,
-/// so the UI can keep Load inactive without an error dialog.
+/// Non-migrating check for the picker: invalid files are simply `false`, so
+/// the UI can keep Load inactive without an error dialog.
 #[tauri::command]
-fn validate_database(directory: String) -> bool {
-    db::validate_database(Path::new(&directory))
+fn validate_database(path: String) -> bool {
+    db::validate_database(Path::new(&path))
 }
 
 #[tauri::command]
-fn load_database(state: State<AppState>, directory: String) -> Result<DatabaseInfoDto, String> {
+fn load_database(state: State<AppState>, path: String) -> Result<DatabaseInfoDto, String> {
     let mut current = state.db.lock().map_err(|e| e.to_string())?;
-    swap_database(&mut current, &state.config_paths, &directory)
+    swap_database(&mut current, &state.config_paths, &path)
 }
 
 #[cfg_attr(mobile, tauri::mobile_entry_point)]
@@ -208,19 +208,18 @@ pub fn run() {
             let primary = exe_dir.join("data");
             let fallback = app.path().app_data_dir()?;
             let config_paths = ConfigPaths::new(&exe_dir, &fallback);
-            let configured = config::read_config(&config_paths)
-                .and_then(|config| config.database_directory);
+            let configured = config::read_config(&config_paths).and_then(|config| config.database_path);
             // A configured database wins; if it cannot be opened the portable
             // default is used and the failure is logged, so the drive can
             // return later without losing the choice.
             let handle = match configured.as_deref() {
-                Some(dir) => match db::open_existing(Path::new(dir)) {
+                Some(path) => match db::open_existing(Path::new(path)) {
                     Ok(handle) => handle,
                     Err(error) => {
                         db::log_message(
                             &fallback,
                             &format!(
-                                "could not open configured database {dir}: {error}; using the portable database"
+                                "could not open configured database {path}: {error}; using the portable database"
                             ),
                         );
                         db::open_database(&primary, &fallback)?
@@ -263,6 +262,7 @@ pub fn run() {
 mod tests {
     use super::*;
     use crate::db::{CURRENT_SCHEMA_VERSION, current_version, open_database, temp_dir};
+    use std::fs;
 
     fn opened_state(dir: &Path) -> DatabaseState {
         let handle = open_database(dir, dir).unwrap();
@@ -281,20 +281,43 @@ mod tests {
         // Create the second database separately and close it before the switch.
         drop(open_database(&second, &second).unwrap());
         let config = ConfigPaths::new(&root.join("config"), &root.join("config-app"));
-        let second_text = second.to_string_lossy().to_string();
+        let second_file = second.join(db::DB_FILE_NAME);
+        let second_file_text = second_file.to_string_lossy().to_string();
 
-        let info = swap_database(&mut current, &config, &second_text).unwrap();
+        let info = swap_database(&mut current, &config, &second_file_text).unwrap();
 
-        assert_eq!(info.directory, second_text);
-        assert_eq!(current.path, second.join(db::DB_FILE_NAME));
+        assert_eq!(info.directory, second.display().to_string());
+        assert_eq!(info.path, second_file_text);
+        assert_eq!(current.path, second_file);
         assert_eq!(
             current_version(&current.conn).unwrap(),
             CURRENT_SCHEMA_VERSION
         );
         assert_eq!(
-            config::read_config(&config).unwrap().database_directory,
-            Some(second_text)
+            config::read_config(&config).unwrap().database_path,
+            Some(second_file_text)
         );
+    }
+
+    #[test]
+    fn a_switch_accepts_a_renamed_database_file() {
+        let root = temp_dir("swap-renamed");
+        let first = root.join("first");
+        let mut current = opened_state(&first);
+        let moved = root.join("archive").join("my plan.sqlite");
+        drop(open_database(&root.join("archive"), &root.join("archive")).unwrap());
+        fs::rename(
+            root.join("archive").join(db::DB_FILE_NAME),
+            &moved,
+        )
+        .unwrap();
+        let config = ConfigPaths::new(&root.join("config"), &root.join("config-app"));
+        let moved_text = moved.to_string_lossy().to_string();
+
+        let info = swap_database(&mut current, &config, &moved_text).unwrap();
+
+        assert_eq!(info.path, moved_text);
+        assert_eq!(current.path, moved);
     }
 
     #[test]
@@ -305,7 +328,11 @@ mod tests {
         let original_path = initial.path.clone();
         let mut current = initial;
         let config = ConfigPaths::new(&root.join("config"), &root.join("config-app"));
-        let missing = root.join("missing").to_string_lossy().to_string();
+        let missing = root
+            .join("missing")
+            .join(db::DB_FILE_NAME)
+            .to_string_lossy()
+            .to_string();
 
         let error = swap_database(&mut current, &config, &missing).unwrap_err();
 
@@ -350,9 +377,12 @@ mod tests {
                 .join("config-app")
                 .join(crate::config::CONFIG_FILE_NAME),
         };
-        let second_text = second.to_string_lossy().to_string();
+        let second_file_text = second
+            .join(db::DB_FILE_NAME)
+            .to_string_lossy()
+            .to_string();
 
-        let error = swap_database(&mut current, &config, &second_text).unwrap_err();
+        let error = swap_database(&mut current, &config, &second_file_text).unwrap_err();
 
         assert!(error.contains("config"), "unexpected error: {error}");
         assert_eq!(current.path, original_path);
