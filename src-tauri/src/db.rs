@@ -2,11 +2,16 @@ use std::fs;
 use std::path::{Path, PathBuf};
 
 use chrono::Local;
-use rusqlite::Connection;
+use rusqlite::{Connection, OpenFlags};
 
 pub const DB_FILE_NAME: &str = "planner.db";
 pub const LOG_FILE_NAME: &str = "planner.log";
 
+/// Highest schema version this build understands. Databases above it are
+/// rejected instead of being opened by an older build.
+pub const CURRENT_SCHEMA_VERSION: i64 = 2;
+
+#[derive(Debug)]
 pub struct DbHandle {
     pub path: PathBuf,
     pub conn: Connection,
@@ -50,6 +55,71 @@ fn try_open_in(dir: &Path) -> Option<DbHandle> {
     Some(DbHandle { path, conn })
 }
 
+/// Opens an existing JustPlan database in `dir` without creating anything.
+/// Missing files, non-JustPlan databases and databases from a newer build are
+/// rejected with distinct errors; older valid databases are migrated.
+pub fn open_existing(dir: &Path) -> Result<DbHandle, String> {
+    let path = dir.join(DB_FILE_NAME);
+    if !path.is_file() {
+        return Err(format!("{} does not contain {DB_FILE_NAME}", dir.display()));
+    }
+    let conn = Connection::open_with_flags(&path, OpenFlags::SQLITE_OPEN_READ_WRITE)
+        .map_err(|e| format!("could not open {}: {e}", path.display()))?;
+    inspect_schema(&conn)?;
+    conn.pragma_update(None, "journal_mode", "WAL")
+        .map_err(|e| format!("could not enable WAL on {}: {e}", path.display()))?;
+    conn.pragma_update(None, "foreign_keys", "ON")
+        .map_err(|e| format!("could not enable foreign keys on {}: {e}", path.display()))?;
+    migrate(&conn)?;
+    let handle = DbHandle { path, conn };
+    log_chosen_path(&handle);
+    Ok(handle)
+}
+
+/// Quick, non-migrating check used by the database picker: the directory must
+/// contain `planner.db`, it must be a JustPlan database and its schema must not
+/// be newer than this build. Never mutates the file.
+pub fn validate_database(dir: &Path) -> bool {
+    let path = dir.join(DB_FILE_NAME);
+    if !path.is_file() {
+        return false;
+    }
+    let Ok(conn) = Connection::open_with_flags(&path, OpenFlags::SQLITE_OPEN_READ_WRITE) else {
+        return false;
+    };
+    if conn.pragma_update(None, "query_only", true).is_err() {
+        return false;
+    }
+    inspect_schema(&conn).is_ok()
+}
+
+/// Verifies that `conn` points at a JustPlan database with a schema version
+/// this build understands. Read-only: it creates and migrates nothing.
+fn inspect_schema(conn: &Connection) -> Result<i64, String> {
+    let has_table: i64 = conn
+        .query_row(
+            "SELECT EXISTS(SELECT 1 FROM sqlite_master WHERE type = 'table' AND name = 'schema_version')",
+            [],
+            |row| row.get(0),
+        )
+        .map_err(|e| format!("not a JustPlan database: {e}"))?;
+    if has_table == 0 {
+        return Err("not a JustPlan database: missing schema_version".to_string());
+    }
+    let version: Option<i64> = conn
+        .query_row("SELECT MAX(version) FROM schema_version", [], |row| row.get(0))
+        .map_err(|e| format!("not a JustPlan database: {e}"))?;
+    let version = version
+        .filter(|version| *version >= 1)
+        .ok_or_else(|| "not a JustPlan database: no schema version".to_string())?;
+    if version > CURRENT_SCHEMA_VERSION {
+        return Err(format!(
+            "database schema version {version} is newer than supported version {CURRENT_SCHEMA_VERSION}"
+        ));
+    }
+    Ok(version)
+}
+
 fn log_chosen_path(handle: &DbHandle) {
     let line = format!(
         "{} using database {}\n",
@@ -64,7 +134,7 @@ fn log_chosen_path(handle: &DbHandle) {
     }
 }
 
-const SCHEMA_V1: &str = "
+pub(crate) const SCHEMA_V1: &str = "
 CREATE TABLE projects (
     id INTEGER PRIMARY KEY,
     name TEXT NOT NULL,
@@ -96,17 +166,46 @@ pub(crate) fn current_version(conn: &Connection) -> rusqlite::Result<i64> {
 }
 
 /// The tiny migration runner: applies every unapplied schema step in order.
-pub fn migrate(conn: &Connection) -> rusqlite::Result<()> {
-    let version = current_version(conn)?;
+/// Databases from a newer build are rejected instead of being touched.
+pub fn migrate(conn: &Connection) -> Result<(), String> {
+    let version = current_version(conn).map_err(|e| e.to_string())?;
+    if version > CURRENT_SCHEMA_VERSION {
+        return Err(format!(
+            "database schema version {version} is newer than supported version {CURRENT_SCHEMA_VERSION}"
+        ));
+    }
     if version < 1 {
-        conn.execute_batch(SCHEMA_V1)?;
-        conn.execute("INSERT INTO schema_version (version) VALUES (1)", [])?;
+        conn.execute_batch(SCHEMA_V1).map_err(|e| e.to_string())?;
+        conn.execute("INSERT INTO schema_version (version) VALUES (1)", [])
+            .map_err(|e| e.to_string())?;
+    }
+    if version < 2 {
+        conn.execute_batch("ALTER TABLE projects ADD COLUMN icon_image TEXT NULL;")
+            .map_err(|e| e.to_string())?;
+        conn.execute("INSERT INTO schema_version (version) VALUES (2)", [])
+            .map_err(|e| e.to_string())?;
     }
     Ok(())
 }
 
 pub fn now_iso() -> String {
     Local::now().to_rfc3339()
+}
+
+/// Appends a timestamped line to `planner.log` in `log_dir` and stderr. Logging
+/// never fails the caller: an unwritable log is silently skipped.
+pub fn log_message(log_dir: &Path, message: &str) {
+    let line = format!("{} {message}\n", Local::now().to_rfc3339());
+    eprint!("{line}");
+    let _ = fs::create_dir_all(log_dir);
+    if let Ok(mut file) = fs::OpenOptions::new()
+        .create(true)
+        .append(true)
+        .open(log_dir.join(LOG_FILE_NAME))
+    {
+        use std::io::Write;
+        let _ = file.write_all(line.as_bytes());
+    }
 }
 
 /// Returns a fresh temporary directory unique to this test process.
@@ -176,5 +275,140 @@ mod tests {
         let handle = open_database(&primary, &root.join("appdata")).unwrap();
         let log = fs::read_to_string(primary.join(LOG_FILE_NAME)).unwrap();
         assert!(log.contains(&handle.path.display().to_string()));
+    }
+
+    fn write_v1_database(dir: &Path) {
+        fs::create_dir_all(dir).unwrap();
+        let conn = Connection::open(dir.join(DB_FILE_NAME)).unwrap();
+        conn.execute_batch(SCHEMA_V1).unwrap();
+        conn.execute_batch("CREATE TABLE schema_version (version INTEGER NOT NULL);")
+            .unwrap();
+        conn.execute("INSERT INTO schema_version (version) VALUES (1)", [])
+            .unwrap();
+    }
+
+    #[test]
+    fn open_existing_migrates_an_older_valid_database() {
+        let root = temp_dir("open-existing-v1");
+        let dir = root.join("data");
+        write_v1_database(&dir);
+
+        let handle = open_existing(&dir).unwrap();
+
+        assert_eq!(handle.path, dir.join(DB_FILE_NAME));
+        assert_eq!(current_version(&handle.conn).unwrap(), CURRENT_SCHEMA_VERSION);
+        let columns: Vec<String> = handle
+            .conn
+            .prepare("SELECT name FROM pragma_table_info('projects') ORDER BY cid")
+            .unwrap()
+            .query_map([], |row| row.get::<_, String>(0))
+            .unwrap()
+            .collect::<Result<Vec<_>, _>>()
+            .unwrap();
+        assert!(columns.contains(&"icon_image".to_string()));
+    }
+
+    #[test]
+    fn open_existing_rejects_a_directory_without_a_database() {
+        let dir = temp_dir("open-existing-missing");
+        let error = open_existing(&dir).unwrap_err();
+        assert!(error.contains(DB_FILE_NAME), "unexpected error: {error}");
+    }
+
+    #[test]
+    fn open_existing_rejects_a_non_justplan_database() {
+        let dir = temp_dir("open-existing-foreign");
+        fs::create_dir_all(&dir).unwrap();
+        let conn = Connection::open(dir.join(DB_FILE_NAME)).unwrap();
+        conn.execute_batch("CREATE TABLE something_else (x INTEGER);")
+            .unwrap();
+        drop(conn);
+
+        let error = open_existing(&dir).unwrap_err();
+        assert!(
+            error.contains("not a JustPlan database"),
+            "unexpected error: {error}"
+        );
+    }
+
+    #[test]
+    fn open_existing_rejects_a_newer_schema() {
+        let dir = temp_dir("open-existing-newer");
+        fs::create_dir_all(&dir).unwrap();
+        let conn = Connection::open(dir.join(DB_FILE_NAME)).unwrap();
+        conn.execute_batch("CREATE TABLE schema_version (version INTEGER NOT NULL);")
+            .unwrap();
+        conn.execute("INSERT INTO schema_version (version) VALUES (99)", [])
+            .unwrap();
+        drop(conn);
+
+        let error = open_existing(&dir).unwrap_err();
+        assert!(error.contains("newer"), "unexpected error: {error}");
+    }
+
+    #[test]
+    fn open_existing_rejects_a_file_that_is_not_sqlite() {
+        let dir = temp_dir("open-existing-garbage");
+        fs::create_dir_all(&dir).unwrap();
+        fs::write(dir.join(DB_FILE_NAME), b"definitely not sqlite").unwrap();
+
+        let error = open_existing(&dir).unwrap_err();
+        assert!(
+            error.contains("not a JustPlan database"),
+            "unexpected error: {error}"
+        );
+    }
+
+    #[test]
+    fn validate_accepts_a_current_database_without_migrating() {
+        let root = temp_dir("validate-current");
+        let dir = root.join("data");
+        drop(open_database(&dir, &root.join("appdata")).unwrap());
+
+        assert!(validate_database(&dir));
+    }
+
+    #[test]
+    fn validate_accepts_an_older_database_without_migrating_it() {
+        let root = temp_dir("validate-older");
+        let dir = root.join("data");
+        write_v1_database(&dir);
+
+        assert!(validate_database(&dir));
+
+        let conn = Connection::open(dir.join(DB_FILE_NAME)).unwrap();
+        assert_eq!(current_version(&conn).unwrap(), 1);
+    }
+
+    #[test]
+    fn validate_rejects_missing_foreign_newer_and_garbage_databases() {
+        let root = temp_dir("validate-reject");
+
+        let missing = root.join("missing");
+        fs::create_dir_all(&missing).unwrap();
+        assert!(!validate_database(&missing));
+
+        let foreign = root.join("foreign");
+        fs::create_dir_all(&foreign).unwrap();
+        Connection::open(foreign.join(DB_FILE_NAME))
+            .unwrap()
+            .execute_batch("CREATE TABLE other (x INTEGER);")
+            .unwrap();
+        assert!(!validate_database(&foreign));
+
+        let newer = root.join("newer");
+        fs::create_dir_all(&newer).unwrap();
+        let conn = Connection::open(newer.join(DB_FILE_NAME)).unwrap();
+        conn.execute_batch("CREATE TABLE schema_version (version INTEGER NOT NULL);")
+            .unwrap();
+        conn.execute("INSERT INTO schema_version (version) VALUES (99)", [])
+            .unwrap();
+        drop(conn);
+        assert!(!validate_database(&newer));
+
+        let garbage = root.join("garbage");
+        fs::create_dir_all(&garbage).unwrap();
+        fs::write(garbage.join(DB_FILE_NAME), b"not sqlite").unwrap();
+        assert!(!validate_database(&garbage));
     }
 }

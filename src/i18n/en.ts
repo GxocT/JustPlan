@@ -2,8 +2,7 @@ const catalog = {
   "rail.addProject": "Add project",
   "rail.settings": "Settings",
   "rail.themeToggle": "Switch light/dark theme",
-  "chip.menu.rename": "Rename",
-  "chip.menu.delete": "Delete",
+  "chip.menu.settings": "Settings",
   "chip.menu.label": (name: string) => `Actions for project ${name}`,
   "column.backlog": "Backlog",
   "column.todo": "To-Do",
@@ -15,7 +14,6 @@ const catalog = {
   "week.collapse": "Collapse week strip",
   "week.expand": "Expand week strip",
   "dialog.addProject.title": "New project",
-  "dialog.renameProject.title": "Rename project",
   "dialog.name.placeholder": "Project name",
   "dialog.action.save": "Save",
   "dialog.action.cancel": "Cancel",
@@ -32,14 +30,44 @@ const catalog = {
   "detail.save": "Save",
   "detail.delete": "Delete task",
   "detail.fieldsRequired": "Title and description are both required.",
+  "projectSettings.title": "Project settings",
+  "projectSettings.nameLabel": "Name",
+  "projectSettings.colorLabel": "Color",
+  "projectSettings.imageLabel": "Image",
+  "projectSettings.imageChoose": "Choose image",
+  "projectSettings.imageRemove": "Remove image",
+  "projectSettings.imageError": "That file could not be read as an image.",
+  "projectSettings.previewLabel": "Chip preview",
+  "projectSettings.delete": "Delete project",
+  "projectSettings.saveError": "Could not save the project. Try again.",
+  "settings.title": "Settings",
+  "settings.sectionsLabel": "Settings sections",
+  "settings.section.general": "General",
+  "settings.general.language": "Language",
+  "settings.language.en": "English",
+  "settings.language.ru": "Russian",
+  "settings.general.database": "Database",
+  "settings.general.currentDirectory": "Current database directory",
+  "settings.general.chooseDirectory": "Choose folder",
+  "settings.general.load": "Load",
+  "settings.general.loading": "Loading…",
+  "settings.general.databaseHint":
+    "Load opens an existing JustPlan database. The current data stays unchanged until Load is activated.",
+  "settings.general.loadFailed":
+    "Could not load that database. The current database is still active.",
 } as const;
 
 export type MessageKey = keyof typeof catalog;
 
-export function t(key: MessageKey, ...args: string[]): string {
-  const entry = catalog[key];
-  return typeof entry === "function" ? entry(args[0] ?? "") : entry;
-}
+type CatalogValue<T> = T extends (...args: never[]) => string
+  ? (...args: string[]) => string
+  : string;
 
-// BCP-47 locale of the active UI language; drives date formatting.
-export const locale = "en-GB";
+// The same typed key set with each entry keeping its shape: string keys stay
+// strings, interpolation keys stay functions. A missing or extra key is a
+// compile error in every catalog.
+export type Catalog = {
+  [K in MessageKey]: CatalogValue<(typeof catalog)[K]>;
+};
+
+export const en: Catalog = catalog;

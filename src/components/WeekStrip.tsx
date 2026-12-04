@@ -1,13 +1,8 @@
-import { locale, t } from "../i18n";
+import { useMemo } from "react";
+import { useI18n } from "../i18n";
 import type { WeekViewDto } from "../types";
 import { cn } from "../utils";
 import { ChevronIcon } from "./Icons";
-
-const headerFormat = new Intl.DateTimeFormat(locale, {
-  weekday: "short",
-  day: "numeric",
-  month: "short",
-});
 
 interface WeekStripProps {
   view: WeekViewDto;
@@ -17,6 +12,17 @@ interface WeekStripProps {
 }
 
 export function WeekStrip({ view, collapsed, onToggleCollapse, onOpenTask }: WeekStripProps) {
+  const { t, localeTag } = useI18n();
+  // Rebuilt from the active locale so headers change with the language.
+  const headerFormat = useMemo(
+    () =>
+      new Intl.DateTimeFormat(localeTag, {
+        weekday: "short",
+        day: "numeric",
+        month: "short",
+      }),
+    [localeTag],
+  );
   return (
     <section className="flex items-start gap-2 px-3 pt-3">
       <div className="grid min-w-0 flex-1 grid-cols-7 gap-2">

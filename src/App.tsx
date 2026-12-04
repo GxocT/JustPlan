@@ -1,20 +1,24 @@
 import { useCallback, useEffect, useRef, useState } from "react";
 import { api, SETTINGS_KEYS } from "./api";
 import { Board } from "./components/Board";
-import { ConfirmDialog, NameDialog } from "./components/Dialogs";
+import { NameDialog } from "./components/Dialogs";
+import { ProjectSettingsDialog } from "./components/ProjectSettingsDialog";
 import { Rail } from "./components/Rail";
+import { SettingsScreen } from "./components/SettingsScreen";
 import { TaskDetail, type DetailState } from "./components/TaskDetail";
 import { WeekStrip } from "./components/WeekStrip";
-import { t } from "./i18n";
-import type { BoardDto, ProjectDto, TaskDto, TaskStatus, WeekViewDto } from "./types";
+import { setLanguage, useI18n, useT, type Language } from "./i18n";
+import type {
+  BoardDto,
+  DatabaseInfoDto,
+  ProjectDto,
+  TaskDto,
+  TaskStatus,
+  WeekViewDto,
+} from "./types";
 
 type Theme = "light" | "dark";
-
-interface NameDialogState {
-  mode: "add" | "rename";
-  projectId?: number;
-  initialName?: string;
-}
+type View = "board" | "settings";
 
 function allTasks(board: BoardDto): TaskDto[] {
   return [...board.backlog, ...board.todo, ...board.inProgress, ...board.done];
@@ -60,6 +64,8 @@ function applyBoardMove(
 }
 
 export default function App() {
+  const { language } = useI18n();
+  const [ready, setReady] = useState(false);
   const [projects, setProjects] = useState<ProjectDto[]>([]);
   const [activeProjectId, setActiveProjectId] = useState<number | null>(null);
   const [board, setBoard] = useState<BoardDto | null>(null);
@@ -68,31 +74,47 @@ export default function App() {
   const [theme, setTheme] = useState<Theme>("light");
   const themeExplicit = useRef(false);
   const [detail, setDetail] = useState<DetailState | null>(null);
-  const [nameDialog, setNameDialog] = useState<NameDialogState | null>(null);
-  const [confirmProjectId, setConfirmProjectId] = useState<number | null>(null);
+  const [nameDialogOpen, setNameDialogOpen] = useState(false);
+  const [settingsProjectId, setSettingsProjectId] = useState<number | null>(null);
+  const [view, setView] = useState<View>("board");
+  const [dbInfo, setDbInfo] = useState<DatabaseInfoDto | null>(null);
+  const [dataEpoch, setDataEpoch] = useState(0);
 
   const selectProject = useCallback((id: number) => {
     setActiveProjectId(id);
+    setView("board");
     void api.setSetting(SETTINGS_KEYS.lastActiveProject, String(id));
   }, []);
 
-  // Startup load: projects, persisted UI state and the week view.
+  // Startup load: the stored language, projects, persisted UI state and the
+  // week view. Rendering waits behind `ready` so Russian never flashes English.
   useEffect(() => {
     void (async () => {
-      const [list, collapsed, lastActive, week] = await Promise.all([
+      const [list, collapsed, lastActive, week, storedLanguage, info] = await Promise.all([
         api.listProjects(),
         api.getSetting(SETTINGS_KEYS.weekCollapsed),
         api.getSetting(SETTINGS_KEYS.lastActiveProject),
         api.getWeekView(),
+        api.getSetting(SETTINGS_KEYS.language),
+        api.getDatabaseInfo(),
       ]);
+      if (storedLanguage === "en" || storedLanguage === "ru") {
+        setLanguage(storedLanguage);
+      }
       setProjects(list);
       setWeekCollapsed(collapsed === "1");
       setWeekView(week);
+      setDbInfo(info);
       const stored = list.find((p) => p.id === Number(lastActive));
       const initial = stored ?? list[0] ?? null;
       if (initial) setActiveProjectId(initial.id);
+      setReady(true);
     })();
   }, []);
+
+  useEffect(() => {
+    document.documentElement.lang = language;
+  }, [language]);
 
   // Theme: a stored choice wins; without one the app follows the OS preference
   // and keeps tracking it until the user makes an explicit switch.
@@ -132,7 +154,7 @@ export default function App() {
     return () => {
       cancelled = true;
     };
-  }, [activeProjectId]);
+  }, [activeProjectId, dataEpoch]);
 
   const refreshWeek = useCallback(() => {
     void api.getWeekView().then(setWeekView);
@@ -156,24 +178,73 @@ export default function App() {
     await api.setSetting(SETTINGS_KEYS.weekCollapsed, next ? "1" : "0");
   }
 
+  function changeLanguage(next: Language) {
+    setLanguage(next);
+    void api.setSetting(SETTINGS_KEYS.language, next);
+  }
+
+  // Single reload path after a database switch: every piece of persisted state
+  // comes from the newly active database, and `dataEpoch` refetches the board
+  // even when project ids overlap between the two databases.
+  const reloadAll = useCallback(async () => {
+    const [info, list, collapsed, lastActive, week, storedLanguage, storedTheme] =
+      await Promise.all([
+        api.getDatabaseInfo(),
+        api.listProjects(),
+        api.getSetting(SETTINGS_KEYS.weekCollapsed),
+        api.getSetting(SETTINGS_KEYS.lastActiveProject),
+        api.getWeekView(),
+        api.getSetting(SETTINGS_KEYS.language),
+        api.getSetting(SETTINGS_KEYS.theme),
+      ]);
+    setDbInfo(info);
+    setProjects(list);
+    setWeekCollapsed(collapsed === "1");
+    setWeekView(week);
+    if (storedLanguage === "en" || storedLanguage === "ru") {
+      setLanguage(storedLanguage);
+    }
+    if (storedTheme === "light" || storedTheme === "dark") {
+      themeExplicit.current = true;
+      setTheme(storedTheme);
+    } else {
+      themeExplicit.current = false;
+      setTheme(matchMedia("(prefers-color-scheme: dark)").matches ? "dark" : "light");
+    }
+    const stored = list.find((p) => p.id === Number(lastActive));
+    const initial = stored ?? list[0] ?? null;
+    setActiveProjectId(initial ? initial.id : null);
+    setDataEpoch((epoch) => epoch + 1);
+  }, []);
+
   async function submitNameDialog(name: string) {
-    if (!nameDialog) return;
     try {
-      if (nameDialog.mode === "add") {
-        const created = await api.addProject(name);
-        // Idempotent append: React dev StrictMode re-invokes updater functions.
-        setProjects((prev) => (prev.some((p) => p.id === created.id) ? prev : [...prev, created]));
-        selectProject(created.id);
-      } else if (nameDialog.projectId != null) {
-        const renamed = await api.renameProject(nameDialog.projectId, name);
-        setProjects((prev) => prev.map((p) => (p.id === renamed.id ? renamed : p)));
-      }
+      const created = await api.addProject(name);
+      // Idempotent append: React dev StrictMode re-invokes updater functions.
+      setProjects((prev) => (prev.some((p) => p.id === created.id) ? prev : [...prev, created]));
+      selectProject(created.id);
     } catch (error) {
       console.error("project name rejected", error);
     }
   }
 
-  async function confirmDeleteProject(id: number) {
+  async function saveProject(
+    id: number,
+    name: string,
+    colorIndex: number,
+    iconImage: string | null,
+  ): Promise<boolean> {
+    try {
+      const updated = await api.updateProject(id, name, colorIndex, iconImage);
+      setProjects((prev) => prev.map((p) => (p.id === updated.id ? updated : p)));
+      return true;
+    } catch (error) {
+      console.error("project save rejected", error);
+      return false;
+    }
+  }
+
+  async function deleteProject(id: number) {
     await api.deleteProject(id);
     const remaining = projects.filter((p) => p.id !== id);
     setProjects(remaining);
@@ -255,59 +326,77 @@ export default function App() {
     refreshWeek();
   }
 
+  // The dialog is looked up from the live list so it closes if the project is
+  // deleted; a stale id simply renders nothing.
+  const settingsProject = projects.find((p) => p.id === settingsProjectId) ?? null;
+
+  // Neutral shell: no localized text can flash before the stored language and
+  // first data resolve.
+  if (!ready) {
+    return <div className="size-full bg-surface" />;
+  }
+
   return (
     <div className="flex size-full overflow-hidden bg-surface text-ink">
       <Rail
         projects={projects}
         activeProjectId={activeProjectId}
         theme={theme}
+        settingsActive={view === "settings"}
         onSelectProject={selectProject}
-        onAddProject={() => setNameDialog({ mode: "add" })}
-        onRenameProject={(id) => {
-          const project = projects.find((p) => p.id === id);
-          if (project) setNameDialog({ mode: "rename", projectId: id, initialName: project.name });
-        }}
-        onDeleteProject={setConfirmProjectId}
+        onAddProject={() => setNameDialogOpen(true)}
+        onOpenProjectSettings={setSettingsProjectId}
+        onOpenSettings={() => setView("settings")}
         onToggleTheme={toggleTheme}
       />
 
       <main className="flex min-w-0 flex-1 flex-col">
-        {weekView && (
-          <WeekStrip
-            view={weekView}
-            collapsed={weekCollapsed}
-            onToggleCollapse={toggleCollapse}
-            onOpenTask={openTaskFromStrip}
-          />
-        )}
-        {board ? (
-          <Board
-            board={board}
-            onAddTask={() => setDetail({ mode: "create" })}
-            onOpenTask={openTaskFromBoard}
-            onMove={moveTask}
+        {view === "settings" ? (
+          <SettingsScreen
+            language={language}
+            onLanguageChange={changeLanguage}
+            databaseDirectory={dbInfo?.directory ?? ""}
+            onDatabaseLoaded={() => void reloadAll()}
           />
         ) : (
-          <EmptyState />
+          <>
+            {weekView && (
+              <WeekStrip
+                view={weekView}
+                collapsed={weekCollapsed}
+                onToggleCollapse={toggleCollapse}
+                onOpenTask={openTaskFromStrip}
+              />
+            )}
+            {board ? (
+              <Board
+                board={board}
+                onAddTask={() => setDetail({ mode: "create" })}
+                onOpenTask={openTaskFromBoard}
+                onMove={moveTask}
+              />
+            ) : (
+              <EmptyState />
+            )}
+          </>
         )}
       </main>
 
-      {nameDialog && (
-        <NameDialog
-          key={nameDialog.projectId ?? "add"}
-          mode={nameDialog.mode}
-          initialName={nameDialog.initialName}
-          onClose={() => setNameDialog(null)}
-          onSubmit={submitNameDialog}
-        />
+      {nameDialogOpen && (
+        <NameDialog onClose={() => setNameDialogOpen(false)} onSubmit={submitNameDialog} />
       )}
-      {confirmProjectId !== null && (
-        <ConfirmDialog
-          titleKey="dialog.deleteProject.title"
-          bodyKey="dialog.deleteProject.body"
-          confirmKey="dialog.deleteProject.confirm"
-          onClose={() => setConfirmProjectId(null)}
-          onConfirm={() => void confirmDeleteProject(confirmProjectId)}
+      {settingsProject && (
+        <ProjectSettingsDialog
+          key={settingsProject.id}
+          project={settingsProject}
+          onClose={() => setSettingsProjectId(null)}
+          onSave={(name, colorIndex, iconImage) =>
+            saveProject(settingsProject.id, name, colorIndex, iconImage)
+          }
+          onDelete={() => {
+            void deleteProject(settingsProject.id);
+            setSettingsProjectId(null);
+          }}
         />
       )}
       {detail && (
@@ -325,6 +414,7 @@ export default function App() {
 
 // Placeholder board shown while no project exists; it offers no task controls.
 function EmptyState() {
+  const t = useT();
   return (
     <div className="relative min-h-0 flex-1 p-3">
       <div className="grid size-full grid-cols-4 gap-3">

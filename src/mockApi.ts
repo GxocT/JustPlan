@@ -6,15 +6,19 @@
 // same projects, tasks, column order and settings; `?mockreset` on the URL or
 // window.__tpMock.reset() drops it back to the fresh-install empty state.
 
-import type { BoardDto, ProjectDto, TaskDto, TaskStatus, WeekViewDto } from "./types";
+import type { BoardDto, DatabaseInfoDto, ProjectDto, TaskDto, TaskStatus, WeekViewDto } from "./types";
+import { chipLabel, graphemeCount } from "./utils";
 
-const PALETTE_LEN = 12;
+const PALETTE_LEN = 16;
 const STORAGE_KEY = "tp.mock.v1";
+const MAX_ICON_IMAGE_BYTES = 512 * 1024;
+const IMAGE_DATA_URL = /^data:image\/(?:png|jpeg|webp|gif|bmp);base64,[A-Za-z0-9+/]+={0,2}$/;
 
 interface ProjectRow {
   id: number;
   name: string;
   colorIndex: number;
+  iconImage: string | null;
 }
 
 interface TaskRow {
@@ -78,9 +82,6 @@ declare global {
 }
 window.__tpMock = { reset };
 
-const graphemes = new Intl.Segmenter(undefined, { granularity: "grapheme" });
-const graphemeCount = (s: string) => [...graphemes.segment(s)].length;
-
 // Port of projects.rs::validate_name.
 function validateName(raw: string): string {
   const trimmed = raw.trim();
@@ -90,27 +91,21 @@ function validateName(raw: string): string {
   return trimmed;
 }
 
-// Port of projects.rs::chip_label: first letter of the first two words, then
-// the first two Unicode letters of the whole name, else two graphemes.
-export function chipLabel(name: string): string {
-  const trimmed = name.trim();
-  const isLetter = (ch: string) => /\p{L}/u.test(ch);
-
-  let letters: string[] = [];
-  for (const word of trimmed.split(/\s+/)) {
-    const c = [...word].find(isLetter);
-    if (c !== undefined) {
-      letters.push(c);
-      if (letters.length === 2) break;
-    }
+// Port of projects.rs::validate_image_data_url: MIME prefix, base64 shape and
+// the decoded 512 KiB cap.
+function validateImageDataUrl(value: string): void {
+  if (!IMAGE_DATA_URL.test(value)) {
+    throw new Error("image must be a supported base64 data URL");
   }
-  if (letters.length < 2) {
-    letters = [...trimmed].filter(isLetter).slice(0, 2);
+  const payload = value.slice(value.indexOf(",") + 1);
+  const padding = payload.endsWith("==") ? 2 : payload.endsWith("=") ? 1 : 0;
+  if (payload.length % 4 !== 0) {
+    throw new Error("image payload is not valid base64");
   }
-  if (letters.length >= 2) {
-    return letters.map((c) => c.toUpperCase()).join("");
+  const decodedLength = (payload.length / 4) * 3 - padding;
+  if (decodedLength > MAX_ICON_IMAGE_BYTES) {
+    throw new Error("image is larger than 512 KiB");
   }
-  return [...graphemes.segment(trimmed)].map((g) => g.segment).slice(0, 2).join("");
 }
 
 // Port of tasks.rs::validate_title.
@@ -138,7 +133,13 @@ function validateStatus(status: TaskStatus): void {
 }
 
 function projectRow(p: ProjectRow): ProjectDto {
-  return { id: p.id, name: p.name, label: chipLabel(p.name), colorIndex: p.colorIndex };
+  return {
+    id: p.id,
+    name: p.name,
+    label: chipLabel(p.name),
+    colorIndex: p.colorIndex,
+    iconImage: p.iconImage ?? null,
+  };
 }
 
 function taskRowCopy(t: TaskRow): TaskDto {
@@ -166,17 +167,28 @@ export function addProject(name: string): ProjectDto {
   // Divergence from the backend's random palette pick: the harness assigns
   // colors round-robin from the persisted cursor so screenshots stay
   // reproducible across reloads.
-  const project = { id: state.nextProjectId++, name: trimmed, colorIndex: state.colorCursor++ % PALETTE_LEN };
+  const project = { id: state.nextProjectId++, name: trimmed, colorIndex: state.colorCursor++ % PALETTE_LEN, iconImage: null };
   state.projects.push(project);
   persist();
   return projectRow(project);
 }
 
-export function renameProject(id: number, name: string): ProjectDto {
+export function updateProject(
+  id: number,
+  name: string,
+  colorIndex: number,
+  iconImage: string | null,
+): ProjectDto {
   const trimmed = validateName(name);
+  if (!Number.isInteger(colorIndex) || colorIndex < 0 || colorIndex >= PALETTE_LEN) {
+    throw new Error(`palette entry ${colorIndex} is out of range`);
+  }
+  if (iconImage !== null) validateImageDataUrl(iconImage);
   const project = state.projects.find((p) => p.id === id);
   if (!project) throw new Error(`project ${id} not found`);
   project.name = trimmed;
+  project.colorIndex = colorIndex;
+  project.iconImage = iconImage;
   persist();
   return projectRow(project);
 }
@@ -186,6 +198,12 @@ export function deleteProject(id: number): void {
   state.projects = state.projects.filter((p) => p.id !== id);
   state.tasks = state.tasks.filter((t) => t.projectId !== id);
   persist();
+}
+
+// The browser harness reads no local files; the picker uses a file input and
+// the same downscale helper instead (see api.ts).
+export function readProjectImage(_path: string): string {
+  throw new Error("reading local files is not available in the browser harness");
 }
 
 export function addTask(
@@ -298,4 +316,40 @@ export function getSetting(key: string): string | null {
 export function setSetting(key: string, value: string): void {
   state.settings[key] = value;
   persist();
+}
+
+// Simulated database location: the harness never touches real files. The path
+// lives in settings so it survives reloads like the real bootstrap config.
+const DB_DIRECTORY_KEY = "database_directory";
+const DEFAULT_DB_DIRECTORY = "C:\\JustPlan\\data";
+
+export function getDatabaseInfo(): DatabaseInfoDto {
+  const directory = state.settings[DB_DIRECTORY_KEY] ?? DEFAULT_DB_DIRECTORY;
+  return { directory, path: `${directory}\\planner.db` };
+}
+
+// Any non-empty path without the word "invalid" validates, so the disabled
+// Load path stays testable in the harness.
+export function validateDatabase(directory: string): boolean {
+  const trimmed = directory.trim();
+  return trimmed !== "" && !trimmed.toLowerCase().includes("invalid");
+}
+
+export function loadDatabase(directory: string): DatabaseInfoDto {
+  const trimmed = directory.trim();
+  if (!validateDatabase(trimmed)) {
+    throw new Error("not a valid JustPlan database directory");
+  }
+  state.settings[DB_DIRECTORY_KEY] = trimmed;
+  persist();
+  return getDatabaseInfo();
+}
+
+export function pickDatabaseDirectory(): string | null {
+  const next = window.prompt(
+    'Simulated database directory (include "invalid" to test a rejected path)',
+    getDatabaseInfo().directory,
+  );
+  const trimmed = next?.trim() ?? "";
+  return trimmed === "" ? null : trimmed;
 }

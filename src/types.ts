@@ -5,6 +5,7 @@ export interface ProjectDto {
   name: string;
   label: string;
   colorIndex: number;
+  iconImage: string | null;
 }
 
 export interface TaskDto {
@@ -36,4 +37,9 @@ export interface DayColumnDto {
 
 export interface WeekViewDto {
   days: DayColumnDto[];
+}
+
+export interface DatabaseInfoDto {
+  directory: string;
+  path: string;
 }
