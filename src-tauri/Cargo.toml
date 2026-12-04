@@ -1,6 +1,6 @@
 [package]
 name = "justplan"
-version = "0.1.0"
+version = "0.2.0"
 description = "A Tauri App"
 authors = ["you"]
 edition = "2024"
@@ -26,6 +26,7 @@ rusqlite = { version = "0.43", features = ["bundled"] }
 chrono = "0.4"
 rand = "0.9"
 unicode-segmentation = "1"
+tauri-plugin-dialog = "2"
 
 
 # Read the optimization guideline for more details: https://tauri.app/concept/size/#cargo-configuration

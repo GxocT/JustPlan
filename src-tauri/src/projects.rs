@@ -1,3 +1,6 @@
+use std::fs;
+use std::path::Path;
+
 use rand::Rng;
 use rusqlite::{params, Connection};
 use unicode_segmentation::UnicodeSegmentation;
@@ -6,7 +9,22 @@ use crate::db::now_iso;
 use crate::dto::ProjectDto;
 
 /// Number of palette entries the frontend maps `color_index` onto.
-pub const PALETTE_LEN: i64 = 12;
+pub const PALETTE_LEN: i64 = 16;
+
+/// Largest source image the picker reads from disk.
+const MAX_SOURCE_IMAGE_BYTES: u64 = 8 * 1024 * 1024;
+/// Largest image data URL accepted for storage (the frontend downscales first).
+const MAX_ICON_IMAGE_BYTES: usize = 512 * 1024;
+
+/// Raster MIME types the picker and the stored image accept.
+const IMAGE_MIME_TYPES: [&str; 5] = [
+    "image/png",
+    "image/jpeg",
+    "image/webp",
+    "image/gif",
+    "image/bmp",
+];
+
 
 /// Validates a project name: after trimming, at least two grapheme clusters
 /// of any kind are required (so combined emoji count as one character each).
@@ -43,19 +61,116 @@ pub fn chip_label(name: &str) -> String {
     trimmed.graphemes(true).take(2).collect()
 }
 
+/// Accepts a raster image data URL: `data:image/<type>;base64,<payload>` with a
+/// supported MIME type, a well-formed base64 payload and a decoded size cap.
+fn validate_image_data_url(value: &str) -> Result<(), String> {
+    let (header, payload) = value
+        .split_once(',')
+        .ok_or_else(|| "image must be a data URL".to_string())?;
+    let mime = header
+        .strip_prefix("data:")
+        .and_then(|rest| rest.strip_suffix(";base64"))
+        .ok_or_else(|| "image must be a base64 data URL".to_string())?;
+    if !IMAGE_MIME_TYPES.contains(&mime) {
+        return Err(format!("unsupported image type {mime}"));
+    }
+    if payload.is_empty() || payload.len() % 4 != 0 {
+        return Err("image payload is not valid base64".to_string());
+    }
+    let padding = if payload.ends_with("==") {
+        2
+    } else if payload.ends_with('=') {
+        1
+    } else {
+        0
+    };
+    let body = &payload.as_bytes()[..payload.len() - padding];
+    if !body
+        .iter()
+        .all(|b| b.is_ascii_alphanumeric() || *b == b'+' || *b == b'/')
+    {
+        return Err("image payload is not valid base64".to_string());
+    }
+    let decoded_len = payload.len() / 4 * 3 - padding;
+    if decoded_len > MAX_ICON_IMAGE_BYTES {
+        return Err("image is larger than 512 KiB".to_string());
+    }
+    Ok(())
+}
+
+/// Identifies a raster image by its magic bytes; the extension is not trusted.
+fn sniff_image_mime(data: &[u8]) -> Option<&'static str> {
+    if data.starts_with(b"\x89PNG\r\n\x1a\n") {
+        Some("image/png")
+    } else if data.starts_with(b"\xFF\xD8\xFF") {
+        Some("image/jpeg")
+    } else if data.len() >= 12 && &data[0..4] == b"RIFF" && &data[8..12] == b"WEBP" {
+        Some("image/webp")
+    } else if data.starts_with(b"GIF87a") || data.starts_with(b"GIF89a") {
+        Some("image/gif")
+    } else if data.starts_with(b"BM") {
+        Some("image/bmp")
+    } else {
+        None
+    }
+}
+
+fn base64_encode(data: &[u8]) -> String {
+    const ALPHABET: &[u8; 64] =
+        b"ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789+/";
+    let mut out = String::with_capacity(data.len().div_ceil(3) * 4);
+    for chunk in data.chunks(3) {
+        let b0 = chunk[0] as u32;
+        let b1 = *chunk.get(1).unwrap_or(&0) as u32;
+        let b2 = *chunk.get(2).unwrap_or(&0) as u32;
+        let bits = (b0 << 16) | (b1 << 8) | b2;
+        out.push(ALPHABET[(bits >> 18) as usize & 0x3F] as char);
+        out.push(ALPHABET[(bits >> 12) as usize & 0x3F] as char);
+        out.push(if chunk.len() > 1 {
+            ALPHABET[(bits >> 6) as usize & 0x3F] as char
+        } else {
+            '='
+        });
+        out.push(if chunk.len() > 2 {
+            ALPHABET[bits as usize & 0x3F] as char
+        } else {
+            '='
+        });
+    }
+    out
+}
+
+/// Reads a local raster image for the project icon picker and returns it as a
+/// data URL. Persists nothing; the caller sends the downscaled result back.
+pub fn read_project_image(path: &Path) -> Result<String, String> {
+    let metadata =
+        fs::metadata(path).map_err(|e| format!("could not read {}: {e}", path.display()))?;
+    if !metadata.is_file() {
+        return Err("the chosen path is not a file".to_string());
+    }
+    if metadata.len() > MAX_SOURCE_IMAGE_BYTES {
+        return Err("image is larger than 8 MiB".to_string());
+    }
+    let data = fs::read(path).map_err(|e| format!("could not read {}: {e}", path.display()))?;
+    let mime = sniff_image_mime(&data).ok_or("unsupported image format")?;
+    Ok(format!("data:{mime};base64,{}", base64_encode(&data)))
+}
+
 fn project_row(conn: &Connection, id: i64) -> Result<ProjectDto, String> {
     conn.query_row(
-        "SELECT id, name, color_index FROM projects WHERE id = ?1",
+        "SELECT id, name, color_index, icon_image FROM projects WHERE id = ?1",
         params![id],
         |row| {
             let id: i64 = row.get(0)?;
             let name: String = row.get(1)?;
             let color_index: i64 = row.get(2)?;
+            let icon_image: Option<String> = row.get(3)?;
             Ok(ProjectDto {
                 label: chip_label(&name),
                 id,
                 name,
                 color_index,
+                icon_image,
             })
         },
     )
@@ -73,12 +188,24 @@ pub fn add_project(conn: &Connection, name: &str) -> Result<ProjectDto, String> 
     project_row(conn, conn.last_insert_rowid())
 }
 
-pub fn rename_project(conn: &Connection, id: i64, name: &str) -> Result<ProjectDto, String> {
+pub fn update_project(
+    conn: &Connection,
+    id: i64,
+    name: &str,
+    color_index: i64,
+    icon_image: Option<&str>,
+) -> Result<ProjectDto, String> {
     let name = validate_name(name)?;
+    if !(0..PALETTE_LEN).contains(&color_index) {
+        return Err(format!("palette entry {color_index} is out of range"));
+    }
+    if let Some(icon) = icon_image {
+        validate_image_data_url(icon)?;
+    }
     let changed = conn
         .execute(
-            "UPDATE projects SET name = ?1 WHERE id = ?2",
-            params![name, id],
+            "UPDATE projects SET name = ?1, color_index = ?2, icon_image = ?3 WHERE id = ?4",
+            params![name, color_index, icon_image, id],
         )
         .map_err(|e| e.to_string())?;
     if changed == 0 {
@@ -89,18 +216,20 @@ pub fn rename_project(conn: &Connection, id: i64, name: &str) -> Result<ProjectD
 
 pub fn list_projects(conn: &Connection) -> Result<Vec<ProjectDto>, String> {
     let mut stmt = conn
-        .prepare("SELECT id, name, color_index FROM projects ORDER BY id")
+        .prepare("SELECT id, name, color_index, icon_image FROM projects ORDER BY id")
         .map_err(|e| e.to_string())?;
     let rows = stmt
         .query_map([], |row| {
             let id: i64 = row.get(0)?;
             let name: String = row.get(1)?;
             let color_index: i64 = row.get(2)?;
+            let icon_image: Option<String> = row.get(3)?;
             Ok(ProjectDto {
                 label: chip_label(&name),
                 id,
                 name,
                 color_index,
+                icon_image,
             })
         })
         .map_err(|e| e.to_string())?;
@@ -136,7 +265,8 @@ mod tests {
         assert_eq!(created.label, "GA");
         assert!((0..PALETTE_LEN).contains(&created.color_index));
 
-        let renamed = rename_project(&conn, created.id, "Home Renovation").unwrap();
+        let renamed =
+            update_project(&conn, created.id, "Home Renovation", created.color_index, None).unwrap();
         assert_eq!(renamed.name, "Home Renovation");
         assert_eq!(renamed.label, "HR");
         assert_eq!(renamed.color_index, created.color_index);
@@ -154,7 +284,10 @@ mod tests {
         let conn = seeded_db("projects-reject");
         for bad in ["", "   ", "A", "👍"] {
             assert!(add_project(&conn, bad).is_err(), "accepted {bad:?}");
-            assert!(rename_project(&conn, 1, bad).is_err(), "renamed to {bad:?}");
+            assert!(
+                update_project(&conn, 1, bad, 0, None).is_err(),
+                "renamed to {bad:?}"
+            );
         }
         assert!(list_projects(&conn).unwrap().is_empty());
     }
@@ -178,10 +311,11 @@ mod tests {
     }
 
     #[test]
-    fn rename_changes_the_label_but_not_the_color_index() {
+    fn update_changes_the_label_but_not_the_color_index() {
         let conn = seeded_db("projects-color-stable");
         let created = add_project(&conn, "Garden").unwrap();
-        let renamed = rename_project(&conn, created.id, "Home Renovation").unwrap();
+        let renamed =
+            update_project(&conn, created.id, "Home Renovation", created.color_index, None).unwrap();
         assert_eq!(renamed.label, "HR");
         assert_eq!(renamed.color_index, created.color_index);
     }
@@ -203,5 +337,90 @@ mod tests {
             .unwrap();
         assert_eq!(task_rows, 0);
         assert_eq!(project_rows, 0);
+    }
+
+    #[test]
+    fn read_project_image_returns_a_data_url_for_a_png() {
+        let dir = crate::db::temp_dir("projects-image-read");
+        let path = dir.join("icon.bin");
+        let mut data = b"\x89PNG\r\n\x1a\n".to_vec();
+        data.extend_from_slice(&[0, 0, 0, 0]);
+        std::fs::write(&path, &data).unwrap();
+
+        let url = read_project_image(&path).unwrap();
+        assert!(url.starts_with("data:image/png;base64,"));
+        assert!(!base64_encode(&data).is_empty());
+    }
+
+    #[test]
+    fn read_project_image_rejects_oversized_files() {
+        let dir = crate::db::temp_dir("projects-image-big");
+        let path = dir.join("big.png");
+        std::fs::write(&path, vec![0u8; MAX_SOURCE_IMAGE_BYTES as usize + 1]).unwrap();
+
+        let error = read_project_image(&path).unwrap_err();
+        assert!(error.contains("8 MiB"), "unexpected error: {error}");
+    }
+
+    #[test]
+    fn read_project_image_rejects_unsupported_files() {
+        let dir = crate::db::temp_dir("projects-image-unsupported");
+        let path = dir.join("notes.png");
+        std::fs::write(&path, b"just text, not an image").unwrap();
+
+        let error = read_project_image(&path).unwrap_err();
+        assert!(error.contains("unsupported"), "unexpected error: {error}");
+    }
+
+    #[test]
+    fn update_project_accepts_palette_edges_and_a_valid_image() {
+        let conn = seeded_db("projects-update-image");
+        let project = add_project(&conn, "Garden").unwrap();
+        let image = "data:image/png;base64,iVBORw0KGgo=";
+
+        for index in [0, 15] {
+            let updated =
+                update_project(&conn, project.id, "Garden", index, Some(image)).unwrap();
+            assert_eq!(updated.color_index, index);
+            assert_eq!(updated.icon_image.as_deref(), Some(image));
+        }
+
+        let cleared = update_project(&conn, project.id, "Garden", 0, None).unwrap();
+        assert_eq!(cleared.icon_image, None);
+    }
+
+    #[test]
+    fn update_project_rejects_out_of_range_palette_entries() {
+        let conn = seeded_db("projects-update-palette");
+        let project = add_project(&conn, "Garden").unwrap();
+
+        for index in [-1, 16] {
+            let error = update_project(&conn, project.id, "Garden", index, None).unwrap_err();
+            assert!(error.contains("out of range"), "unexpected error: {error}");
+        }
+    }
+
+    #[test]
+    fn update_project_rejects_invalid_images_and_keeps_the_previous_state() {
+        let conn = seeded_db("projects-update-invalid-image");
+        let project = add_project(&conn, "Garden").unwrap();
+        let valid = "data:image/png;base64,iVBORw0KGgo=";
+        update_project(&conn, project.id, "Garden", 3, Some(valid)).unwrap();
+
+        let oversized = format!("data:image/png;base64,{}", "A".repeat(700_000));
+        let cases = [
+            "not a data url".to_string(),
+            "data:image/svg+xml;base64,AAAA".to_string(),
+            "data:image/png;base64,@@@@".to_string(),
+            "data:image/png;base64,".to_string(),
+            oversized,
+        ];
+        for image in cases {
+            let error = update_project(&conn, project.id, "Garden", 3, Some(&image)).unwrap_err();
+            assert!(!error.is_empty());
+            let stored = project_row(&conn, project.id).unwrap();
+            assert_eq!(stored.icon_image.as_deref(), Some(valid));
+            assert_eq!(stored.color_index, 3);
+        }
     }
 }

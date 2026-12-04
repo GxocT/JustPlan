@@ -1,10 +1,19 @@
 import { invoke } from "@tauri-apps/api/core";
-import type { BoardDto, ProjectDto, TaskDto, TaskStatus, WeekViewDto } from "./types";
+import { downscaleImage, pickImageFile } from "./image";
+import type {
+  BoardDto,
+  DatabaseInfoDto,
+  ProjectDto,
+  TaskDto,
+  TaskStatus,
+  WeekViewDto,
+} from "./types";
 
 export const SETTINGS_KEYS = {
   weekCollapsed: "week_collapsed",
   lastActiveProject: "last_active_project",
   theme: "theme",
+  language: "language",
 } as const;
 
 // Browser test harness: without the Tauri IPC the command layer is served by
@@ -26,10 +35,33 @@ export const api = {
     hasTauriIpc
       ? invoke<ProjectDto>("add_project", { name })
       : (mock(m => m.addProject(name)) as Promise<ProjectDto>),
-  renameProject: (id: number, name: string) =>
+  updateProject: (id: number, name: string, colorIndex: number, iconImage: string | null) =>
     hasTauriIpc
-      ? invoke<ProjectDto>("rename_project", { id, name })
-      : (mock(m => m.renameProject(id, name)) as Promise<ProjectDto>),
+      ? invoke<ProjectDto>("update_project", { id, name, colorIndex, iconImage })
+      : (mock(m => m.updateProject(id, name, colorIndex, iconImage)) as Promise<ProjectDto>),
+  readProjectImage: (path: string) =>
+    hasTauriIpc
+      ? invoke<string>("read_project_image", { path })
+      : (mock(m => m.readProjectImage(path)) as Promise<string>),
+  // Platform picker: a native file dialog under Tauri, a file input in the
+  // browser harness; both feed the same downscale step.
+  pickProjectImage: async (): Promise<string | null> => {
+    if (!hasTauriIpc) {
+      const source = await pickImageFile();
+      return source ? downscaleImage(source) : null;
+    }
+    const { open } = await import("@tauri-apps/plugin-dialog");
+    const selected = await open({
+      multiple: false,
+      directory: false,
+      filters: [
+        { name: "Images", extensions: ["png", "jpg", "jpeg", "webp", "gif", "bmp"] },
+      ],
+    });
+    if (typeof selected !== "string") return null;
+    const source = await invoke<string>("read_project_image", { path: selected });
+    return downscaleImage(source);
+  },
   deleteProject: (id: number) =>
     hasTauriIpc
       ? invoke<void>("delete_project", { id })
@@ -66,4 +98,36 @@ export const api = {
     hasTauriIpc
       ? invoke<void>("set_setting", { key, value })
       : (mock(m => m.setSetting(key, value)) as Promise<void>),
+  getDatabaseInfo: () =>
+    hasTauriIpc
+      ? invoke<DatabaseInfoDto>("get_database_info")
+      : (mock(m => m.getDatabaseInfo()) as Promise<DatabaseInfoDto>),
+  validateDatabase: (path: string) =>
+    hasTauriIpc
+      ? invoke<boolean>("validate_database", { path })
+      : (mock(m => m.validateDatabase(path)) as Promise<boolean>),
+  loadDatabase: (path: string) =>
+    hasTauriIpc
+      ? invoke<DatabaseInfoDto>("load_database", { path })
+      : (mock(m => m.loadDatabase(path)) as Promise<DatabaseInfoDto>),
+  // Native file picker under Tauri: any file name is allowed, only the file
+  // content decides whether it is a JustPlan database. The harness has no
+  // filesystem, so it prompts for a simulated path instead.
+  pickDatabaseFile: async (): Promise<string | null> => {
+    if (!hasTauriIpc) {
+      return (await mock(m => m.pickDatabaseFile())) as string | null;
+    }
+    const { open } = await import("@tauri-apps/plugin-dialog");
+    const selected = await open({
+      directory: false,
+      multiple: false,
+      filters: [
+        {
+          name: "JustPlan database",
+          extensions: ["db", "sqlite", "sqlite3"],
+        },
+      ],
+    });
+    return typeof selected === "string" ? selected : null;
+  },
 };

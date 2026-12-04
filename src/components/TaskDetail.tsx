@@ -1,5 +1,5 @@
 import { useEffect, useRef, useState } from "react";
-import { t } from "../i18n";
+import { useT } from "../i18n";
 import type { TaskDto } from "../types";
 
 // App state driving the overlay: edit an existing task, or create a new one
@@ -17,6 +17,7 @@ interface TaskDetailProps {
 
 // Detail is an overlay: closing it always returns to the view it was opened from.
 export function TaskDetail({ detail, onClose, onSave, onDelete }: TaskDetailProps) {
+  const t = useT();
   const dialogRef = useRef<HTMLDialogElement>(null);
   const confirmRef = useRef<HTMLDialogElement>(null);
   const editing = detail.mode === "edit";
@@ -46,7 +47,7 @@ export function TaskDetail({ detail, onClose, onSave, onDelete }: TaskDetailProp
       // Light dismiss: backdrop clicks close the dialog natively.
       {...({ closedby: "any" } as object)}
       aria-labelledby="detail-title"
-      className="m-auto w-[26rem] rounded-2xl border border-line bg-raised p-4 text-ink shadow-xl backdrop:bg-black/40"
+      className="outline-none m-auto w-[26rem] rounded-2xl border border-line bg-raised p-4 text-ink shadow-xl backdrop:bg-black/40"
     >
       <div className="mb-3">
         <h1 id="detail-title" className="text-base font-semibold">
@@ -64,7 +65,7 @@ export function TaskDetail({ detail, onClose, onSave, onDelete }: TaskDetailProp
           required
           value={title}
           onChange={(e) => setTitle(e.target.value)}
-          className="w-full rounded-lg border border-line bg-input px-3 py-2 text-sm text-ink"
+          className="detail-focus w-full rounded-lg border border-line bg-input px-3 py-2 text-sm text-ink"
         />
         <p
           aria-live="polite"
@@ -82,7 +83,7 @@ export function TaskDetail({ detail, onClose, onSave, onDelete }: TaskDetailProp
           value={description}
           onChange={(e) => setDescription(e.target.value)}
           rows={4}
-          className="w-full resize-none rounded-lg border border-line bg-input px-3 py-2 text-sm text-ink"
+          className="detail-focus w-full resize-none rounded-lg border border-line bg-input px-3 py-2 text-sm text-ink"
         />
 
         <div className="mt-4 flex items-center justify-between">
@@ -111,7 +112,7 @@ export function TaskDetail({ detail, onClose, onSave, onDelete }: TaskDetailProp
         <dialog
           ref={confirmRef}
           aria-labelledby="detail-confirm-title"
-          className="m-auto w-80 rounded-2xl border border-line bg-raised p-4 text-ink shadow-xl backdrop:bg-black/40"
+          className="outline-none m-auto w-80 rounded-2xl border border-line bg-raised p-4 text-ink shadow-xl backdrop:bg-black/40"
         >
           <h2 id="detail-confirm-title" className="mb-2 text-base font-semibold">
             {t("dialog.deleteTask.title")}
@@ -122,7 +123,7 @@ export function TaskDetail({ detail, onClose, onSave, onDelete }: TaskDetailProp
               type="button"
               autoFocus
               onClick={() => confirmRef.current?.close()}
-              className="rounded-lg border border-line px-3 py-1.5 text-sm"
+              className="detail-focus rounded-lg border border-line px-3 py-1.5 text-sm"
             >
               {t("dialog.action.cancel")}
             </button>
@@ -132,7 +133,7 @@ export function TaskDetail({ detail, onClose, onSave, onDelete }: TaskDetailProp
                 confirmRef.current?.close();
                 onDelete();
               }}
-              className="rounded-lg bg-danger px-3 py-1.5 text-sm font-medium text-white"
+              className="detail-focus rounded-lg bg-danger px-3 py-1.5 text-sm font-medium text-white"
             >
               {t("dialog.deleteTask.confirm")}
             </button>

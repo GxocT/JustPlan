@@ -1,19 +1,19 @@
 import { useEffect, useRef, useState } from "react";
-import { t } from "../i18n";
+import { useT } from "../i18n";
 import { isValidProjectName } from "../utils";
 
 interface NameDialogProps {
-  mode: "add" | "rename";
-  initialName?: string;
   onClose(): void;
   onSubmit(name: string): void;
 }
 
-// Project add/rename: an invalid name keeps the dialog open for correction.
-export function NameDialog({ mode, initialName, onClose, onSubmit }: NameDialogProps) {
+// Project creation: an invalid name keeps the dialog open for correction.
+// Renaming, deletion, color and image all live in the project settings dialog.
+export function NameDialog({ onClose, onSubmit }: NameDialogProps) {
+  const t = useT();
   const dialogRef = useRef<HTMLDialogElement>(null);
   const submitted = useRef(false);
-  const [name, setName] = useState(initialName ?? "");
+  const [name, setName] = useState("");
   const [error, setError] = useState("");
 
   useEffect(() => {
@@ -40,7 +40,7 @@ export function NameDialog({ mode, initialName, onClose, onSubmit }: NameDialogP
       className="m-auto w-80 rounded-2xl border border-line bg-raised p-4 text-ink shadow-xl backdrop:bg-black/40"
     >
       <h1 id="name-dialog-title" className="mb-3 text-base font-semibold">
-        {t(mode === "add" ? "dialog.addProject.title" : "dialog.renameProject.title")}
+        {t("dialog.addProject.title")}
       </h1>
       <form onSubmit={handleSubmit}>
         <input
@@ -76,60 +76,4 @@ export function NameDialog({ mode, initialName, onClose, onSubmit }: NameDialogP
 
 function cnError(error: string): string {
   return error ? "mt-1 text-xs text-danger" : "invisible mt-1 text-xs";
-}
-
-interface ConfirmDialogProps {
-  titleKey: "dialog.deleteProject.title" | "dialog.deleteTask.title";
-  bodyKey: "dialog.deleteProject.body" | "dialog.deleteTask.body";
-  confirmKey: "dialog.deleteProject.confirm" | "dialog.deleteTask.confirm";
-  onClose(): void;
-  onConfirm(): void;
-}
-
-// Destructive confirmations: autofocus stays on the safe action (Cancel).
-export function ConfirmDialog({ titleKey, bodyKey, confirmKey, onClose, onConfirm }: ConfirmDialogProps) {
-  const dialogRef = useRef<HTMLDialogElement>(null);
-  const confirmed = useRef(false);
-
-  useEffect(() => {
-    dialogRef.current?.showModal();
-  }, []);
-
-  function confirm() {
-    if (confirmed.current) return;
-    confirmed.current = true;
-    onConfirm();
-    onClose();
-  }
-
-  return (
-    <dialog
-      ref={dialogRef}
-      onClose={onClose}
-      aria-labelledby="confirm-dialog-title"
-      className="m-auto w-96 rounded-2xl border border-line bg-raised p-4 text-ink shadow-xl backdrop:bg-black/40"
-    >
-      <h1 id="confirm-dialog-title" className="mb-2 text-base font-semibold">
-        {t(titleKey)}
-      </h1>
-      <p className="text-sm text-muted">{t(bodyKey)}</p>
-      <div className="mt-4 flex justify-end gap-2">
-        <button
-          type="button"
-          autoFocus
-          onClick={onClose}
-          className="rounded-lg border border-line px-3 py-1.5 text-sm"
-        >
-          {t("dialog.action.cancel")}
-        </button>
-        <button
-          type="button"
-          onClick={confirm}
-          className="rounded-lg bg-danger px-3 py-1.5 text-sm font-medium text-white"
-        >
-          {t(confirmKey)}
-        </button>
-      </div>
-    </dialog>
-  );
 }

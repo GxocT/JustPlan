@@ -1,33 +1,19 @@
 import { useId, useRef } from "react";
-import { t } from "../i18n";
+import { useT } from "../i18n";
 import type { ProjectDto } from "../types";
 import { cn } from "../utils";
 import { GearIcon, MoonIcon, PlusIcon, SunIcon } from "./Icons";
-
-// Literal classes so the Tailwind scanner keeps them in the build.
-const CHIP_CLASSES = [
-  "bg-chip-0",
-  "bg-chip-1",
-  "bg-chip-2",
-  "bg-chip-3",
-  "bg-chip-4",
-  "bg-chip-5",
-  "bg-chip-6",
-  "bg-chip-7",
-  "bg-chip-8",
-  "bg-chip-9",
-  "bg-chip-10",
-  "bg-chip-11",
-] as const;
+import { ProjectAvatar } from "./ProjectAvatar";
 
 interface RailProps {
   projects: ProjectDto[];
   activeProjectId: number | null;
   theme: "light" | "dark";
+  settingsActive: boolean;
   onSelectProject(id: number): void;
   onAddProject(): void;
-  onRenameProject(id: number): void;
-  onDeleteProject(id: number): void;
+  onOpenProjectSettings(id: number): void;
+  onOpenSettings(): void;
   onToggleTheme(): void;
 }
 
@@ -35,12 +21,14 @@ export function Rail({
   projects,
   activeProjectId,
   theme,
+  settingsActive,
   onSelectProject,
   onAddProject,
-  onRenameProject,
-  onDeleteProject,
+  onOpenProjectSettings,
+  onOpenSettings,
   onToggleTheme,
 }: RailProps) {
+  const t = useT();
   return (
     <aside className="flex w-16 shrink-0 flex-col items-center gap-3 border-r border-line bg-surface py-3">
       <button
@@ -59,8 +47,7 @@ export function Rail({
             project={project}
             active={project.id === activeProjectId}
             onSelect={() => onSelectProject(project.id)}
-            onRename={() => onRenameProject(project.id)}
-            onDelete={() => onDeleteProject(project.id)}
+            onOpenSettings={() => onOpenProjectSettings(project.id)}
           />
         ))}
       </ul>
@@ -77,7 +64,12 @@ export function Rail({
         <button
           type="button"
           aria-label={t("rail.settings")}
-          className="grid size-10 place-items-center rounded-xl border border-line bg-raised text-ink"
+          aria-pressed={settingsActive}
+          onClick={onOpenSettings}
+          className={cn(
+            "grid size-10 place-items-center rounded-xl border border-line bg-raised text-ink hover:bg-sunken",
+            settingsActive && "ring-2 ring-inset ring-accent",
+          )}
         >
           <GearIcon className="size-5" />
         </button>
@@ -90,15 +82,15 @@ interface ChipProps {
   project: ProjectDto;
   active: boolean;
   onSelect(): void;
-  onRename(): void;
-  onDelete(): void;
+  onOpenSettings(): void;
 }
 
-function ProjectChip({ project, active, onSelect, onRename, onDelete }: ChipProps) {
+function ProjectChip({ project, active, onSelect, onOpenSettings }: ChipProps) {
+  const t = useT();
   const menuId = useId();
   const anchorRef = useRef<HTMLSpanElement>(null);
   const popoverRef = useRef<HTMLDivElement>(null);
-  const renameRef = useRef<HTMLButtonElement>(null);
+  const settingsRef = useRef<HTMLButtonElement>(null);
 
   function openMenu(e: React.MouseEvent) {
     const anchor = anchorRef.current!;
@@ -107,7 +99,7 @@ function ProjectChip({ project, active, onSelect, onRename, onDelete }: ChipProp
     anchor.style.top = `${e.clientY}px`;
     if (popover.matches(":popover-open")) popover.hidePopover();
     popover.showPopover({ source: anchor });
-    renameRef.current?.focus();
+    settingsRef.current?.focus();
   }
 
   function closeMenu() {
@@ -120,20 +112,22 @@ function ProjectChip({ project, active, onSelect, onRename, onDelete }: ChipProp
       <button
         type="button"
         title={project.name}
+        aria-label={project.name}
         onClick={onSelect}
         onContextMenu={(e) => {
           e.preventDefault();
           openMenu(e);
         }}
-        className={cn(
-          "grid size-11 cursor-pointer place-items-center rounded-full text-sm font-semibold text-ink",
-          CHIP_CLASSES[project.colorIndex % CHIP_CLASSES.length],
-          // Inset indicator: the active marker must stay inside the 44px chip
-          // box so it can never cross the rail edge or clip in the scroll list.
-          active && "ring-2 ring-inset ring-accent",
-        )}
+        className="cursor-pointer rounded-full"
       >
-        {project.label}
+        <ProjectAvatar
+          project={project}
+          className={cn(
+            // Inset indicator: the active marker must stay inside the 44px chip
+            // box so it can never cross the rail edge or clip in the scroll list.
+            active && "ring-2 ring-inset ring-accent",
+          )}
+        />
       </button>
       <div
         // The popover attribute is native in recent Chromium/React 19.
@@ -148,27 +142,16 @@ function ProjectChip({ project, active, onSelect, onRename, onDelete }: ChipProp
           aria-label={t("chip.menu.label", project.name)}
         >
           <button
-            ref={renameRef}
+            ref={settingsRef}
             type="button"
             role="menuitem"
             className="block w-full rounded-lg px-3 py-1.5 text-left text-sm text-ink hover:bg-sunken"
             onClick={() => {
               closeMenu();
-              onRename();
+              onOpenSettings();
             }}
           >
-            {t("chip.menu.rename")}
-          </button>
-          <button
-            type="button"
-            role="menuitem"
-            className="block w-full rounded-lg px-3 py-1.5 text-left text-sm text-danger hover:bg-sunken"
-            onClick={() => {
-              closeMenu();
-              onDelete();
-            }}
-          >
-            {t("chip.menu.delete")}
+            {t("chip.menu.settings")}
           </button>
         </div>
       </div>
