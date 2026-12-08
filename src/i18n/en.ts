@@ -29,7 +29,6 @@ const catalog = {
   "detail.descriptionField": "Description",
   "detail.save": "Save",
   "detail.delete": "Delete task",
-  "detail.fieldsRequired": "Title and description are both required.",
   "projectSettings.title": "Project settings",
   "projectSettings.nameLabel": "Name",
   "projectSettings.colorLabel": "Color",
