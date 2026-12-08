@@ -53,6 +53,13 @@ local agents. It is disabled by default. Enable it in **Settings → Agent**, pi
 http://127.0.0.1:<port>/mcp
 ```
 
+Some examples of what you can ask an agent to do:
+
+- "Create a project called New Atlantis and set the attached image as its icon."
+- "List all projects, find the tasks whose text contains the keyword `wiki` and show
+  their titles."
+- "Move every task of the New Atlantis project from To-Do to Backlog."
+
 The server binds to loopback only and validates the `Origin` header, so it is never
 reachable from other machines — but any local process can call it without authentication.
 Point an MCP client at the endpoint and it gets eight tools:
@@ -67,6 +74,9 @@ Point an MCP client at the endpoint and it gets eight tools:
 | `task_create` | Creates a task in a column |
 | `task_move` | Moves a task to a column at an index |
 | `task_delete` | Deletes a task |
+
+Tools advertise titles, result schemas and behavior hints, so an agent reads results
+without guessing the payload shape.
 
 Every mutation the agent makes shows up in the open app immediately — the rail, board
 and week strip refresh without a restart.
