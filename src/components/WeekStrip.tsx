@@ -33,15 +33,22 @@ export function WeekStrip({ view, collapsed, onToggleCollapse, onOpenTask }: Wee
             <div
               key={day.date}
               className={cn(
-                "rounded-xl border border-line bg-raised p-2",
+                "overflow-hidden rounded-xl border border-line bg-raised",
                 isWeekend && "border-danger/50",
               )}
             >
-              <div className={cn("text-xs font-semibold", isWeekend ? "text-danger" : "text-muted")}>
+              {/* Date header band: 1px divider matching the day's own border
+                  tone; the date text uses the brightened theme tokens. */}
+              <div
+                className={cn(
+                  "border-b bg-sunken px-2 py-1 text-xs font-semibold",
+                  isWeekend ? "border-danger/50 text-date-weekend" : "border-line text-date-weekday",
+                )}
+              >
                 {headerFormat.format(date)}
               </div>
               {!collapsed && (
-                <div className="mt-1 h-24 overflow-y-auto">
+                <div className="h-24 overflow-y-auto px-2 pt-1">
                   {day.tasks.map((task) => (
                     <button
                       key={task.id}

@@ -182,7 +182,7 @@ export function Board({ board, onAddTask, onOpenTask, onMove }: BoardProps) {
         }}
       >
         {activeTask && (
-          <div className="rounded-xl border border-line bg-raised p-3 text-sm shadow-xl scale-[1.03]">
+          <div className="overflow-hidden rounded-xl border border-line bg-raised p-3 text-sm shadow-xl scale-[1.03]">
             <TaskCardSurface task={activeTask} />
           </div>
         )}
@@ -249,11 +249,25 @@ interface CardProps {
 }
 
 // Presentational card body, shared by the sortable card and the drag preview.
+// The title sits in a sunken header band; when a description follows, a 1px
+// divider in the card's border tone separates the two. The description keeps
+// the line breaks the user entered.
 function TaskCardSurface({ task }: { task: TaskDto }) {
   return (
     <>
-      <div className="font-medium break-words text-ink">{task.title}</div>
-      {task.description && <div className="mt-1 text-xs break-words text-muted">{task.description}</div>}
+      <div
+        className={cn(
+          "-mx-3 -mt-3 bg-sunken px-3 py-2 text-sm font-semibold break-words text-ink",
+          task.description && "border-b border-line",
+        )}
+      >
+        {task.title}
+      </div>
+      {task.description && (
+        <div className="px-3 pt-2 pb-3 text-xs whitespace-pre-wrap break-words text-muted">
+          {task.description}
+        </div>
+      )}
     </>
   );
 }
@@ -272,7 +286,7 @@ function TaskCard({ task, isLanding = false, onOpen }: CardProps) {
       {...listeners}
       onClick={onOpen}
       className={cn(
-        "cursor-grab touch-none rounded-xl border border-line bg-raised p-3 text-sm active:cursor-grabbing",
+        "cursor-grab touch-none overflow-hidden rounded-xl border border-line bg-raised p-3 text-sm active:cursor-grabbing",
         isDragging && "opacity-40",
         // Invisible, not removed: dnd-kit still measures this rect as the drop
         // animation's landing point, but only the preview should be visible.

@@ -16,6 +16,11 @@
   --color-muted: light-dark(#666b74, #9aa1ac);
   --color-accent: light-dark(#3b66c4, #82a7ef);
   --color-danger: light-dark(#b3261e, #ef7167);
+  /* Week-strip date tones: the light theme keeps the AA-compliant muted/danger
+     values; the dark theme brightens them so small date text reads stronger on
+     the sunken header band. */
+  --color-date-weekday: light-dark(#666b74, #b7bdc7);
+  --color-date-weekend: light-dark(#b3261e, #f6908a);
 
   --color-chip-0: light-dark(#f8d3d7, #5b2a35);
   --color-chip-1: light-dark(#f7e1c2, #57452a);
@@ -37,6 +42,15 @@
 
 :root {
   color-scheme: light;
+  /* Scrollbar tones, darker than the platform default and theme-aware. The
+     thumb keeps at least 3:1 contrast against the track and the container
+     backgrounds (WCAG 1.4.11). scrollbar-color inherits, so this reaches every
+     scroll container; no ::-webkit-scrollbar fallbacks — the target runtime is
+     the latest Chromium WebView2 only, and scrollbar-color is never animated
+     (WebKit flicker bug). */
+  --scrollbar-thumb: light-dark(#767d8a, #6b7280);
+  --scrollbar-track: light-dark(#dfe2e8, #1a1d23);
+  scrollbar-color: var(--scrollbar-thumb) var(--scrollbar-track);
 }
 .dark {
   color-scheme: dark;
