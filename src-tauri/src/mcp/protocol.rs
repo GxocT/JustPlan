@@ -139,8 +139,17 @@ pub(crate) fn handle_request(
         );
     }
 
-    // Per-request metadata: both keys are mandatory on every request.
-    let meta = match body.get("_meta").and_then(Value::as_object) {
+    // Per-request metadata: both keys are mandatory on every request. The
+    // revision's wire format carries `_meta` inside `params` — that is where
+    // real clients (e.g. the OpenCode SDK) put it — so `params._meta` wins;
+    // a top-level `_meta` is accepted as a fallback.
+    let meta = body
+        .get("params")
+        .and_then(Value::as_object)
+        .and_then(|params| params.get("_meta"))
+        .or_else(|| body.get("_meta"))
+        .and_then(Value::as_object);
+    let meta = match meta {
         Some(meta) => meta,
         None => {
             return rpc_error(
@@ -667,6 +676,50 @@ mod tests {
             error_code(&call(&FakeHandler::new(), &body, &headers(method, None)).1),
             INVALID_PARAMS
         );
+    }
+
+    #[test]
+    fn meta_inside_params_is_the_wire_format_and_wins_over_the_top_level() {
+        // The OpenCode SDK carries `_meta` inside `params` on every request,
+        // including the `server/discover` probe. That shape must succeed.
+        let method = "server/discover";
+        let probe = json!({
+            "jsonrpc": "2.0",
+            "id": "server-discover-probe-1",
+            "method": method,
+            "params": {
+                "_meta": {
+                    "io.modelcontextprotocol/protocolVersion": PROTOCOL_VERSION,
+                    "io.modelcontextprotocol/clientInfo": { "name": "opencode", "version": "2.4.6" },
+                    "io.modelcontextprotocol/clientCapabilities": {
+                        "elicitation": { "form": {}, "url": {} },
+                        "roots": {},
+                    },
+                },
+            },
+        });
+        let (status, resp) = call(&FakeHandler::new(), &probe, &headers(method, None));
+        assert_eq!(status, 200);
+        assert_eq!(resp["id"], json!("server-discover-probe-1"));
+        assert_eq!(resp["result"]["supportedVersions"], json!([PROTOCOL_VERSION]));
+
+        // `params._meta` wins when both locations are present.
+        let mut both = body_for(method, json!(1));
+        both["params"] = json!({
+            "_meta": {
+                "io.modelcontextprotocol/protocolVersion": PROTOCOL_VERSION,
+                "io.modelcontextprotocol/clientCapabilities": { "roots": {} },
+            },
+        });
+        both["_meta"]["io.modelcontextprotocol/clientCapabilities"] = json!("none");
+        let (status, _) = call(&FakeHandler::new(), &both, &headers(method, None));
+        assert_eq!(status, 200);
+
+        // A `params` object without `_meta` still falls back to the top level.
+        let mut fallback = body_for(method, json!(1));
+        fallback["params"] = json!({ "unrelated": true });
+        let (status, _) = call(&FakeHandler::new(), &fallback, &headers(method, None));
+        assert_eq!(status, 200);
     }
 
     #[test]

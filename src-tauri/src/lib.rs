@@ -698,18 +698,27 @@ mod tests {
         tool: Option<(&str, serde_json::Value)>,
         method_header_override: Option<&str>,
     ) -> (String, serde_json::Value) {
+        // The 2026-07-28 wire format carries `_meta` inside `params` (this is
+        // where real clients such as the OpenCode SDK put it), alongside
+        // `name`/`arguments` for tool calls.
+        let meta = serde_json::json!({
+            "io.modelcontextprotocol/protocolVersion": "2026-07-28",
+            "io.modelcontextprotocol/clientCapabilities": {},
+        });
         let mut body = serde_json::json!({
             "jsonrpc": "2.0",
             "id": 1,
             "method": method,
-            "_meta": {
-                "io.modelcontextprotocol/protocolVersion": "2026-07-28",
-                "io.modelcontextprotocol/clientCapabilities": {},
-            },
         });
-        if let Some((name, arguments)) = &tool {
-            body["params"] =
-                serde_json::json!({ "name": name, "arguments": arguments });
+        match &tool {
+            Some((name, arguments)) => {
+                body["params"] = serde_json::json!({
+                    "name": name,
+                    "arguments": arguments,
+                    "_meta": meta,
+                });
+            }
+            None => body["params"] = serde_json::json!({ "_meta": meta }),
         }
         let raw_body = serde_json::to_string(&body).unwrap();
         let mut raw = format!(
