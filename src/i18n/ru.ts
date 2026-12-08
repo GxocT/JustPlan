@@ -34,7 +34,6 @@ export const ru: Catalog = {
   "detail.descriptionField": "Описание",
   "detail.save": "Сохранить",
   "detail.delete": "Удалить задачу",
-  "detail.fieldsRequired": "Заголовок и описание обязательны.",
   "projectSettings.title": "Настройки проекта",
   "projectSettings.nameLabel": "Название",
   "projectSettings.colorLabel": "Цвет",

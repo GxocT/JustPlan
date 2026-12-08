@@ -30,9 +30,11 @@ export function TaskDetail({ detail, onClose, onSave, onDelete }: TaskDetailProp
     dialogRef.current?.showModal();
   }, []);
 
-  // Mandatory-field gate: the Save control stays inert while either field
-  // is blank, so the Rust/mock validation is a backstop, not the visible path.
-  const canSave = title.trim() !== "" && description.trim() !== "";
+  // Title-only gate: the Save control is the single validation signal — it
+  // stays inert while the title is blank. The Rust/mock validation is a
+  // backstop, not the visible path; no inline message, so the layout never
+  // shifts between states.
+  const canSave = title.trim() !== "";
 
   function handleSubmit(e: React.FormEvent) {
     e.preventDefault();
@@ -75,19 +77,11 @@ export function TaskDetail({ detail, onClose, onSave, onDelete }: TaskDetailProp
           onChange={(e) => setTitle(e.target.value)}
           className="detail-focus w-full rounded-lg border border-line bg-input px-3 py-2 text-sm text-ink"
         />
-        <p
-          aria-live="polite"
-          className={canSave ? "invisible mt-1 text-xs" : "mt-1 text-xs text-muted"}
-        >
-          {canSave ? "" : t("detail.fieldsRequired")}
-        </p>
-
         <label className="mt-2 mb-1 block text-xs font-medium text-muted" htmlFor="detail-description-field">
           {t("detail.descriptionField")}
         </label>
         <textarea
           id="detail-description-field"
-          required
           value={description}
           onChange={(e) => setDescription(e.target.value)}
           rows={4}
