@@ -8,30 +8,23 @@ optional MCP server listens on loopback only.
 
 - 🗂️ One board per project — Backlog, To-Do, In-Progress, Done; projects are colored chips
   in the rail
+- 🤖 MCP v2 server — local agents can manage projects and tasks
+  while the app is open; the open board follows their changes live
 - ⚙️ Project settings on right-click — rename, recolor, set an image or delete
-- 🖱️ Drag & drop tasks between and within columns
+- 🖱️ Drag & drop tasks
 - 📅 Week strip — the next 7 days of To-Do tasks across all projects
-- 🗓️ Zero date semantics on tasks — a task lives in a column, not on a date
 - 🌗 Light and dark themes; the first run follows the OS
 - 🌍 English and Russian, applied immediately from Settings
-- 🤖 Optional MCP v2 server on loopback — local agents can manage projects and tasks
-  while the app is open; the open board follows their changes live
 
 ## 📁 Data
 
-SQLite, portable by default: the database is `data\planner.db` next to the executable.
-Delete the folder and the app is a fresh install. Windows only.
+SQLite, portable by default: `data\planner.db` next to the executable — delete the folder
+and the app is a fresh install. Windows only.
 
-Settings → Database can point the app at another database file. The picker selects a
-file, and any file name works — `my plan.sqlite` is as valid as `planner.db`. What matters
-is the content: the file must be a SQLite database with the JustPlan schema and a schema
-version this build understands. That check runs as soon as you pick the file; until it
-passes, Load stays inactive and nothing on disk changes.
-
-The chosen file is stored as `databasePath` in `planner.config.json` next to the
-executable. If that location is not writable, the config falls back to the OS app-data
-directory; a missing, corrupt or unreachable configured file simply means the portable
-default is used.
+Settings → Database points the app at another file, any name, as long as it holds a
+JustPlan schema this build understands. The path is stored as `databasePath` in
+`planner.config.json` next to the executable, or in the OS app-data directory when that
+location is not writable; an unreachable configured file falls back to the default.
 
 ## 🤖 Agent access (MCP)
 
