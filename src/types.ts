@@ -43,3 +43,18 @@ export interface DatabaseInfoDto {
   directory: string;
   path: string;
 }
+
+// Payload of the `mcp:changed` event the backend emits after an agent-driven
+// mutation; the UI only uses it to invalidate its caches.
+export interface McpChangedEvent {
+  kind: "project" | "task" | "task-move";
+  projectId: number;
+}
+
+export interface McpStatusDto {
+  enabled: boolean;
+  port: number;
+  running: boolean;
+  endpoint: string;
+  error: string | null;
+}

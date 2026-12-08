@@ -110,6 +110,12 @@ pub fn update_task(
     task_row(conn, id)
 }
 
+/// Reads a single task row; used by callers that must confirm existence or
+/// learn the project id before acting (the MCP delete tool pre-checks).
+pub fn get_task(conn: &Connection, id: i64) -> Result<TaskDto, String> {
+    task_row(conn, id)
+}
+
 pub fn delete_task(conn: &Connection, id: i64) -> Result<(), String> {
     conn.execute("DELETE FROM tasks WHERE id = ?1", params![id])
         .map_err(|e| e.to_string())?;

@@ -62,3 +62,21 @@ pub struct DatabaseInfoDto {
 pub struct WeekViewDto {
     pub days: Vec<DayColumnDto>,
 }
+
+/// The MCP listener state as the settings screen sees it. `error` carries a
+/// bind failure as a normal outcome: the switch stays consistent because
+/// `enabled` and `running` are already false.
+#[derive(Serialize, Deserialize, Clone, Debug, PartialEq)]
+#[serde(rename_all = "camelCase")]
+pub struct McpStatusDto {
+    /// The stored `mcp.enabled` preference.
+    pub enabled: bool,
+    /// The stored `mcp.port`, default 47821.
+    pub port: u16,
+    /// Whether the listener is currently bound.
+    pub running: bool,
+    /// The endpoint URL shown in settings, e.g. `http://127.0.0.1:47821/mcp`.
+    pub endpoint: String,
+    /// The last bind failure message, when there is one.
+    pub error: Option<String>,
+}

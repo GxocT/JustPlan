@@ -1,0 +1,765 @@
+//! JustPlan tool catalog and pure dispatch.
+//!
+//! Sits between the generic `mcp/` module and the app layer: it knows the
+//! eight tools, extracts and validates their arguments by hand, calls the
+//! same `projects::*` / `tasks::*` functions the UI uses, and reports every
+//! mutation as a [`Change`] the adapter turns into an `mcp:changed` event.
+//! It never sees the socket or Tauri, and `dispatch` is a pure function over
+//! the live `&Connection`, so a database switch is invisible here.
+
+use std::path::Path;
+
+use rusqlite::Connection;
+use serde_json::{json, Map, Value};
+
+use crate::dto::ProjectDto;
+use crate::mcp::ToolDefinition;
+use crate::{projects, tasks};
+
+/// What a successful mutation changed; the wire kinds are the `mcp:changed`
+/// payload values.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) enum ChangeKind {
+    Project,
+    Task,
+    TaskMove,
+}
+
+impl ChangeKind {
+    pub(crate) fn as_str(self) -> &'static str {
+        match self {
+            ChangeKind::Project => "project",
+            ChangeKind::Task => "task",
+            ChangeKind::TaskMove => "task-move",
+        }
+    }
+}
+
+/// The mutation a successful tool call reported.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) struct Change {
+    pub kind: ChangeKind,
+    pub project_id: i64,
+}
+
+/// The eight-tool catalog, in the order `tools/list` reports it. The order
+/// is stable for a given build; the schemas are JSON Schema 2020-12 object
+/// schemas describing the snake_case arguments of each tool.
+pub(crate) fn catalog() -> Vec<ToolDefinition> {
+    let statuses = serde_json::to_value(tasks::STATUSES).unwrap();
+    vec![
+        ToolDefinition {
+            name: "project_list".to_string(),
+            description: "Lists all projects with their id, name, two-letter chip label, \
+                palette color index and hasImage flag. Image data is never returned; \
+                use project_set_avatar to change an avatar."
+                .to_string(),
+            input_schema: json!({
+                "type": "object",
+                "properties": {},
+                "additionalProperties": false,
+            }),
+        },
+        ToolDefinition {
+            name: "project_create".to_string(),
+            description: "Creates a project. The name needs at least two characters \
+                after trimming."
+                .to_string(),
+            input_schema: json!({
+                "type": "object",
+                "properties": {
+                    "name": { "type": "string", "description": "The project name." }
+                },
+                "required": ["name"],
+                "additionalProperties": false,
+            }),
+        },
+        ToolDefinition {
+            name: "project_delete".to_string(),
+            description: "Deletes a project and cascades to all of its tasks. Fails \
+                when no project with the given id exists."
+                .to_string(),
+            input_schema: json!({
+                "type": "object",
+                "properties": {
+                    "id": { "type": "integer", "description": "The project id." }
+                },
+                "required": ["id"],
+                "additionalProperties": false,
+            }),
+        },
+        ToolDefinition {
+            name: "project_set_avatar".to_string(),
+            description: "Sets the avatar image of a project. Provide exactly one of \
+                data_url (a base64 raster image data URL) or path (a local raster \
+                image file). Images above the stored cap of 512 KiB are rejected and \
+                the previous avatar stays in place."
+                .to_string(),
+            input_schema: json!({
+                "type": "object",
+                "properties": {
+                    "id": { "type": "integer", "description": "The project id." },
+                    "data_url": { "type": "string", "description": "A base64 raster image data URL." },
+                    "path": { "type": "string", "description": "A local raster image file path." }
+                },
+                "required": ["id"],
+                "anyOf": [{ "required": ["data_url"] }, { "required": ["path"] }],
+                "additionalProperties": false,
+            }),
+        },
+        ToolDefinition {
+            name: "task_list".to_string(),
+            description: "Lists every task of one project grouped by column: backlog, \
+                todo, inProgress and done, each ordered by its board position."
+                .to_string(),
+            input_schema: json!({
+                "type": "object",
+                "properties": {
+                    "project_id": { "type": "integer", "description": "The project id." }
+                },
+                "required": ["project_id"],
+                "additionalProperties": false,
+            }),
+        },
+        ToolDefinition {
+            name: "task_create".to_string(),
+            description: "Creates a task in one of the four columns, appended at the \
+                end of that column. Title and description must not be empty."
+                .to_string(),
+            input_schema: json!({
+                "type": "object",
+                "properties": {
+                    "project_id": { "type": "integer", "description": "The target project." },
+                    "status": { "type": "string", "enum": statuses },
+                    "title": { "type": "string", "description": "The task title." },
+                    "description": { "type": "string", "description": "The task description." }
+                },
+                "required": ["project_id", "status", "title", "description"],
+                "additionalProperties": false,
+            }),
+        },
+        ToolDefinition {
+            name: "task_move".to_string(),
+            description: "Moves a task to a column at a zero-based index, renumbering \
+                the affected columns exactly like a board drag. The index is clamped \
+                to the column length."
+                .to_string(),
+            input_schema: json!({
+                "type": "object",
+                "properties": {
+                    "task_id": { "type": "integer", "description": "The task id." },
+                    "status": { "type": "string", "enum": statuses, "description": "The target column." },
+                    "index": { "type": "integer", "minimum": 0, "description": "The zero-based target index." }
+                },
+                "required": ["task_id", "status", "index"],
+                "additionalProperties": false,
+            }),
+        },
+        ToolDefinition {
+            name: "task_delete".to_string(),
+            description: "Deletes one task. Fails when no task with the given id \
+                exists."
+                .to_string(),
+            input_schema: json!({
+                "type": "object",
+                "properties": {
+                    "id": { "type": "integer", "description": "The task id." }
+                },
+                "required": ["id"],
+                "additionalProperties": false,
+            }),
+        },
+    ]
+}
+
+/// Runs one tool against the live connection and returns the success
+/// payload plus the [`Change`] to report, if the tool mutated anything.
+/// Every failure — bad argument types, missing entities, violated business
+/// rules — is an `Err` message for the adapter to render as `isError`.
+pub(crate) fn dispatch(
+    conn: &Connection,
+    tool: &str,
+    arguments: &Value,
+) -> Result<(Value, Option<Change>), String> {
+    let args = arguments
+        .as_object()
+        .ok_or_else(|| "arguments must be an object".to_string())?;
+    match tool {
+        "project_list" => project_list(conn, args),
+        "project_create" => project_create(conn, args),
+        "project_delete" => project_delete(conn, args),
+        "project_set_avatar" => project_set_avatar(conn, args),
+        "task_list" => task_list(conn, args),
+        "task_create" => task_create(conn, args),
+        "task_move" => task_move(conn, args),
+        "task_delete" => task_delete(conn, args),
+        other => Err(format!("unknown tool {other}")),
+    }
+}
+
+/// The wire shape of a project: the chip label and the `hasImage` flag,
+/// never the image data itself.
+fn project_json(project: &ProjectDto) -> Value {
+    json!({
+        "id": project.id,
+        "name": project.name,
+        "label": project.label,
+        "colorIndex": project.color_index,
+        "hasImage": project.icon_image.is_some(),
+    })
+}
+
+fn project_list(
+    conn: &Connection,
+    _args: &Map<String, Value>,
+) -> Result<(Value, Option<Change>), String> {
+    let projects: Vec<Value> = projects::list_projects(conn)?
+        .iter()
+        .map(project_json)
+        .collect();
+    Ok((json!({ "projects": projects }), None))
+}
+
+fn project_create(
+    conn: &Connection,
+    args: &Map<String, Value>,
+) -> Result<(Value, Option<Change>), String> {
+    let name = arg_str(args, "name")?;
+    let created = projects::add_project(conn, name)?;
+    Ok((
+        project_json(&created),
+        Some(Change {
+            kind: ChangeKind::Project,
+            project_id: created.id,
+        }),
+    ))
+}
+
+fn project_delete(
+    conn: &Connection,
+    args: &Map<String, Value>,
+) -> Result<(Value, Option<Change>), String> {
+    let id = arg_id(args, "id")?;
+    // Existence pre-check: the UI delete is intentionally idempotent, the
+    // MCP wrapper is not.
+    projects::get_project(conn, id)?;
+    projects::delete_project(conn, id)?;
+    Ok((
+        json!({ "deleted": true, "id": id }),
+        Some(Change {
+            kind: ChangeKind::Project,
+            project_id: id,
+        }),
+    ))
+}
+
+fn project_set_avatar(
+    conn: &Connection,
+    args: &Map<String, Value>,
+) -> Result<(Value, Option<Change>), String> {
+    let id = arg_id(args, "id")?;
+    // The current row supplies name and color: `update_project` rewrites all
+    // three fields together.
+    let current = projects::get_project(conn, id)?;
+    let data_url = match (args.get("data_url"), args.get("path")) {
+        (Some(_), Some(_)) => {
+            return Err("provide exactly one of data_url or path".to_string())
+        }
+        (Some(url), None) => url
+            .as_str()
+            .ok_or_else(|| "argument `data_url` must be a string".to_string())?
+            .to_string(),
+        (None, Some(path)) => {
+            let path = path
+                .as_str()
+                .ok_or_else(|| "argument `path` must be a string".to_string())?;
+            // Read and re-encode locally; the stored-image cap is validated
+            // by `update_project` below, so an oversized file leaves the row
+            // untouched.
+            projects::read_project_image(Path::new(path))?
+        }
+        (None, None) => return Err("provide one of data_url or path".to_string()),
+    };
+    projects::update_project(conn, id, &current.name, current.color_index, Some(&data_url))?;
+    Ok((
+        json!({ "id": id, "hasImage": true }),
+        Some(Change {
+            kind: ChangeKind::Project,
+            project_id: id,
+        }),
+    ))
+}
+
+fn task_list(
+    conn: &Connection,
+    args: &Map<String, Value>,
+) -> Result<(Value, Option<Change>), String> {
+    let project_id = arg_id(args, "project_id")?;
+    projects::get_project(conn, project_id)?;
+    let board = serde_json::to_value(tasks::get_board(conn, project_id)?)
+        .map_err(|e| e.to_string())?;
+    Ok((board, None))
+}
+
+fn task_create(
+    conn: &Connection,
+    args: &Map<String, Value>,
+) -> Result<(Value, Option<Change>), String> {
+    let project_id = arg_id(args, "project_id")?;
+    let status = arg_str(args, "status")?;
+    let title = arg_str(args, "title")?;
+    let description = arg_str(args, "description")?;
+    let created = tasks::add_task(conn, project_id, status, title, description)?;
+    Ok((
+        serde_json::to_value(&created).map_err(|e| e.to_string())?,
+        Some(Change {
+            kind: ChangeKind::Task,
+            project_id: created.project_id,
+        }),
+    ))
+}
+
+fn task_move(
+    conn: &Connection,
+    args: &Map<String, Value>,
+) -> Result<(Value, Option<Change>), String> {
+    let task_id = arg_id(args, "task_id")?;
+    let status = arg_str(args, "status")?;
+    let index = arg_id(args, "index")?;
+    let moved = tasks::move_task(conn, task_id, status, index)?;
+    Ok((
+        serde_json::to_value(&moved).map_err(|e| e.to_string())?,
+        Some(Change {
+            kind: ChangeKind::TaskMove,
+            project_id: moved.project_id,
+        }),
+    ))
+}
+
+fn task_delete(
+    conn: &Connection,
+    args: &Map<String, Value>,
+) -> Result<(Value, Option<Change>), String> {
+    let id = arg_id(args, "id")?;
+    // Read first: the pre-check makes a missing id an error, and the row
+    // carries the project id the change event needs.
+    let task = tasks::get_task(conn, id)?;
+    tasks::delete_task(conn, id)?;
+    Ok((
+        json!({ "deleted": true, "id": id }),
+        Some(Change {
+            kind: ChangeKind::Task,
+            project_id: task.project_id,
+        }),
+    ))
+}
+
+/// A required string argument.
+fn arg_str<'a>(args: &'a Map<String, Value>, key: &str) -> Result<&'a str, String> {
+    args.get(key)
+        .and_then(Value::as_str)
+        .ok_or_else(|| format!("argument `{key}` must be a string"))
+}
+
+/// A required integer argument; fractional and string values are rejected.
+fn arg_id(args: &Map<String, Value>, key: &str) -> Result<i64, String> {
+    match args.get(key) {
+        Some(Value::Number(number)) => number.as_i64().ok_or_else(|| {
+            format!("argument `{key}` must be an integer")
+        }),
+        _ => Err(format!("argument `{key}` must be an integer")),
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use rusqlite::Connection;
+
+    fn empty_db(tag: &str) -> Connection {
+        let dir = crate::db::temp_dir(tag);
+        let conn = Connection::open(dir.join("planner.db")).unwrap();
+        conn.pragma_update(None, "foreign_keys", "ON").unwrap();
+        crate::db::migrate(&conn).unwrap();
+        conn
+    }
+
+    /// A database with one project named "Garden"; returns it and its id.
+    fn seeded_db(tag: &str) -> (Connection, i64) {
+        let conn = empty_db(tag);
+        let project = projects::add_project(&conn, "Garden").unwrap();
+        (conn, project.id)
+    }
+
+    fn call(
+        conn: &Connection,
+        tool: &str,
+        arguments: Value,
+    ) -> Result<(Value, Option<Change>), String> {
+        dispatch(conn, tool, &arguments)
+    }
+
+    /// The valid small PNG data URL the stored-image rules accept.
+    const VALID_IMAGE: &str = "data:image/png;base64,iVBORw0KGgo=";
+
+    // 4.1 — catalog shape.
+
+    #[test]
+    fn the_catalog_lists_eight_unique_object_schemas() {
+        let tools = catalog();
+        let names: Vec<&str> = tools.iter().map(|t| t.name.as_str()).collect();
+        assert_eq!(
+            names,
+            [
+                "project_list",
+                "project_create",
+                "project_delete",
+                "project_set_avatar",
+                "task_list",
+                "task_create",
+                "task_move",
+                "task_delete",
+            ]
+        );
+        let mut seen = std::collections::HashSet::new();
+        for tool in &tools {
+            assert!(seen.insert(tool.name.clone()), "duplicate {}", tool.name);
+            assert_eq!(tool.input_schema["type"], json!("object"));
+            assert!(!tool.description.is_empty());
+        }
+    }
+
+    #[test]
+    fn the_catalog_declares_the_documented_required_arguments() {
+        let tools = catalog();
+        let required = |name: &str| -> Value {
+            tools
+                .iter()
+                .find(|t| t.name == name)
+                .unwrap()
+                .input_schema
+                .get("required")
+                .cloned()
+                .unwrap_or(Value::Null)
+        };
+        assert_eq!(required("project_list"), Value::Null);
+        assert_eq!(required("project_create"), json!(["name"]));
+        assert_eq!(required("project_delete"), json!(["id"]));
+        assert_eq!(required("project_set_avatar"), json!(["id"]));
+        assert_eq!(required("task_list"), json!(["project_id"]));
+        assert_eq!(
+            required("task_create"),
+            json!(["project_id", "status", "title", "description"])
+        );
+        assert_eq!(required("task_move"), json!(["task_id", "status", "index"]));
+        assert_eq!(required("task_delete"), json!(["id"]));
+        // The status enum mirrors the board columns.
+        let create = tools.iter().find(|t| t.name == "task_create").unwrap();
+        assert_eq!(
+            create.input_schema["properties"]["status"]["enum"],
+            serde_json::to_value(tasks::STATUSES).unwrap()
+        );
+    }
+
+    // 4.2 — project tools.
+
+    #[test]
+    fn project_create_enforces_the_name_rule_and_reports_a_change() {
+        let (conn, _) = seeded_db("tools-create-name");
+        let error = call(&conn, "project_create", json!({ "name": "A" })).unwrap_err();
+        assert!(error.contains("two characters"), "unexpected error: {error}");
+
+        let (value, change) = call(&conn, "project_create", json!({ "name": "Kitchen" })).unwrap();
+        assert_eq!(value["name"], json!("Kitchen"));
+        assert_eq!(value["hasImage"], json!(false));
+        assert_eq!(
+            change,
+            Some(Change {
+                kind: ChangeKind::Project,
+                project_id: value["id"].as_i64().unwrap(),
+            })
+        );
+    }
+
+    #[test]
+    fn project_list_projects_has_image_without_the_image_data() {
+        let (conn, id) = seeded_db("tools-list-shape");
+        call(
+            &conn,
+            "project_set_avatar",
+            json!({ "id": id, "data_url": VALID_IMAGE }),
+        )
+        .unwrap();
+        let (value, change) = call(&conn, "project_list", json!({})).unwrap();
+        assert_eq!(change, None);
+        let projects = value["projects"].as_array().unwrap();
+        assert_eq!(projects.len(), 1);
+        assert_eq!(projects[0]["hasImage"], json!(true));
+        // No image data ever leaves through the list.
+        assert!(projects[0].get("iconImage").is_none());
+        assert!(projects[0].get("icon_image").is_none());
+    }
+
+    #[test]
+    fn project_delete_requires_an_existing_project_and_cascades() {
+        let (conn, id) = seeded_db("tools-delete-cascade");
+        call(
+            &conn,
+            "task_create",
+            json!({ "project_id": id, "status": "todo", "title": "Water", "description": "D" }),
+        )
+        .unwrap();
+
+        let missing = call(&conn, "project_delete", json!({ "id": 999 })).unwrap_err();
+        assert!(missing.contains("not found"), "unexpected error: {missing}");
+
+        let (value, change) = call(&conn, "project_delete", json!({ "id": id })).unwrap();
+        assert_eq!(value, json!({ "deleted": true, "id": id }));
+        assert_eq!(
+            change,
+            Some(Change {
+                kind: ChangeKind::Project,
+                project_id: id,
+            })
+        );
+        // The cascade removed the task too.
+        let task_rows: i64 = conn
+            .query_row("SELECT COUNT(*) FROM tasks", [], |row| row.get(0))
+            .unwrap();
+        assert_eq!(task_rows, 0);
+    }
+
+    #[test]
+    fn set_avatar_accepts_a_data_url_and_a_local_path() {
+        let (conn, id) = seeded_db("tools-avatar-accept");
+        let (value, change) = call(
+            &conn,
+            "project_set_avatar",
+            json!({ "id": id, "data_url": VALID_IMAGE }),
+        )
+        .unwrap();
+        assert_eq!(value, json!({ "id": id, "hasImage": true }));
+        assert_eq!(change.unwrap().kind, ChangeKind::Project);
+
+        // A local file goes through the same read-and-validate pipeline.
+        let dir = crate::db::temp_dir("tools-avatar-path");
+        let mut png = b"\x89PNG\r\n\x1a\n".to_vec();
+        png.extend_from_slice(&[0u8; 8]);
+        let path = dir.join("icon.png");
+        std::fs::write(&path, &png).unwrap();
+        let (value, _) = call(
+            &conn,
+            "project_set_avatar",
+            json!({ "id": id, "path": path.to_string_lossy() }),
+        )
+        .unwrap();
+        assert_eq!(value, json!({ "id": id, "hasImage": true }));
+
+        // Both or neither source is rejected.
+        assert!(call(
+            &conn,
+            "project_set_avatar",
+            json!({ "id": id, "data_url": VALID_IMAGE, "path": "x" })
+        )
+        .is_err());
+        assert!(call(&conn, "project_set_avatar", json!({ "id": id })).is_err());
+    }
+
+    #[test]
+    fn an_oversized_avatar_leaves_the_stored_row_unchanged() {
+        let (conn, id) = seeded_db("tools-avatar-oversized");
+        call(
+            &conn,
+            "project_set_avatar",
+            json!({ "id": id, "data_url": VALID_IMAGE }),
+        )
+        .unwrap();
+
+        let oversized = format!("data:image/png;base64,{}", "A".repeat(700_000));
+        let error = call(
+            &conn,
+            "project_set_avatar",
+            json!({ "id": id, "data_url": oversized }),
+        )
+        .unwrap_err();
+        assert!(error.contains("512 KiB"), "unexpected error: {error}");
+
+        // The previous avatar and the row identity survived.
+        let (value, _) = call(&conn, "project_list", json!({})).unwrap();
+        assert_eq!(value["projects"][0]["hasImage"], json!(true));
+        let stored = projects::get_project(&conn, id).unwrap();
+        assert_eq!(stored.icon_image.as_deref(), Some(VALID_IMAGE));
+    }
+
+    // 4.3 — task tools.
+
+    #[test]
+    fn task_create_appends_and_task_list_groups_by_column() {
+        let (conn, id) = seeded_db("tools-task-create");
+        let first = call(
+            &conn,
+            "task_create",
+            json!({ "project_id": id, "status": "todo", "title": "One", "description": "D1" }),
+        )
+        .unwrap();
+        let second = call(
+            &conn,
+            "task_create",
+            json!({ "project_id": id, "status": "todo", "title": "Two", "description": "D2" }),
+        )
+        .unwrap();
+        assert_eq!(first.0["position"], json!(0));
+        assert_eq!(second.0["position"], json!(1));
+        assert_eq!(first.1.unwrap().kind, ChangeKind::Task);
+
+        let (value, change) = call(&conn, "task_list", json!({ "project_id": id })).unwrap();
+        assert_eq!(change, None);
+        // The board shape: camelCase columns, TaskDto field names inside.
+        assert_eq!(value["todo"].as_array().unwrap().len(), 2);
+        assert!(value["inProgress"].as_array().unwrap().is_empty());
+        assert_eq!(value["todo"][0]["projectId"], json!(id));
+        assert_eq!(value["todo"][0]["title"], json!("One"));
+    }
+
+    #[test]
+    fn task_list_requires_an_existing_project() {
+        let (conn, _) = seeded_db("tools-task-list-missing");
+        let error = call(&conn, "task_list", json!({ "project_id": 999 })).unwrap_err();
+        assert!(error.contains("not found"), "unexpected error: {error}");
+    }
+
+    #[test]
+    fn task_move_reorders_within_and_across_columns() {
+        let (conn, id) = seeded_db("tools-task-move");
+        let mut ids = Vec::new();
+        for title in ["A", "B", "C"] {
+            let (_, change) = call(
+                &conn,
+                "task_create",
+                json!({ "project_id": id, "status": "todo", "title": title, "description": "D" }),
+            )
+            .unwrap();
+            assert_eq!(change.unwrap().kind, ChangeKind::Task);
+            let (board, _) = call(&conn, "task_list", json!({ "project_id": id })).unwrap();
+            ids.push(board["todo"].as_array().unwrap().last().unwrap()["id"]
+                .as_i64()
+                .unwrap());
+        }
+
+        // Same column: C to the front.
+        let (moved, change) = call(
+            &conn,
+            "task_move",
+            json!({ "task_id": ids[2], "status": "todo", "index": 0 }),
+        )
+        .unwrap();
+        assert_eq!(moved["position"], json!(0));
+        assert_eq!(change.unwrap().kind, ChangeKind::TaskMove);
+        let (board, _) = call(&conn, "task_list", json!({ "project_id": id })).unwrap();
+        let titles: Vec<&str> = board["todo"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .map(|t| t["title"].as_str().unwrap())
+            .collect();
+        assert_eq!(titles, ["C", "A", "B"]);
+
+        // Across columns: A to in_progress (the only card there).
+        call(
+            &conn,
+            "task_move",
+            json!({ "task_id": ids[0], "status": "in_progress", "index": 1 }),
+        )
+        .unwrap();
+        let (board, _) = call(&conn, "task_list", json!({ "project_id": id })).unwrap();
+        let todo_titles: Vec<&str> = board["todo"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .map(|t| t["title"].as_str().unwrap())
+            .collect();
+        assert_eq!(todo_titles, ["C", "B"]);
+        assert_eq!(board["inProgress"][0]["title"], json!("A"));
+    }
+
+    #[test]
+    fn task_delete_keeps_the_remaining_order() {
+        let (conn, id) = seeded_db("tools-task-delete");
+        let mut ids = Vec::new();
+        for title in ["A", "B", "C"] {
+            call(
+                &conn,
+                "task_create",
+                json!({ "project_id": id, "status": "backlog", "title": title, "description": "D" }),
+            )
+            .unwrap();
+            let (board, _) = call(&conn, "task_list", json!({ "project_id": id })).unwrap();
+            ids.push(board["backlog"].as_array().unwrap().last().unwrap()["id"]
+                .as_i64()
+                .unwrap());
+        }
+
+        let missing = call(&conn, "task_delete", json!({ "id": 999 })).unwrap_err();
+        assert!(missing.contains("not found"), "unexpected error: {missing}");
+
+        let (value, change) = call(&conn, "task_delete", json!({ "id": ids[1] })).unwrap();
+        assert_eq!(value, json!({ "deleted": true, "id": ids[1] }));
+        assert_eq!(
+            change,
+            Some(Change {
+                kind: ChangeKind::Task,
+                project_id: id,
+            })
+        );
+        let (board, _) = call(&conn, "task_list", json!({ "project_id": id })).unwrap();
+        let titles: Vec<&str> = board["backlog"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .map(|t| t["title"].as_str().unwrap())
+            .collect();
+        assert_eq!(titles, ["A", "C"]);
+    }
+
+    // 4.4 — change reporting.
+
+    #[test]
+    fn reads_report_no_change_and_mutations_exactly_one() {
+        let (conn, id) = seeded_db("tools-change-report");
+        // Reads.
+        assert_eq!(call(&conn, "project_list", json!({})).unwrap().1, None);
+        assert_eq!(
+            call(&conn, "task_list", json!({ "project_id": id })).unwrap().1,
+            None
+        );
+        // Mutations.
+        let (_, change) = call(&conn, "project_create", json!({ "name": "Loft" })).unwrap();
+        assert_eq!(change.unwrap().kind, ChangeKind::Project);
+        let (_, change) = call(
+            &conn,
+            "task_create",
+            json!({ "project_id": id, "status": "todo", "title": "T", "description": "D" }),
+        )
+        .unwrap();
+        assert_eq!(change.unwrap().kind, ChangeKind::Task);
+        let (_, change) = call(&conn, "task_delete", json!({ "id": 1 })).unwrap();
+        assert_eq!(change.unwrap().kind, ChangeKind::Task);
+        let (_, change) = call(&conn, "project_delete", json!({ "id": id })).unwrap();
+        assert_eq!(change.unwrap().kind, ChangeKind::Project);
+    }
+
+    #[test]
+    fn a_failed_call_reports_no_payload_and_no_change() {
+        let (conn, id) = seeded_db("tools-failure-shape");
+        // A missing entity, a bad argument type and a violated rule all fail
+        // as Err with no partial result.
+        assert!(call(&conn, "project_delete", json!({ "id": 999 })).is_err());
+        assert!(call(&conn, "task_delete", json!({ "id": 999 })).is_err());
+        assert!(call(&conn, "task_move", json!({ "task_id": 1, "status": "todo", "index": "x" }))
+            .is_err());
+        assert!(call(&conn, "project_set_avatar", json!({ "id": id })).is_err());
+        assert!(call(&conn, "no_such_tool", json!({})).is_err());
+        // The database is untouched.
+        assert_eq!(projects::list_projects(&conn).unwrap().len(), 1);
+    }
+}
