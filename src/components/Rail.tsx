@@ -123,9 +123,11 @@ function ProjectChip({ project, active, onSelect, onOpenSettings }: ChipProps) {
         <ProjectAvatar
           project={project}
           className={cn(
-            // Inset indicator: the active marker must stay inside the 44px chip
-            // box so it can never cross the rail edge or clip in the scroll list.
-            active && "ring-2 ring-inset ring-accent",
+            // An outline, not a ring: it paints above the chip's own content, so
+            // an image filling the circle cannot cover it. The negative offset
+            // keeps the stroke inside the 44px chip box, where it can never cross
+            // the rail edge or clip in the scroll list.
+            active && "outline-2 -outline-offset-2 outline-accent",
           )}
         />
       </button>

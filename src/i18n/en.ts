@@ -55,6 +55,16 @@ const catalog = {
     "Load opens an existing JustPlan database file. Any file name works; the current data stays unchanged until Load is activated.",
   "settings.general.loadFailed":
     "Could not load that database. The current database is still active.",
+  "settings.section.mcp": "Agent",
+  "settings.mcp.title": "Agent access (MCP)",
+  "settings.mcp.hint":
+    "Serves an MCP v2 endpoint for local agents. It listens on this computer only and is never reachable from other machines.",
+  "settings.mcp.enable": "Enable MCP server",
+  "settings.mcp.port": "Port",
+  "settings.mcp.portHint": "Any free port between 1024 and 65535.",
+  "settings.mcp.portInvalid": "Enter a whole number from 1024 to 65535.",
+  "settings.mcp.endpoint": "Endpoint",
+  "settings.mcp.changeFailed": "The change could not be saved. Try again.",
 } as const;
 
 export type MessageKey = keyof typeof catalog;

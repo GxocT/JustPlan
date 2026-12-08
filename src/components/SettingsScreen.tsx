@@ -1,11 +1,12 @@
-import { useRef, useState } from "react";
+import { useEffect, useRef, useState } from "react";
 import { api } from "../api";
 import { useT, type Language } from "../i18n";
+import type { McpStatusDto } from "../types";
 import { cn } from "../utils";
 
 const LANGUAGES: Language[] = ["en", "ru"];
 
-type Section = "general";
+type Section = "general" | "mcp";
 
 interface SettingsScreenProps {
   language: Language;
@@ -30,6 +31,58 @@ export function SettingsScreen({
   const [loading, setLoading] = useState(false);
   const [loadError, setLoadError] = useState("");
   const selection = useRef(0);
+  const [mcpStatus, setMcpStatus] = useState<McpStatusDto | null>(null);
+  const [portDraft, setPortDraft] = useState("");
+  const [portError, setPortError] = useState("");
+  const [mcpChangeError, setMcpChangeError] = useState(false);
+  const [mcpBusy, setMcpBusy] = useState(false);
+
+  // The MCP state is read fresh every time the screen mounts and rewritten by
+  // every mutation, so the section never shows a stale listener state.
+  useEffect(() => {
+    void api.mcpStatus().then((status) => {
+      setMcpStatus(status);
+      setPortDraft(String(status.port));
+    });
+  }, []);
+
+  async function applyMcpChange(change: { enabled?: boolean; port?: number }) {
+    setMcpBusy(true);
+    setMcpChangeError(false);
+    try {
+      const next =
+        change.port !== undefined
+          ? await api.setMcpPort(change.port)
+          : await api.setMcpEnabled(change.enabled ?? false);
+      setMcpStatus(next);
+      setPortDraft(String(next.port));
+      setPortError("");
+    } catch (error) {
+      // Persistence failures surface as Err; the previous setting stays active.
+      console.error("mcp change rejected", error);
+      setMcpChangeError(true);
+    } finally {
+      setMcpBusy(false);
+    }
+  }
+
+  function commitPort() {
+    if (mcpStatus === null) return;
+    const parsed = Number(portDraft);
+    if (
+      portDraft.trim() === "" ||
+      !Number.isInteger(parsed) ||
+      parsed < 1024 ||
+      parsed > 65535
+    ) {
+      // Validation only runs after the interaction, never on load.
+      setPortError(t("settings.mcp.portInvalid"));
+      setPortDraft(String(mcpStatus.port));
+      return;
+    }
+    if (parsed === mcpStatus.port) return;
+    void applyMcpChange({ port: parsed });
+  }
 
   const canLoad =
     pendingPath !== null &&
@@ -87,78 +140,188 @@ export function SettingsScreen({
               {t("settings.section.general")}
             </button>
           </li>
+          <li>
+            <button
+              type="button"
+              aria-current={section === "mcp" ? "page" : undefined}
+              onClick={() => setSection("mcp")}
+              className={cn(
+                "w-full rounded-lg px-2 py-1.5 text-left text-sm",
+                section === "mcp" ? "bg-sunken font-medium" : "hover:bg-sunken",
+              )}
+            >
+              {t("settings.section.mcp")}
+            </button>
+          </li>
         </ul>
       </nav>
 
       <section className="min-w-0 flex-1 overflow-y-auto p-4">
-        <h2 className="text-base font-semibold">{t("settings.section.general")}</h2>
-        <div className="mt-4 flex max-w-xl flex-col gap-6">
-          <div className="min-w-0">
-            <label
-              htmlFor="settings-language"
-              className="mb-2 block text-xs font-medium text-muted"
-            >
-              {t("settings.general.language")}
-            </label>
-            {/* A select keeps the control compact as the language list grows. */}
-            <select
-              id="settings-language"
-              value={language}
-              onChange={(e) => onLanguageChange(e.target.value as Language)}
-              className="select-base w-56 cursor-pointer rounded-lg border border-line bg-input px-3 py-2 text-sm text-ink"
-            >
-              {LANGUAGES.map((value) => (
-                <option key={value} value={value}>
-                  {t(value === "en" ? "settings.language.en" : "settings.language.ru")}
-                </option>
-              ))}
-            </select>
-          </div>
+        {section === "general" ? (
+          <>
+            <h2 className="text-base font-semibold">{t("settings.section.general")}</h2>
+            <div className="mt-4 flex max-w-xl flex-col gap-6">
+              <div className="min-w-0">
+                <label
+                  htmlFor="settings-language"
+                  className="mb-2 block text-xs font-medium text-muted"
+                >
+                  {t("settings.general.language")}
+                </label>
+                {/* A select keeps the control compact as the language list grows. */}
+                <select
+                  id="settings-language"
+                  value={language}
+                  onChange={(e) => onLanguageChange(e.target.value as Language)}
+                  className="select-base w-56 cursor-pointer rounded-lg border border-line bg-input px-3 py-2 text-sm text-ink"
+                >
+                  {LANGUAGES.map((value) => (
+                    <option key={value} value={value}>
+                      {t(value === "en" ? "settings.language.en" : "settings.language.ru")}
+                    </option>
+                  ))}
+                </select>
+              </div>
 
-          <fieldset className="min-w-0">
-            <legend className="mb-2 text-xs font-medium text-muted">
-              {t("settings.general.database")}
-            </legend>
-            <label
-              htmlFor="database-path"
-              className="mb-1 block text-xs text-muted"
-            >
-              {t("settings.general.currentFile")}
-            </label>
-            <div className="flex items-center gap-2">
-              <input
-                id="database-path"
-                readOnly
-                value={pendingPath ?? databasePath}
-                aria-describedby="database-hint"
-                className="min-w-0 flex-1 rounded-lg border border-line bg-input px-3 py-2 text-sm text-ink"
-              />
-              <button
-                type="button"
-                onClick={chooseFile}
-                className="shrink-0 rounded-lg border border-line px-3 py-1.5 text-sm hover:bg-sunken"
-              >
-                {t("settings.general.chooseFile")}
-              </button>
-              <button
-                type="button"
-                disabled={!canLoad}
-                onClick={handleLoad}
-                className="shrink-0 rounded-lg bg-accent px-3 py-1.5 text-sm font-medium text-white disabled:cursor-not-allowed disabled:opacity-50"
-              >
-                {loading ? t("settings.general.loading") : t("settings.general.load")}
-              </button>
+              <fieldset className="min-w-0">
+                <legend className="mb-2 text-xs font-medium text-muted">
+                  {t("settings.general.database")}
+                </legend>
+                <label
+                  htmlFor="database-path"
+                  className="mb-1 block text-xs text-muted"
+                >
+                  {t("settings.general.currentFile")}
+                </label>
+                <div className="flex items-center gap-2">
+                  <input
+                    id="database-path"
+                    readOnly
+                    value={pendingPath ?? databasePath}
+                    aria-describedby="database-hint"
+                    className="min-w-0 flex-1 rounded-lg border border-line bg-input px-3 py-2 text-sm text-ink"
+                  />
+                  <button
+                    type="button"
+                    onClick={chooseFile}
+                    className="shrink-0 rounded-lg border border-line px-3 py-1.5 text-sm hover:bg-sunken"
+                  >
+                    {t("settings.general.chooseFile")}
+                  </button>
+                  <button
+                    type="button"
+                    disabled={!canLoad}
+                    onClick={handleLoad}
+                    className="shrink-0 rounded-lg bg-accent px-3 py-1.5 text-sm font-medium text-white disabled:cursor-not-allowed disabled:opacity-50"
+                  >
+                    {loading ? t("settings.general.loading") : t("settings.general.load")}
+                  </button>
+                </div>
+                <p id="database-hint" className="mt-1 text-xs text-muted">
+                  {t("settings.general.databaseHint")}
+                </p>
+                {loadError && (
+                  <p role="alert" className="mt-1 text-xs text-danger">
+                    {loadError}
+                  </p>
+                )}
+              </fieldset>
             </div>
-            <p id="database-hint" className="mt-1 text-xs text-muted">
-              {t("settings.general.databaseHint")}
-            </p>
-            {loadError && (
-              <p role="alert" className="mt-1 text-xs text-danger">
-                {loadError}
-              </p>
+          </>
+        ) : (
+          <>
+            <h2 className="text-base font-semibold">{t("settings.section.mcp")}</h2>
+            {mcpStatus && (
+              <div className="mt-4 flex max-w-xl flex-col gap-6">
+                <fieldset className="min-w-0" disabled={mcpBusy}>
+                  <legend className="mb-2 text-xs font-medium text-muted">
+                    {t("settings.mcp.title")}
+                  </legend>
+                  {/* A native switch keeps keyboard and screen-reader semantics.
+                      The `switch` attribute is not in @types/react yet, so it
+                      goes in through a spread; latest Chromium supports it.
+                      An empty string renders the attribute as present. */}
+                  <label className="flex w-fit cursor-pointer items-center gap-3 text-sm">
+                    <input
+                      type="checkbox"
+                      {...{ switch: "" }}
+                      checked={mcpStatus.enabled}
+                      onChange={(e) =>
+                        void applyMcpChange({ enabled: e.target.checked })
+                      }
+                      className="size-4 accent-accent"
+                    />
+                    {t("settings.mcp.enable")}
+                  </label>
+
+                  <div className="mt-4">
+                    <label
+                      htmlFor="mcp-port"
+                      className="mb-1 block text-xs text-muted"
+                    >
+                      {t("settings.mcp.port")}
+                    </label>
+                    <input
+                      id="mcp-port"
+                      type="number"
+                      min={1024}
+                      max={65535}
+                      value={portDraft}
+                      aria-invalid={portError !== ""}
+                      aria-describedby="mcp-port-hint"
+                      onChange={(e) => {
+                        setPortDraft(e.target.value);
+                        setPortError("");
+                      }}
+                      onBlur={commitPort}
+                      onKeyDown={(e) => {
+                        if (e.key === "Enter") e.currentTarget.blur();
+                      }}
+                      className="w-32 rounded-lg border border-line bg-input px-3 py-2 text-sm text-ink"
+                    />
+                    <p id="mcp-port-hint" className="mt-1 text-xs text-muted">
+                      {t("settings.mcp.portHint")}
+                    </p>
+                    {portError && (
+                      <p role="alert" className="mt-1 text-xs text-danger">
+                        {portError}
+                      </p>
+                    )}
+                  </div>
+
+                  <div className="mt-4">
+                    <label
+                      htmlFor="mcp-endpoint"
+                      className="mb-1 block text-xs text-muted"
+                    >
+                      {t("settings.mcp.endpoint")}
+                    </label>
+                    {/* Read-only on purpose: the field exists for copying. */}
+                    <input
+                      id="mcp-endpoint"
+                      readOnly
+                      value={mcpStatus.endpoint}
+                      onFocus={(e) => e.currentTarget.select()}
+                      className="w-full max-w-sm rounded-lg border border-line bg-input px-3 py-2 text-sm text-ink"
+                    />
+                  </div>
+
+                  {mcpStatus.error && (
+                    <p role="alert" className="mt-2 text-xs text-danger">
+                      {mcpStatus.error}
+                    </p>
+                  )}
+                  {mcpChangeError && (
+                    <p role="alert" className="mt-2 text-xs text-danger">
+                      {t("settings.mcp.changeFailed")}
+                    </p>
+                  )}
+                  <p className="mt-2 text-xs text-muted">{t("settings.mcp.hint")}</p>
+                </fieldset>
+              </div>
             )}
-          </fieldset>
-        </div>
+          </>
+        )}
       </section>
     </div>
   );
