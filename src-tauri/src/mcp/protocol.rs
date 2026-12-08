@@ -352,18 +352,27 @@ fn server_info_meta(config: &ServerConfig) -> Value {
 }
 
 fn discover_result(config: &ServerConfig) -> Value {
-    json!({
-        "resultType": "complete",
-        "ttlMs": CACHE_TTL_MS,
-        "cacheScope": CACHE_SCOPE,
-        "supportedVersions": [PROTOCOL_VERSION],
-        "capabilities": {
+    let mut result = Map::new();
+    result.insert("resultType".to_string(), json!("complete"));
+    result.insert(
+        "supportedVersions".to_string(),
+        json!([PROTOCOL_VERSION]),
+    );
+    result.insert(
+        "capabilities".to_string(),
+        json!({
             "tools": { "listChanged": false }
-        },
-        // Identity lives only here: DiscoverResult defines no top-level
-        // `serverInfo` field.
-        "_meta": server_info_meta(config),
-    })
+        }),
+    );
+    // Identity lives only here: DiscoverResult defines no top-level
+    // `serverInfo` field.
+    result.insert("_meta".to_string(), server_info_meta(config));
+    if let Some(instructions) = &config.instructions {
+        result.insert("instructions".to_string(), json!(instructions));
+    }
+    result.insert("ttlMs".to_string(), json!(CACHE_TTL_MS));
+    result.insert("cacheScope".to_string(), json!(CACHE_SCOPE));
+    Value::Object(result)
 }
 
 fn tools_list_result(
@@ -584,6 +593,17 @@ mod tests {
         body: &Value,
         headers: &[(String, String)],
     ) -> (u16, Value) {
+        call_with(&config(), handler, body, headers)
+    }
+
+    /// The same request against an explicit config, for the tests that vary
+    /// the advertised server identity or instructions.
+    fn call_with(
+        config: &ServerConfig,
+        handler: &FakeHandler,
+        body: &Value,
+        headers: &[(String, String)],
+    ) -> (u16, Value) {
         let text = serde_json::to_string(body).unwrap();
         let mut raw = String::from("POST /mcp HTTP/1.1\r\n");
         for (name, value) in headers {
@@ -592,7 +612,7 @@ mod tests {
         raw.push_str(&format!("Content-Length: {}\r\n\r\n{}", text.len(), text));
         let mut reader = BufReader::new(Cursor::new(raw.into_bytes()));
         let req = crate::mcp::http::read_request(&mut reader).unwrap();
-        handle_request(handler, &config(), &req)
+        handle_request(handler, config, &req)
     }
 
     fn error_code(body: &Value) -> i64 {
@@ -888,6 +908,27 @@ mod tests {
             result["_meta"]["io.modelcontextprotocol/serverInfo"]["name"],
             json!("justplan")
         );
+    }
+
+    #[test]
+    fn discover_carries_instructions_only_when_the_config_provides_them() {
+        let method = "server/discover";
+        let body = body_for(method, json!(1));
+        let (_, with) = call(&FakeHandler::new(), &body, &headers(method, None));
+        assert_eq!(
+            with["result"]["instructions"],
+            json!("Lists the projects.")
+        );
+
+        let mut silent = config();
+        silent.instructions = None;
+        let (_, without) = call_with(
+            &silent,
+            &FakeHandler::new(),
+            &body,
+            &headers(method, None),
+        );
+        assert!(without["result"].get("instructions").is_none());
     }
 
     #[test]
