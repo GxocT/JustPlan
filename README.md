@@ -8,8 +8,7 @@ optional MCP server listens on loopback only.
 
 - 🗂️ One board per project — Backlog, To-Do, In-Progress, Done; projects are colored chips
   in the rail
-- ⚙️ Project settings on right-click — rename, recolor, set an image or delete, with every
-  change a draft until Save
+- ⚙️ Project settings on right-click — rename, recolor, set an image or delete
 - 🖱️ Drag & drop between and within columns
 - 📅 Week strip — the next 7 days of To-Do tasks across all projects
 - 🗓️ Zero date semantics on tasks — a task lives in a column, not on a date
