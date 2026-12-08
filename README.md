@@ -32,8 +32,30 @@ JustPlan can serve an MCP (Model Context Protocol, revision `2026-07-28`) endpoi
 local agents. It is disabled by default. Enable it in **Settings → Agent**, pick a port
 (1024–65535, default `47821`) and flip the switch; the endpoint is
 
-```
+```sh
 http://127.0.0.1:<port>/mcp
+```
+
+OpenCode, from any project:
+
+```sh
+opencode mcp add justplan --global --url http://127.0.0.1:47821/mcp
+```
+
+Or by hand in `opencode.jsonc`, with the port you picked:
+
+```jsonc
+{
+  "$schema": "https://opencode.ai/config.json",
+  "mcp": {
+    "servers": {
+      "justplan": {
+        "type": "remote",
+        "url": "http://127.0.0.1:47821/mcp"
+      }
+    }
+  }
+}
 ```
 
 Some examples of what you can ask an agent to do:
