@@ -1,11 +1,13 @@
-//! Listener lifecycle: synchronous bind, inline accept loop, wake-up stop.
+//! Listener lifecycle: synchronous bind, thread-per-connection serving,
+//! wake-up stop.
 //!
 //! The runtime owns at most one [`ServerHandle`]. `start` binds in the
 //! calling thread, so a busy or invalid port is reported to the caller
 //! immediately instead of failing silently on a worker thread; `stop` sets a
-//! flag and connects a throwaway stream to unblock `accept()` before joining.
-//! A port change is stop-then-start under the runtime mutex. Imports `std`
-//! and `serde_json` only.
+//! flag and connects a throwaway stream to unblock `accept()` before joining
+//! the accept thread and every connection thread. A port change is
+//! stop-then-start under the runtime mutex. Imports `std` and `serde_json`
+//! only.
 
 use std::net::{Ipv4Addr, SocketAddr, SocketAddrV4, TcpListener, TcpStream};
 use std::sync::atomic::{AtomicBool, Ordering};
@@ -14,11 +16,14 @@ use std::thread::JoinHandle;
 
 use crate::mcp::{ServerConfig, ToolHandler};
 
-/// A bound listener plus the thread serving it.
+/// A bound listener, the thread accepting on it, and the connection threads
+/// it has handed out. The registry is what keeps `stop` deterministic: a
+/// slow client cannot outlive the stop that interrupts it.
 pub(crate) struct ServerHandle {
     addr: SocketAddr,
     stop: Arc<AtomicBool>,
     thread: Option<JoinHandle<()>>,
+    in_flight: Arc<Mutex<Vec<JoinHandle<()>>>>,
 }
 
 impl ServerHandle {
@@ -28,8 +33,9 @@ impl ServerHandle {
         self.addr
     }
 
-    /// Sets the stop flag, wakes the accept loop with a throwaway connection
-    /// and joins the thread. Consuming `self` drops the listener exactly once.
+    /// Sets the stop flag, wakes the accept loop with a throwaway connection,
+    /// joins the accept thread and then every connection thread. Consuming
+    /// `self` drops the listener exactly once.
     pub fn stop(mut self) {
         self.stop.store(true, Ordering::Release);
         // The connect unblocks `accept()`; dropping the stream immediately
@@ -37,6 +43,13 @@ impl ServerHandle {
         drop(TcpStream::connect(self.addr));
         if let Some(thread) = self.thread.take() {
             let _ = thread.join();
+        }
+        // Only the accept loop and this call touch the registry, so the lock
+        // is never held across a join.
+        let handles =
+            std::mem::take(&mut *self.in_flight.lock().unwrap_or_else(|e| e.into_inner()));
+        for handle in handles {
+            let _ = handle.join();
         }
     }
 }
@@ -76,17 +89,28 @@ impl McpRuntime {
             .map_err(|e| format!("could not resolve the bound address: {e}"))?;
         let stop = Arc::new(AtomicBool::new(false));
         let thread_stop = Arc::clone(&stop);
+        let in_flight: Arc<Mutex<Vec<JoinHandle<()>>>> = Arc::new(Mutex::new(Vec::new()));
+        let registry_for_thread = Arc::clone(&in_flight);
         // Clone the config up front: `&ServerConfig` is itself `Clone`, so a
         // clone inside the closure would capture the borrowed reference.
         let owned_config = ServerConfig::clone(config);
         let thread = std::thread::Builder::new()
             .name("mcp-listener".to_string())
-            .spawn(move || accept_loop(listener, thread_stop, handler, owned_config))
+            .spawn(move || {
+                accept_loop(
+                    listener,
+                    thread_stop,
+                    handler,
+                    owned_config,
+                    registry_for_thread,
+                )
+            })
             .map_err(|e| format!("could not start the listener thread: {e}"))?;
         inner.replace(ServerHandle {
             addr,
             stop,
             thread: Some(thread),
+            in_flight,
         });
         Ok(addr)
     }
@@ -117,13 +141,14 @@ impl McpRuntime {
 }
 
 /// Accepts connections until the stop flag is set. Each connection is served
-/// inline — one request per connection, no thread per connection — so a slow
-/// client delays the next request only for the socket timeout.
+/// on its own thread — one request per connection — so a slow client delays
+/// nobody else; the thread handle is registered so `stop` can still join it.
 fn accept_loop(
     listener: TcpListener,
     stop: Arc<AtomicBool>,
     handler: Arc<dyn ToolHandler>,
     config: ServerConfig,
+    in_flight: Arc<Mutex<Vec<JoinHandle<()>>>>,
 ) {
     while !stop.load(Ordering::Acquire) {
         let Ok((mut stream, _)) = listener.accept() else {
@@ -131,7 +156,29 @@ fn accept_loop(
             // flag was already checked, so this is the failure path.
             break;
         };
-        crate::mcp::http::serve(&mut stream, &handler, &config);
+        let connection_handler = Arc::clone(&handler);
+        let connection_config = ServerConfig::clone(&config);
+        // The connection thread owns a duplicate of the stream, so the
+        // fallback path below can still answer the connection when the OS
+        // refuses the thread instead of dropping it on the floor.
+        let Ok(duplicate) = stream.try_clone() else {
+            crate::mcp::http::serve(&mut stream, &handler, &config);
+            continue;
+        };
+        let spawned = std::thread::Builder::new()
+            .name("mcp-connection".to_string())
+            .spawn(move || {
+                let mut stream = duplicate;
+                crate::mcp::http::serve(&mut stream, &connection_handler, &connection_config)
+            });
+        match spawned {
+            Ok(handle) => {
+                let mut registry = in_flight.lock().unwrap_or_else(|e| e.into_inner());
+                registry.retain(|handle| !handle.is_finished());
+                registry.push(handle);
+            }
+            Err(_) => crate::mcp::http::serve(&mut stream, &handler, &config),
+        }
     }
 }
 
@@ -141,6 +188,7 @@ mod tests {
     use crate::mcp::{RequestContext, ToolDefinition, ToolFailure, ToolOutput};
     use serde_json::json;
     use std::io::{Read, Write};
+    use std::sync::atomic::AtomicUsize;
 
     /// A handler with one tool; the protocol layer answers `tools/list`
     /// without touching any application state.
@@ -176,6 +224,39 @@ mod tests {
             server_name: "test".to_string(),
             server_version: "0.0.0".to_string(),
             instructions: None,
+        }
+    }
+
+    /// A handler that takes 200 ms per catalog read and counts how many
+    /// finished, so a test can tell concurrent from serialised serving and
+    /// can tell whether a request had finished at all.
+    struct SlowCounting {
+        calls: Arc<AtomicUsize>,
+    }
+
+    impl ToolHandler for SlowCounting {
+        fn list_tools(&self, _ctx: &RequestContext) -> Vec<ToolDefinition> {
+            std::thread::sleep(std::time::Duration::from_millis(200));
+            self.calls.fetch_add(1, Ordering::Release);
+            vec![ToolDefinition {
+                name: "echo".to_string(),
+                description: "Echoes its arguments".to_string(),
+                input_schema: json!({ "type": "object" }),
+                title: None,
+                output_schema: None,
+                annotations: None,
+            }]
+        }
+
+        fn call_tool(
+            &self,
+            name: &str,
+            arguments: &serde_json::Value,
+            _ctx: &RequestContext,
+        ) -> Result<ToolOutput, ToolFailure> {
+            Ok(ToolOutput {
+                value: json!({ "echo": name, "arguments": arguments }),
+            })
         }
     }
 
@@ -234,6 +315,52 @@ mod tests {
         let response = round_trip(rebound, &tools_list_request());
         assert!(response.starts_with("HTTP/1.1 200 OK"), "{response}");
         runtime.stop();
+    }
+
+    #[test]
+    fn two_connections_are_served_at_the_same_time() {
+        let runtime = McpRuntime::new();
+        let addr = runtime
+            .start(&config(0), Arc::new(SlowCounting {
+                calls: Arc::new(AtomicUsize::new(0)),
+            }))
+            .expect("ephemeral bind must succeed");
+        let started = std::time::Instant::now();
+        let first = std::thread::spawn(move || round_trip(addr, &tools_list_request()));
+        let second = std::thread::spawn(move || round_trip(addr, &tools_list_request()));
+        let first = first.join().unwrap();
+        let second = second.join().unwrap();
+        assert!(first.starts_with("HTTP/1.1 200 OK"), "{first}");
+        assert!(second.starts_with("HTTP/1.1 200 OK"), "{second}");
+        // Two 200 ms reads: serialized they would take at least 400 ms.
+        assert!(
+            started.elapsed() < std::time::Duration::from_millis(380),
+            "the connections were served serially: {:?}",
+            started.elapsed()
+        );
+        runtime.stop();
+    }
+
+    #[test]
+    fn stop_joins_a_connection_that_is_still_being_served() {
+        let calls = Arc::new(AtomicUsize::new(0));
+        let runtime = McpRuntime::new();
+        let addr = runtime
+            .start(
+                &config(0),
+                Arc::new(SlowCounting { calls: Arc::clone(&calls) }),
+            )
+            .expect("ephemeral bind must succeed");
+        let client = std::thread::spawn(move || round_trip(addr, &tools_list_request()));
+        // Let the request reach the server, then stop mid-flight.
+        std::thread::sleep(std::time::Duration::from_millis(50));
+        runtime.stop();
+        assert_eq!(
+            calls.load(Ordering::Acquire),
+            1,
+            "stop returned before the in-flight request finished"
+        );
+        assert!(client.join().unwrap().starts_with("HTTP/1.1 200 OK"));
     }
 
     #[test]
