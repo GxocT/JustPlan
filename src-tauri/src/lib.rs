@@ -689,37 +689,29 @@ mod tests {
         }
     }
 
-    /// One MCP request over a real socket; returns the status line and the
-    /// parsed JSON body. `method_header_override` desynchronizes the
-    /// `Mcp-Method` header from the request method.
-    fn mcp_round_trip(
-        addr: std::net::SocketAddr,
-        method: &str,
-        tool: Option<(&str, serde_json::Value)>,
-        method_header_override: Option<&str>,
-    ) -> (String, serde_json::Value) {
-        // The 2026-07-28 wire format carries `_meta` inside `params` (this is
-        // where real clients such as the OpenCode SDK put it), alongside
-        // `name`/`arguments` for tool calls.
-        let meta = serde_json::json!({
+    /// The per-request `_meta` the 2026-07-28 wire format carries inside
+    /// `params` (this is where real clients such as the OpenCode SDK put it).
+    fn mcp_meta() -> serde_json::Value {
+        serde_json::json!({
             "io.modelcontextprotocol/protocolVersion": "2026-07-28",
             "io.modelcontextprotocol/clientCapabilities": {},
-        });
-        let mut body = serde_json::json!({
+        })
+    }
+
+    /// One MCP request over a real socket with an explicit `params` object;
+    /// returns the status line and the parsed JSON body.
+    fn mcp_params_round_trip(
+        addr: std::net::SocketAddr,
+        method: &str,
+        params: serde_json::Value,
+        method_header_override: Option<&str>,
+    ) -> (String, serde_json::Value) {
+        let body = serde_json::json!({
             "jsonrpc": "2.0",
             "id": 1,
             "method": method,
+            "params": params,
         });
-        match &tool {
-            Some((name, arguments)) => {
-                body["params"] = serde_json::json!({
-                    "name": name,
-                    "arguments": arguments,
-                    "_meta": meta,
-                });
-            }
-            None => body["params"] = serde_json::json!({ "_meta": meta }),
-        }
         let raw_body = serde_json::to_string(&body).unwrap();
         let mut raw = format!(
             "POST /mcp HTTP/1.1\r\nHost: 127.0.0.1\r\nContent-Length: {}\r\n\
@@ -727,7 +719,7 @@ mod tests {
             raw_body.len(),
             method_header_override.unwrap_or(method),
         );
-        if let Some((name, _)) = &tool {
+        if let Some(name) = params["name"].as_str() {
             raw.push_str(&format!("Mcp-Name: {name}\r\n"));
         }
         raw.push_str(&format!("\r\n{raw_body}"));
@@ -742,6 +734,26 @@ mod tests {
             head.lines().next().unwrap().to_string(),
             serde_json::from_str(payload).unwrap(),
         )
+    }
+
+    /// One MCP request over a real socket; returns the status line and the
+    /// parsed JSON body. `method_header_override` desynchronizes the
+    /// `Mcp-Method` header from the request method.
+    fn mcp_round_trip(
+        addr: std::net::SocketAddr,
+        method: &str,
+        tool: Option<(&str, serde_json::Value)>,
+        method_header_override: Option<&str>,
+    ) -> (String, serde_json::Value) {
+        let params = match &tool {
+            Some((name, arguments)) => serde_json::json!({
+                "name": name,
+                "arguments": arguments,
+                "_meta": mcp_meta(),
+            }),
+            None => serde_json::json!({ "_meta": mcp_meta() }),
+        };
+        mcp_params_round_trip(addr, method, params, method_header_override)
     }
 
     #[test]
@@ -759,7 +771,7 @@ mod tests {
                     port: 0,
                     server_name: "justplan-test".to_string(),
                     server_version: "0.0.0".to_string(),
-                    instructions: None,
+                    instructions: Some(crate::mcp_justplan::INSTRUCTIONS.to_string()),
                 },
                 handler.clone(),
             )
@@ -777,6 +789,14 @@ mod tests {
             result["_meta"]["io.modelcontextprotocol/serverInfo"]["name"],
             serde_json::json!("justplan-test")
         );
+        // The guidance the model reads: terse, and naming the application.
+        let instructions = result["instructions"].as_str().unwrap();
+        assert!(
+            instructions.split_whitespace().count() <= 60,
+            "the instructions run to {} words",
+            instructions.split_whitespace().count()
+        );
+        assert!(instructions.contains("JustPlan"));
 
         // tools/list reports the eight-tool catalog in its stable order.
         let (status, body) = mcp_round_trip(addr, "tools/list", None, None);
@@ -785,6 +805,46 @@ mod tests {
         assert_eq!(tools.len(), 8);
         assert_eq!(tools[0]["name"], serde_json::json!("project_list"));
         assert_eq!(tools[7]["name"], serde_json::json!("task_delete"));
+        for tool in tools {
+            let name = tool["name"].as_str().unwrap();
+            assert!(
+                tool["title"].as_str().is_some_and(|title| !title.is_empty()),
+                "{name} has no title"
+            );
+            assert_eq!(
+                tool["outputSchema"]["type"],
+                serde_json::json!("object"),
+                "{name} declares no output schema"
+            );
+            let annotations = &tool["annotations"];
+            assert_eq!(
+                annotations["openWorldHint"],
+                serde_json::json!(false),
+                "{name} is not closed-world"
+            );
+            assert_eq!(
+                annotations["readOnlyHint"].as_bool().unwrap(),
+                name.ends_with("_list"),
+                "{name} read-only hint"
+            );
+            assert_eq!(
+                annotations["destructiveHint"].as_bool().unwrap_or(false),
+                name.ends_with("_delete"),
+                "{name} destructive hint"
+            );
+        }
+
+        // A pagination cursor is refused: the catalog never paginates.
+        for cursor in [serde_json::json!("page-2"), serde_json::Value::Null] {
+            let (status, body) = mcp_params_round_trip(
+                addr,
+                "tools/list",
+                serde_json::json!({ "cursor": cursor, "_meta": mcp_meta() }),
+                None,
+            );
+            assert!(status.starts_with("HTTP/1.1 400"), "{status}");
+            assert_eq!(body["error"]["code"], serde_json::json!(-32602));
+        }
 
         // project_create
         let (status, body) = mcp_round_trip(
