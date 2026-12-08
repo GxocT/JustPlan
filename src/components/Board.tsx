@@ -286,7 +286,11 @@ function TaskCard({ task, isLanding = false, onOpen }: CardProps) {
       {...listeners}
       onClick={onOpen}
       className={cn(
-        "cursor-grab touch-none overflow-hidden rounded-xl border border-line bg-raised p-3 text-sm active:cursor-grabbing",
+        // shrink-0: the card is a flex item of the column's scroll container;
+        // without it the `overflow-hidden` below (which zeroes the automatic
+        // min-height) lets flex shrink the card instead of overflowing, killing
+        // the column scroll.
+        "shrink-0 cursor-grab touch-none overflow-hidden rounded-xl border border-line bg-raised p-3 text-sm active:cursor-grabbing",
         isDragging && "opacity-40",
         // Invisible, not removed: dnd-kit still measures this rect as the drop
         // animation's landing point, but only the preview should be visible.
