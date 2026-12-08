@@ -152,6 +152,9 @@ mod tests {
                 name: "echo".to_string(),
                 description: "Echoes its arguments".to_string(),
                 input_schema: json!({ "type": "object" }),
+                title: None,
+                output_schema: None,
+                annotations: None,
             }]
         }
 

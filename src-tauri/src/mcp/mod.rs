@@ -50,13 +50,22 @@ pub(crate) struct RequestContext {
     pub client_capabilities: Value,
 }
 
-/// One catalog entry as it appears in `tools/list`.
+/// One catalog entry as it appears in `tools/list`. The optional fields are
+/// emitted only when the handler provides them, so a minimal catalog stays a
+/// valid `tools/list` result.
 #[derive(Clone, Debug)]
 pub(crate) struct ToolDefinition {
     pub name: String,
     pub description: String,
     /// JSON Schema 2020-12 object schema for the tool arguments.
     pub input_schema: Value,
+    /// Human-readable display name; clients prefer it over `name`.
+    pub title: Option<String>,
+    /// JSON Schema 2020-12 object schema for `structuredContent`.
+    pub output_schema: Option<Value>,
+    /// Behavior hints (`readOnlyHint` & co.) exactly as they travel on the
+    /// wire; a JSON object, not a typed struct, to stay content-agnostic.
+    pub annotations: Option<Value>,
 }
 
 /// The structured payload of a successful tool call.

@@ -59,6 +59,9 @@ pub(crate) fn catalog() -> Vec<ToolDefinition> {
                 "properties": {},
                 "additionalProperties": false,
             }),
+            title: None,
+            output_schema: None,
+            annotations: None,
         },
         ToolDefinition {
             name: "project_create".to_string(),
@@ -73,6 +76,9 @@ pub(crate) fn catalog() -> Vec<ToolDefinition> {
                 "required": ["name"],
                 "additionalProperties": false,
             }),
+            title: None,
+            output_schema: None,
+            annotations: None,
         },
         ToolDefinition {
             name: "project_delete".to_string(),
@@ -87,6 +93,9 @@ pub(crate) fn catalog() -> Vec<ToolDefinition> {
                 "required": ["id"],
                 "additionalProperties": false,
             }),
+            title: None,
+            output_schema: None,
+            annotations: None,
         },
         ToolDefinition {
             name: "project_set_avatar".to_string(),
@@ -106,6 +115,9 @@ pub(crate) fn catalog() -> Vec<ToolDefinition> {
                 "anyOf": [{ "required": ["data_url"] }, { "required": ["path"] }],
                 "additionalProperties": false,
             }),
+            title: None,
+            output_schema: None,
+            annotations: None,
         },
         ToolDefinition {
             name: "task_list".to_string(),
@@ -120,6 +132,9 @@ pub(crate) fn catalog() -> Vec<ToolDefinition> {
                 "required": ["project_id"],
                 "additionalProperties": false,
             }),
+            title: None,
+            output_schema: None,
+            annotations: None,
         },
         ToolDefinition {
             name: "task_create".to_string(),
@@ -137,6 +152,9 @@ pub(crate) fn catalog() -> Vec<ToolDefinition> {
                 "required": ["project_id", "status", "title", "description"],
                 "additionalProperties": false,
             }),
+            title: None,
+            output_schema: None,
+            annotations: None,
         },
         ToolDefinition {
             name: "task_move".to_string(),
@@ -154,6 +172,9 @@ pub(crate) fn catalog() -> Vec<ToolDefinition> {
                 "required": ["task_id", "status", "index"],
                 "additionalProperties": false,
             }),
+            title: None,
+            output_schema: None,
+            annotations: None,
         },
         ToolDefinition {
             name: "task_delete".to_string(),
@@ -168,6 +189,9 @@ pub(crate) fn catalog() -> Vec<ToolDefinition> {
                 "required": ["id"],
                 "additionalProperties": false,
             }),
+            title: None,
+            output_schema: None,
+            annotations: None,
         },
     ]
 }
