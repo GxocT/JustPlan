@@ -51,9 +51,9 @@ pub(crate) fn catalog() -> Vec<ToolDefinition> {
     vec![
         ToolDefinition {
             name: "project_list".to_string(),
-            description: "Lists all projects with their id, name, two-letter chip label, \
-                palette color index and hasImage flag. Image data is never returned; \
-                use project_set_avatar to change an avatar."
+            description: "Lists all JustPlan projects with their id, name, two-letter \
+                chip label, palette color index and hasImage flag. Call this first to \
+                resolve a project id."
                 .to_string(),
             input_schema: json!({
                 "type": "object",
@@ -73,8 +73,8 @@ pub(crate) fn catalog() -> Vec<ToolDefinition> {
         },
         ToolDefinition {
             name: "project_create".to_string(),
-            description: "Creates a project. The name needs at least two characters \
-                after trimming."
+            description: "Creates a JustPlan project. The name needs at least two \
+                characters after trimming."
                 .to_string(),
             input_schema: json!({
                 "type": "object",
@@ -90,8 +90,8 @@ pub(crate) fn catalog() -> Vec<ToolDefinition> {
         },
         ToolDefinition {
             name: "project_delete".to_string(),
-            description: "Deletes a project and cascades to all of its tasks. Fails \
-                when no project with the given id exists."
+            description: "Deletes a JustPlan project and all of its tasks. The cascade \
+                cannot be undone."
                 .to_string(),
             input_schema: json!({
                 "type": "object",
@@ -107,9 +107,8 @@ pub(crate) fn catalog() -> Vec<ToolDefinition> {
         },
         ToolDefinition {
             name: "project_set_avatar".to_string(),
-            description: "Sets the avatar image of a project. Provide exactly one of \
-                data_url (a base64 raster image data URL) or path (a local raster \
-                image file). Images above the stored cap of 512 KiB are rejected and \
+            description: "Sets the avatar image of a JustPlan project. Provide exactly \
+                one of data_url or path; an image above the 512 KiB cap is rejected and \
                 the previous avatar stays in place."
                 .to_string(),
             input_schema: json!({
@@ -129,8 +128,9 @@ pub(crate) fn catalog() -> Vec<ToolDefinition> {
         },
         ToolDefinition {
             name: "task_list".to_string(),
-            description: "Lists every task of one project grouped by column: backlog, \
-                todo, inProgress and done, each ordered by its board position."
+            description: "Lists every task of one JustPlan project, grouped by the four \
+                board columns in board order. Call this before moving or deleting a task \
+                to resolve a task id."
                 .to_string(),
             input_schema: json!({
                 "type": "object",
@@ -146,8 +146,8 @@ pub(crate) fn catalog() -> Vec<ToolDefinition> {
         },
         ToolDefinition {
             name: "task_create".to_string(),
-            description: "Creates a task in one of the four columns, appended at the \
-                end of that column. Title and description must not be empty."
+            description: "Creates a JustPlan task in one of the four columns, appended \
+                at the end of that column. The title and description must not be empty."
                 .to_string(),
             input_schema: json!({
                 "type": "object",
@@ -166,9 +166,9 @@ pub(crate) fn catalog() -> Vec<ToolDefinition> {
         },
         ToolDefinition {
             name: "task_move".to_string(),
-            description: "Moves a task to a column at a zero-based index, renumbering \
-                the affected columns exactly like a board drag. The index is clamped \
-                to the column length."
+            description: "Moves a JustPlan task to a column at a zero-based index, \
+                renumbering the affected columns exactly like a board drag. The index \
+                is clamped to the column length."
                 .to_string(),
             input_schema: json!({
                 "type": "object",
@@ -186,8 +186,7 @@ pub(crate) fn catalog() -> Vec<ToolDefinition> {
         },
         ToolDefinition {
             name: "task_delete".to_string(),
-            description: "Deletes one task. Fails when no task with the given id \
-                exists."
+            description: "Deletes one JustPlan task."
                 .to_string(),
             input_schema: json!({
                 "type": "object",
@@ -537,6 +536,12 @@ mod tests {
             assert_eq!(tool.input_schema["type"], json!("object"));
             assert!(!tool.description.is_empty());
             assert!(
+                tool.description.contains("JustPlan"),
+                "{} does not name the application: {}",
+                tool.name,
+                tool.description
+            );
+            assert!(
                 tool.title.as_deref().is_some_and(|title| !title.is_empty()),
                 "{} has no title",
                 tool.name
@@ -555,6 +560,21 @@ mod tests {
                 output["required"].as_array().is_some_and(|required| !required.is_empty()),
                 "{} output schema requires nothing",
                 tool.name
+            );
+        }
+    }
+
+    #[test]
+    fn the_list_descriptions_state_their_id_resolution_role() {
+        // The one hint the schemas cannot express: ids come from these tools,
+        // so a model that guesses them has a stale-id failure waiting.
+        let tools = catalog();
+        for (name, needle) in [("project_list", "project id"), ("task_list", "task id")] {
+            let tool = tools.iter().find(|tool| tool.name == name).unwrap();
+            assert!(
+                tool.description.contains(needle),
+                "{name} does not explain how {needle}s are obtained: {}",
+                tool.description
             );
         }
     }
