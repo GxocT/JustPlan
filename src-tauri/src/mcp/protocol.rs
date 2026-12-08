@@ -305,7 +305,20 @@ pub(crate) fn handle_request(
     };
     match method {
         "server/discover" => rpc_result(id, discover_result(config)),
-        "tools/list" => rpc_result(id, tools_list_result(handler, config, &ctx)),
+        "tools/list" => {
+            // The catalog always fits one page and the server never issues
+            // cursors, so any cursor is a client mistake worth naming.
+            if has_cursor(body.get("params")) {
+                return rpc_error(
+                    400,
+                    id,
+                    INVALID_PARAMS,
+                    "tools/list does not paginate; the result is always one complete page",
+                    None,
+                );
+            }
+            rpc_result(id, tools_list_result(handler, config, &ctx))
+        }
         "tools/call" => call_tool(handler, config, &ctx, id, body.get("params")),
         _ => rpc_error(
             404,
@@ -321,6 +334,13 @@ pub(crate) fn handle_request(
 /// `null` otherwise.
 fn echo_id(body: &Map<String, Value>) -> Value {
     body.get("id").cloned().unwrap_or(Value::Null)
+}
+
+/// Whether `params` carries a `cursor` key, whatever its value.
+fn has_cursor(params: Option<&Value>) -> bool {
+    params
+        .and_then(Value::as_object)
+        .is_some_and(|params| params.contains_key("cursor"))
 }
 
 fn rpc_result(id: Value, result: Value) -> (u16, Value) {
@@ -877,6 +897,33 @@ mod tests {
         let (status, body) = call(&FakeHandler::new(), &body, &headers(method, None));
         assert_eq!(status, 404);
         assert_eq!(error_code(&body), METHOD_NOT_FOUND);
+    }
+
+    #[test]
+    fn tools_list_rejects_any_cursor_and_accepts_a_plain_list() {
+        let method = "tools/list";
+        let headers = headers(method, None);
+        for cursor in [json!("page-2"), Value::Null] {
+            let mut body = body_for(method, json!(1));
+            body["params"] = json!({ "cursor": cursor, "_meta": body["_meta"] });
+            let (status, body) = call(&FakeHandler::new(), &body, &headers);
+            assert_eq!(status, 400, "cursor {cursor} was accepted");
+            assert_eq!(error_code(&body), INVALID_PARAMS);
+            assert!(body["error"]["message"]
+                .as_str()
+                .unwrap()
+                .contains("does not paginate"));
+        }
+        // No params at all, and params without a cursor, list unchanged.
+        for params in [None, Some(json!({ "limit": 5 }))] {
+            let mut body = body_for(method, json!(2));
+            if let Some(params) = params {
+                body["params"] = params;
+            }
+            let (status, body) = call(&FakeHandler::new(), &body, &headers);
+            assert_eq!(status, 200);
+            assert_eq!(body["result"]["tools"].as_array().unwrap().len(), 2);
+        }
     }
 
     #[test]
