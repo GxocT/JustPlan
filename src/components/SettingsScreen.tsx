@@ -14,6 +14,9 @@ interface SettingsScreenProps {
   databasePath: string;
   // App re-reads every piece of state after a successful database switch.
   onDatabaseLoaded(): void;
+  clampEnabled: boolean;
+  clampLines: number;
+  onClampChange(enabled: boolean, lines: number): void;
 }
 
 // Application settings replaces the dashboard in the main area; the rail stays
@@ -23,6 +26,9 @@ export function SettingsScreen({
   onLanguageChange,
   databasePath,
   onDatabaseLoaded,
+  clampEnabled,
+  clampLines,
+  onClampChange,
 }: SettingsScreenProps) {
   const t = useT();
   const [section, setSection] = useState<Section>("general");
@@ -183,6 +189,42 @@ export function SettingsScreen({
                 </select>
               </div>
 
+              <div className="min-w-0">
+                {/* A native switch keeps keyboard and screen-reader semantics,
+                    the same pattern the MCP section uses. */}
+                <label className="flex w-fit cursor-pointer items-center gap-3 text-sm">
+                  <input
+                    type="checkbox"
+                    {...{ switch: "" }}
+                    checked={clampEnabled}
+                    onChange={(e) => onClampChange(e.target.checked, clampLines)}
+                    className="size-4 accent-accent"
+                  />
+                  {t("settings.general.clampEnabled")}
+                </label>
+                <div className="mt-3 flex items-center gap-3">
+                  <label htmlFor="settings-clamp-lines" className="text-xs text-muted">
+                    {t("settings.general.clampLines")}
+                  </label>
+                  {/* Native range: even steps only, native keyboard and pointer. */}
+                  <input
+                    id="settings-clamp-lines"
+                    type="range"
+                    min={2}
+                    max={16}
+                    step={2}
+                    value={clampLines}
+                    aria-valuetext={t("settings.general.clampUnit", String(clampLines))}
+                    onChange={(e) => onClampChange(clampEnabled, Number(e.target.value))}
+                    className="clamp-slider w-56"
+                  />
+                  {/* The readout carries the value in ordinary DOM content. */}
+                  <span className="text-sm text-ink tabular-nums">
+                    {t("settings.general.clampUnit", String(clampLines))}
+                  </span>
+                </div>
+              </div>
+
               <fieldset className="min-w-0">
                 <legend className="mb-2 text-xs font-medium text-muted">
                   {t("settings.general.database")}
@@ -212,7 +254,7 @@ export function SettingsScreen({
                     type="button"
                     disabled={!canLoad}
                     onClick={handleLoad}
-                    className="shrink-0 rounded-lg bg-accent px-3 py-1.5 text-sm font-medium text-white disabled:cursor-not-allowed disabled:opacity-50"
+                    className="shrink-0 rounded-lg bg-accent px-3 py-1.5 text-sm font-medium text-on-accent disabled:cursor-not-allowed disabled:opacity-50"
                   >
                     {loading ? t("settings.general.loading") : t("settings.general.load")}
                   </button>

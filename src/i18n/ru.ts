@@ -12,6 +12,9 @@ export const ru: Catalog = {
   "column.inProgress": "В работе",
   "column.done": "Готово",
   "column.addTask": "Добавить задачу",
+  "board.menu.label": "Действия",
+  "board.menu.create": "Создать задачу",
+  "board.menu.delete": "Удалить задачу",
   "empty.title": "Пока нет проектов",
   "empty.hint": "Добавьте первый проект кнопкой «+» в верхней части панели.",
   "week.collapse": "Свернуть неделю",
@@ -33,6 +36,13 @@ export const ru: Catalog = {
   "detail.titleField": "Заголовок",
   "detail.descriptionField": "Описание",
   "detail.save": "Сохранить",
+  "detail.shortcutHint": "Ctrl + Enter — Сохранить",
+  "settings.general.clampEnabled": "Обрезать описания карточек",
+  "settings.general.clampLines": "Строк",
+  "settings.general.clampUnit": (n: string) => {
+    const v = Number(n);
+    return `${v} ${v % 10 === 2 || v % 10 === 4 ? "строки" : "строк"}`;
+  },
   "detail.delete": "Удалить задачу",
   "projectSettings.title": "Настройки проекта",
   "projectSettings.nameLabel": "Название",

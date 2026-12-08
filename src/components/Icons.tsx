@@ -10,6 +10,21 @@ export function PlusIcon({ className }: IconProps) {
   );
 }
 
+export function TrashIcon({ className }: IconProps) {
+  return (
+    <svg viewBox="0 0 16 16" className={className} aria-hidden="true">
+      <path
+        d="M2.5 4.5h11M6.5 4.5V3.2a1.2 1.2 0 0 1 1.2-1.2h0.6a1.2 1.2 0 0 1 1.2 1.2v1.3M4 4.5l.75 8.4a1.6 1.6 0 0 0 1.6 1.5h3.3a1.6 1.6 0 0 0 1.6-1.5L12 4.5M6.6 7v5.4M9.4 7v5.4"
+        fill="none"
+        stroke="currentColor"
+        strokeWidth="1.4"
+        strokeLinecap="round"
+        strokeLinejoin="round"
+      />
+    </svg>
+  );
+}
+
 export function GearIcon({ className }: IconProps) {
   return (
     <svg viewBox="0 0 16 16" className={className} aria-hidden="true">

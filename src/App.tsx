@@ -74,6 +74,9 @@ export default function App() {
   const [theme, setTheme] = useState<Theme>("light");
   const themeExplicit = useRef(false);
   const [detail, setDetail] = useState<DetailState | null>(null);
+  const [scrollToTaskId, setScrollToTaskId] = useState<number | null>(null);
+  const [clampEnabled, setClampEnabled] = useState(true);
+  const [clampLines, setClampLines] = useState(4);
   const [nameDialogOpen, setNameDialogOpen] = useState(false);
   const [settingsProjectId, setSettingsProjectId] = useState<number | null>(null);
   const [view, setView] = useState<View>("board");
@@ -86,17 +89,37 @@ export default function App() {
     void api.setSetting(SETTINGS_KEYS.lastActiveProject, String(id));
   }, []);
 
+  // The clamp preference is one persisted pair; the board repaints in the same
+  // frame because the live value lives in App state, not in a reload.
+  const changeClamp = useCallback((enabled: boolean, lines: number) => {
+    setClampEnabled(enabled);
+    setClampLines(lines);
+    void api.setSetting(SETTINGS_KEYS.clampEnabled, enabled ? "1" : "0");
+    void api.setSetting(SETTINGS_KEYS.clampLines, String(lines));
+  }, []);
+
   // Startup load: the stored language, projects, persisted UI state and the
   // week view. Rendering waits behind `ready` so Russian never flashes English.
   useEffect(() => {
     void (async () => {
-      const [list, collapsed, lastActive, week, storedLanguage, info] = await Promise.all([
+      const [
+        list,
+        collapsed,
+        lastActive,
+        week,
+        storedLanguage,
+        info,
+        clampStored,
+        clampLinesStored,
+      ] = await Promise.all([
         api.listProjects(),
         api.getSetting(SETTINGS_KEYS.weekCollapsed),
         api.getSetting(SETTINGS_KEYS.lastActiveProject),
         api.getWeekView(),
         api.getSetting(SETTINGS_KEYS.language),
         api.getDatabaseInfo(),
+        api.getSetting(SETTINGS_KEYS.clampEnabled),
+        api.getSetting(SETTINGS_KEYS.clampLines),
       ]);
       if (storedLanguage === "en" || storedLanguage === "ru") {
         setLanguage(storedLanguage);
@@ -105,6 +128,18 @@ export default function App() {
       setWeekCollapsed(collapsed === "1");
       setWeekView(week);
       setDbInfo(info);
+      // Sanitize-on-load: a missing or corrupted row falls back to the
+      // documented defaults (enabled, 4 lines) instead of breaking the board.
+      setClampEnabled(clampStored !== "0");
+      const storedLines = Number(clampLinesStored);
+      setClampLines(
+        Number.isInteger(storedLines) &&
+          storedLines >= 2 &&
+          storedLines <= 16 &&
+          storedLines % 2 === 0
+          ? storedLines
+          : 4,
+      );
       const stored = list.find((p) => p.id === Number(lastActive));
       const initial = stored ?? list[0] ?? null;
       if (initial) setActiveProjectId(initial.id);
@@ -277,13 +312,30 @@ export default function App() {
     refreshWeek();
   }
 
-  async function createTask(title: string, description: string): Promise<boolean> {
+  // A created card is scrolled fully into view once the board commit renders
+  // it; `block: "nearest"` is a no-op when the card is already visible.
+  useEffect(() => {
+    if (scrollToTaskId === null) return;
+    const el = document.getElementById(`task-card-${scrollToTaskId}`);
+    if (!el) return;
+    el.scrollIntoView({ block: "nearest" });
+    setScrollToTaskId(null);
+  }, [scrollToTaskId, board]);
+
+  async function createTask(
+    title: string,
+    description: string,
+    status: TaskStatus = "backlog",
+  ): Promise<boolean> {
     if (activeProjectId === null) return false;
     try {
-      // New work always enters through Backlog.
-      await api.addTask(activeProjectId, "backlog", title, description);
+      // New work enters through the menu's column; the Backlog "+" path
+      // passes nothing and keeps the default.
+      const created = await api.addTask(activeProjectId, status, title, description);
       refreshBoard();
       refreshWeek();
+      // The effect above waits for the board commit that renders the new card.
+      setScrollToTaskId(created.id);
       return true;
     } catch (error) {
       console.error("task creation rejected", error);
@@ -323,7 +375,7 @@ export default function App() {
   async function saveDetail(title: string, description: string): Promise<boolean> {
     if (!detail) return false;
     if (detail.mode === "create") {
-      const ok = await createTask(title, description);
+      const ok = await createTask(title, description, detail.targetStatus);
       if (ok) setDetail(null);
       return ok;
     }
@@ -378,6 +430,9 @@ export default function App() {
             onLanguageChange={changeLanguage}
             databasePath={dbInfo?.path ?? ""}
             onDatabaseLoaded={() => void reloadAll()}
+            clampEnabled={clampEnabled}
+            clampLines={clampLines}
+            onClampChange={changeClamp}
           />
         ) : (
           <>
@@ -393,9 +448,20 @@ export default function App() {
             {board ? (
               <Board
                 board={board}
-                onAddTask={() => setDetail({ mode: "create" })}
+                onAddTask={(status?: TaskStatus) =>
+                  setDetail({ mode: "create", targetStatus: status })
+                }
                 onOpenTask={openTaskFromBoard}
                 onMove={moveTask}
+                onMenuDelete={(taskId) => {
+                  // The card menu deletes immediately (no confirmation, by
+                  // design); the detail dialog keeps its confirmed path.
+                  void api.deleteTask(taskId);
+                  refreshBoard();
+                  refreshWeek();
+                }}
+                clampEnabled={clampEnabled}
+                clampLines={clampLines}
               />
             ) : (
               <EmptyState />

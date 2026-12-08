@@ -14,7 +14,8 @@
   --color-line: light-dark(#d7dae1, #3a3f49);
   --color-ink: light-dark(#1b1d22, #e9ebef);
   --color-muted: light-dark(#666b74, #9aa1ac);
-  --color-accent: light-dark(#3b66c4, #82a7ef);
+  --color-accent: light-dark(#3d5f56, #6ba093);
+  --color-on-accent: light-dark(#ffffff, #15171c);
   --color-danger: light-dark(#b3261e, #ef7167);
   /* Week-strip date tones: the light theme keeps the AA-compliant muted/danger
      values; the dark theme brightens them so small date text reads stronger on
@@ -120,6 +121,27 @@ body {
   outline-offset: -2px;
 }
 
+/* Unified floating-dialog edge: the browser's thick black focus ring is a
+   property of the dialog element itself, so one element-level rule retires it
+   in both themes. The thin tonal border (border-line) stays the visible edge;
+   a focused dialog shows the same line-tone outline the fields use. */
+dialog {
+  outline: none;
+}
+dialog:focus-visible {
+  outline: 1px solid var(--color-line);
+  outline-offset: 2px;
+}
+
+/* Inside floating dialogs, every control gets the same thin tonal focus edge
+   the task detail fields use (:where keeps component classes free to override,
+   e.g. the palette swatches' accent ring). Retires the orange auto ring the
+   browser paints on dialog controls in both themes. */
+dialog :where(input, textarea, select, button):focus-visible {
+  outline: 1px solid var(--color-line);
+  outline-offset: 2px;
+}
+
 /* Native modal dialogs: keep scrolling from chaining to the page behind. */
 dialog:modal {
   overscroll-behavior: contain;
@@ -127,6 +149,43 @@ dialog:modal {
 dialog::backdrop {
   overflow: hidden;
   overscroll-behavior: contain;
+}
+
+/* Board card descriptions clamp to the configured line count; the board root
+   carries `--card-clamp-lines` (`none` when the setting is off). The fixed
+   line-height of `text-xs` keeps whole lines, never half-line slivers. */
+.card-clamp {
+  display: -webkit-box;
+  -webkit-box-orient: vertical;
+  -webkit-line-clamp: var(--card-clamp-lines, 4);
+  overflow: hidden;
+}
+
+/* Clamp lines slider: theme tokens, WebKit pseudo-elements only — the target
+   runtime is latest Chromium WebView2, so no other vendor block and no
+   fallbacks. The focus outline stays visible after `appearance: none`. */
+.clamp-slider {
+  appearance: none;
+  block-size: 1rem;
+  background: transparent;
+  cursor: pointer;
+}
+.clamp-slider::-webkit-slider-runnable-track {
+  block-size: 0.5rem;
+  border-radius: 9999px;
+  background: var(--color-line);
+}
+.clamp-slider::-webkit-slider-thumb {
+  appearance: none;
+  margin-block-start: -0.25rem;
+  inline-size: 1rem;
+  block-size: 1rem;
+  border-radius: 9999px;
+  background: var(--color-accent);
+}
+.clamp-slider:focus-visible {
+  outline: 2px solid var(--color-accent);
+  outline-offset: 2px;
 }
 
 /* Rail chip list: centering is done by the list's flex `items-center` — no

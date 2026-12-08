@@ -213,7 +213,7 @@ export function ProjectSettingsDialog({
                 <button
                   type="submit"
                   disabled={!canSave}
-                  className="rounded-lg bg-accent px-3 py-1.5 text-sm font-medium text-white disabled:cursor-not-allowed disabled:opacity-50"
+                  className="rounded-lg bg-accent px-3 py-1.5 text-sm font-medium text-on-accent disabled:cursor-not-allowed disabled:opacity-50"
                 >
                   {t("dialog.action.save")}
                 </button>
