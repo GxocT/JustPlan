@@ -64,7 +64,7 @@ export function NameDialog({ onClose, onSubmit }: NameDialogProps) {
           </button>
           <button
             type="submit"
-            className="rounded-lg bg-accent px-3 py-1.5 text-sm font-medium text-white"
+            className="rounded-lg bg-accent px-3 py-1.5 text-sm font-medium text-on-accent"
           >
             {t("dialog.action.save")}
           </button>

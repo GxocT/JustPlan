@@ -1,4 +1,4 @@
-import { useRef, useState } from "react";
+import { useEffect, useId, useRef, useState } from "react";
 import {
   DndContext,
   DragOverlay,
@@ -40,9 +40,12 @@ function columnTasks(board: BoardDto, status: TaskStatus): TaskDto[] {
 
 interface BoardProps {
   board: BoardDto;
-  onAddTask(): void;
+  onAddTask(status?: TaskStatus): void;
   onOpenTask(taskId: number): void;
   onMove(taskId: number, targetStatus: TaskStatus, targetIndex: number): void;
+  onMenuDelete(taskId: number): void;
+  clampEnabled: boolean;
+  clampLines: number;
 }
 
 // Pointer-based collisions for cross-column drops: prefer the card under the
@@ -55,7 +58,22 @@ const collisionDetection: CollisionDetection = (args) => {
   return pointerWithin(args);
 };
 
-export function Board({ board, onAddTask, onOpenTask, onMove }: BoardProps) {
+// The open board context menu: which column it belongs to and, for the card
+// variant, which card. Null while closed; the popover itself stays mounted.
+interface MenuState {
+  status: TaskStatus;
+  taskId: number | null;
+}
+
+export function Board({
+  board,
+  onAddTask,
+  onOpenTask,
+  onMove,
+  onMenuDelete,
+  clampEnabled,
+  clampLines,
+}: BoardProps) {
   const sensors = useSensors(
     useSensor(PointerSensor, { activationConstraint: { distance: 6 } }),
   );
@@ -71,6 +89,41 @@ export function Board({ board, onAddTask, onOpenTask, onMove }: BoardProps) {
   // its slot, so only one copy is visible mid-flight. The node must stay in the
   // DOM: dnd-kit measures its rect as the drop animation's landing point.
   const [landingId, setLandingId] = useState<number | null>(null);
+  // Board context menu: one popover instance, anchored at the cursor like the
+  // rail chip menu (zero-size fixed anchor + showPopover({ source })).
+  const menuId = useId();
+  const menuAnchorRef = useRef<HTMLSpanElement>(null);
+  const menuPopoverRef = useRef<HTMLDivElement>(null);
+  const [menu, setMenu] = useState<MenuState | null>(null);
+
+  function openMenu(e: React.MouseEvent, status: TaskStatus, taskId: number | null) {
+    e.preventDefault();
+    // Suppress while a card is in flight: menu and drag would fight the pointer.
+    if (activeTask !== null) return;
+    const anchor = menuAnchorRef.current;
+    const popover = menuPopoverRef.current;
+    if (!anchor || !popover) return;
+    anchor.style.left = `${e.clientX}px`;
+    anchor.style.top = `${e.clientY}px`;
+    setMenu({ status, taskId });
+    if (popover.matches(":popover-open")) popover.hidePopover();
+    popover.showPopover({ source: anchor });
+  }
+
+  function closeMenu() {
+    menuPopoverRef.current?.hidePopover();
+    setMenu(null);
+  }
+
+  // Keyboard parity with the rail menu: once the open commit lands, focus the
+  // first item so the focusgroup can take over arrow navigation.
+  useEffect(() => {
+    if (menu === null) return;
+    const popover = menuPopoverRef.current;
+    if (popover && popover.matches(":popover-open")) {
+      popover.querySelector<HTMLButtonElement>("[role=menuitem]")?.focus();
+    }
+  }, [menu]);
 
   function guardedOpen(taskId: number) {
     if (suppressClick.current) {
@@ -153,7 +206,16 @@ export function Board({ board, onAddTask, onOpenTask, onMove }: BoardProps) {
         setActiveTask(null);
         setLandingId(null);
       }}    >
-      <div className="grid min-h-0 flex-1 grid-cols-4 gap-3 p-3">
+      <div
+        className="grid min-h-0 flex-1 grid-cols-4 gap-3 p-3"
+        // The clamp line count travels as a CSS custom property so every card
+        // description picks it up without a class per column; `none` disables.
+        style={
+          {
+            "--card-clamp-lines": clampEnabled ? String(clampLines) : "none",
+          } as React.CSSProperties
+        }
+      >
         {COLUMNS.map(({ status, labelKey }) => (
           <BoardColumn
             key={status}
@@ -164,8 +226,49 @@ export function Board({ board, onAddTask, onOpenTask, onMove }: BoardProps) {
             landingId={landingId}
             onAddTask={onAddTask}
             onOpenTask={guardedOpen}
+            onColumnMenu={(e) => openMenu(e, status, null)}
+            onCardMenu={(e, taskId) => openMenu(e, status, taskId)}
           />
         ))}
+      </div>
+      <span className="chip-anchor" ref={menuAnchorRef} />
+      <div
+        popover="auto"
+        id={menuId}
+        ref={menuPopoverRef}
+        className="chip-menu rounded-xl border border-line bg-raised p-1 shadow-lg"
+      >
+        <div
+          {...({ focusgroup: "menu nomemory" } as object)}
+          role="menu"
+          aria-label={t("board.menu.label")}
+        >
+          <button
+            type="button"
+            role="menuitem"
+            className="block w-full rounded-lg px-3 py-1.5 text-left text-sm text-ink hover:bg-sunken"
+            onClick={() => {
+              if (!menu) return;
+              closeMenu();
+              onAddTask(menu.status);
+            }}
+          >
+            {t("board.menu.create")}
+          </button>
+          {menu?.taskId != null && (
+            <button
+              type="button"
+              role="menuitem"
+              className="block w-full rounded-lg px-3 py-1.5 text-left text-sm font-medium text-danger hover:bg-sunken"
+              onClick={() => {
+                closeMenu();
+                onMenuDelete(menu.taskId as number);
+              }}
+            >
+              {t("board.menu.delete")}
+            </button>
+          )}
+        </div>
       </div>
       <DragOverlay
         // dnd-kit's default drop timing. sideEffects runs at animation start;
@@ -182,7 +285,16 @@ export function Board({ board, onAddTask, onOpenTask, onMove }: BoardProps) {
         }}
       >
         {activeTask && (
-          <div className="overflow-hidden rounded-xl border border-line bg-raised p-3 text-sm shadow-xl scale-[1.03]">
+          <div
+            className="overflow-hidden rounded-xl border border-line bg-raised p-3 text-sm shadow-xl scale-[1.03]"
+            // Same clamp var as the board root: the preview must match the
+            // landing card, not the CSS fallback.
+            style={
+              {
+                "--card-clamp-lines": clampEnabled ? String(clampLines) : "none",
+              } as React.CSSProperties
+            }
+          >
             <TaskCardSurface task={activeTask} />
           </div>
         )}
@@ -197,22 +309,39 @@ interface ColumnProps {
   tasks: TaskDto[];
   canAdd: boolean;
   landingId: number | null;
-  onAddTask(): void;
+  onAddTask(status?: TaskStatus): void;
   onOpenTask(taskId: number): void;
+  onColumnMenu(e: React.MouseEvent): void;
+  onCardMenu(e: React.MouseEvent, taskId: number): void;
 }
 
-function BoardColumn({ status, label, tasks, canAdd, landingId, onAddTask, onOpenTask }: ColumnProps) {
+function BoardColumn({
+  status,
+  label,
+  tasks,
+  canAdd,
+  landingId,
+  onAddTask,
+  onOpenTask,
+  onColumnMenu,
+  onCardMenu,
+}: ColumnProps) {
   const { setNodeRef, isOver } = useDroppable({ id: `column:${status}` });
 
   return (
-    <div className="flex min-h-0 min-w-0 flex-col rounded-xl bg-sunken p-2">
+    <div
+      className="flex min-h-0 min-w-0 flex-col rounded-xl bg-sunken p-2"
+      // The column body (including its empty space) opens the column menu;
+      // cards stop propagation so their own menu wins.
+      onContextMenu={onColumnMenu}
+    >
       <header className="flex items-center justify-between px-1 pb-2">
         <h2 className="text-sm font-semibold text-muted">{label}</h2>
         {canAdd && (
           <button
             type="button"
             aria-label={t("column.addTask")}
-            onClick={onAddTask}
+            onClick={() => onAddTask()}
             className="grid size-7 place-items-center rounded-lg text-muted hover:bg-raised hover:text-ink"
           >
             <PlusIcon className="size-3.5" />
@@ -233,6 +362,7 @@ function BoardColumn({ status, label, tasks, canAdd, landingId, onAddTask, onOpe
               task={task}
               isLanding={task.id === landingId}
               onOpen={() => onOpenTask(task.id)}
+              onMenu={(e) => onCardMenu(e, task.id)}
             />
           ))}
         </div>
@@ -246,6 +376,7 @@ interface CardProps {
   // Hidden (but still laid out) while the drag preview flies into its slot.
   isLanding?: boolean;
   onOpen(): void;
+  onMenu(e: React.MouseEvent): void;
 }
 
 // Presentational card body, shared by the sortable card and the drag preview.
@@ -264,7 +395,7 @@ function TaskCardSurface({ task }: { task: TaskDto }) {
         {task.title}
       </div>
       {task.description && (
-        <div className="px-3 pt-2 pb-3 text-xs whitespace-pre-wrap break-words text-muted">
+        <div className="card-clamp px-3 pt-2 pb-3 text-xs whitespace-pre-wrap break-words text-muted">
           {task.description}
         </div>
       )}
@@ -272,7 +403,7 @@ function TaskCardSurface({ task }: { task: TaskDto }) {
   );
 }
 
-function TaskCard({ task, isLanding = false, onOpen }: CardProps) {
+function TaskCard({ task, isLanding = false, onOpen, onMenu }: CardProps) {
   const { attributes, listeners, setNodeRef, transform, transition, isDragging } = useSortable({
     id: task.id,
     data: { status: task.status },
@@ -280,11 +411,17 @@ function TaskCard({ task, isLanding = false, onOpen }: CardProps) {
 
   return (
     <article
+      id={`task-card-${task.id}`}
       ref={setNodeRef}
       style={{ transform: CSS.Transform.toString(transform), transition }}
       {...attributes}
       {...listeners}
       onClick={onOpen}
+      onContextMenu={(e) => {
+        // The card menu wins over the column menu behind it.
+        e.stopPropagation();
+        onMenu(e);
+      }}
       className={cn(
         // shrink-0: the card is a flex item of the column's scroll container;
         // without it the `overflow-hidden` below (which zeroes the automatic

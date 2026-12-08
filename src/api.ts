@@ -17,6 +17,8 @@ export const SETTINGS_KEYS = {
   lastActiveProject: "last_active_project",
   theme: "theme",
   language: "language",
+  clampEnabled: "board.clamp.enabled",
+  clampLines: "board.clamp.lines",
 } as const;
 
 // Browser test harness: without the Tauri IPC the command layer is served by

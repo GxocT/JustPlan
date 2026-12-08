@@ -50,7 +50,16 @@ interface MockState {
 }
 
 function emptyState(): MockState {
-  return { projects: [], tasks: [], nextProjectId: 1, nextTaskId: 1, colorCursor: 0, settings: {} };
+  return {
+    projects: [],
+    tasks: [],
+    nextProjectId: 1,
+    nextTaskId: 1,
+    colorCursor: 0,
+    // Clamp preferences mirror the backend defaults (enabled, 4 lines); the
+    // generic get/set_setting pair serves them like any other key.
+    settings: { "board.clamp.enabled": "1", "board.clamp.lines": "4" },
+  };
 }
 
 // Hydrate once from storage; `?mockreset` discards the stored entry first.
