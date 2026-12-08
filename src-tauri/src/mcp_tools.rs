@@ -69,7 +69,7 @@ pub(crate) fn catalog() -> Vec<ToolDefinition> {
                 "required": ["projects"],
                 "additionalProperties": false,
             })),
-            annotations: None,
+            annotations: Some(read_annotations()),
         },
         ToolDefinition {
             name: "project_create".to_string(),
@@ -86,7 +86,7 @@ pub(crate) fn catalog() -> Vec<ToolDefinition> {
             }),
             title: Some("Create a JustPlan project".to_string()),
             output_schema: Some(project_output_schema()),
-            annotations: None,
+            annotations: Some(write_annotations(false)),
         },
         ToolDefinition {
             name: "project_delete".to_string(),
@@ -103,7 +103,7 @@ pub(crate) fn catalog() -> Vec<ToolDefinition> {
             }),
             title: Some("Delete a JustPlan project".to_string()),
             output_schema: Some(deleted_output_schema()),
-            annotations: None,
+            annotations: Some(delete_annotations()),
         },
         ToolDefinition {
             name: "project_set_avatar".to_string(),
@@ -124,7 +124,7 @@ pub(crate) fn catalog() -> Vec<ToolDefinition> {
             }),
             title: Some("Set a JustPlan project avatar".to_string()),
             output_schema: Some(avatar_output_schema()),
-            annotations: None,
+            annotations: Some(write_annotations(true)),
         },
         ToolDefinition {
             name: "task_list".to_string(),
@@ -142,7 +142,7 @@ pub(crate) fn catalog() -> Vec<ToolDefinition> {
             }),
             title: Some("List JustPlan tasks".to_string()),
             output_schema: Some(board_output_schema(&task)),
-            annotations: None,
+            annotations: Some(read_annotations()),
         },
         ToolDefinition {
             name: "task_create".to_string(),
@@ -162,13 +162,13 @@ pub(crate) fn catalog() -> Vec<ToolDefinition> {
             }),
             title: Some("Create a JustPlan task".to_string()),
             output_schema: Some(task.clone()),
-            annotations: None,
+            annotations: Some(write_annotations(false)),
         },
         ToolDefinition {
             name: "task_move".to_string(),
             description: "Moves a JustPlan task to a column at a zero-based index, \
-                renumbering the affected columns exactly like a board drag. The index \
-                is clamped to the column length."
+                renumbering the affected columns exactly like a board drag. The index is \
+                clamped to the column length."
                 .to_string(),
             input_schema: json!({
                 "type": "object",
@@ -181,13 +181,12 @@ pub(crate) fn catalog() -> Vec<ToolDefinition> {
                 "additionalProperties": false,
             }),
             title: Some("Move a JustPlan task".to_string()),
-            output_schema: Some(task.clone()),
-            annotations: None,
+            output_schema: Some(task),
+            annotations: Some(write_annotations(true)),
         },
         ToolDefinition {
             name: "task_delete".to_string(),
-            description: "Deletes one JustPlan task."
-                .to_string(),
+            description: "Deletes one JustPlan task.".to_string(),
             input_schema: json!({
                 "type": "object",
                 "properties": {
@@ -198,9 +197,39 @@ pub(crate) fn catalog() -> Vec<ToolDefinition> {
             }),
             title: Some("Delete a JustPlan task".to_string()),
             output_schema: Some(deleted_output_schema()),
-            annotations: None,
+            annotations: Some(delete_annotations()),
         },
     ]
+}
+
+/// The behavior hints of a tool that only reads the board.
+fn read_annotations() -> Value {
+    json!({
+        "readOnlyHint": true,
+        "openWorldHint": false,
+    })
+}
+
+/// The behavior hints of a tool that changes the board without destroying
+/// anything. `idempotent` marks the calls whose second run changes nothing.
+fn write_annotations(idempotent: bool) -> Value {
+    json!({
+        "readOnlyHint": false,
+        "destructiveHint": false,
+        "idempotentHint": idempotent,
+        "openWorldHint": false,
+    })
+}
+
+/// The behavior hints of a delete. `idempotentHint` stays false on purpose:
+/// the second call fails, and a client may read the hint as a safe repeat.
+fn delete_annotations() -> Value {
+    json!({
+        "readOnlyHint": false,
+        "destructiveHint": true,
+        "idempotentHint": false,
+        "openWorldHint": false,
+    })
 }
 
 /// JSON Schema 2020-12 for the project wire shape every project tool returns:
@@ -575,6 +604,47 @@ mod tests {
                 tool.description.contains(needle),
                 "{name} does not explain how {needle}s are obtained: {}",
                 tool.description
+            );
+        }
+    }
+
+    #[test]
+    fn the_annotations_agree_with_each_tools_behavior() {
+        let tools = catalog();
+        for tool in &tools {
+            let annotations = tool
+                .annotations
+                .as_ref()
+                .unwrap_or_else(|| panic!("{} declares no annotations", tool.name));
+            assert_eq!(
+                annotations["openWorldHint"],
+                json!(false),
+                "{}: the domain is the local database",
+                tool.name
+            );
+            let read_only = annotations["readOnlyHint"].as_bool().unwrap();
+            assert_eq!(
+                read_only,
+                tool.name.ends_with("_list"),
+                "{}: read-only hint",
+                tool.name
+            );
+            let destructive = annotations["destructiveHint"].as_bool().unwrap_or(false);
+            assert_eq!(
+                destructive,
+                tool.name.ends_with("_delete"),
+                "{}: destructive hint",
+                tool.name
+            );
+            if read_only {
+                continue;
+            }
+            let idempotent = annotations["idempotentHint"].as_bool().unwrap_or(false);
+            assert_eq!(
+                idempotent,
+                matches!(tool.name.as_str(), "task_move" | "project_set_avatar"),
+                "{}: idempotent hint",
+                tool.name
             );
         }
     }
