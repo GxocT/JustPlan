@@ -126,7 +126,14 @@ pub(crate) fn handle_request(
     let id = echo_id(body);
 
     // Legacy clients get an actionable rejection instead of a metadata error.
+    // The legacy handshake carries its revision in `params.protocolVersion`;
+    // the error schema requires it echoed as `data.requested`.
     if method == "initialize" {
+        let requested = body
+            .get("params")
+            .and_then(|params| params.get("protocolVersion"))
+            .and_then(Value::as_str)
+            .unwrap_or_default();
         return rpc_error(
             400,
             id,
@@ -135,7 +142,10 @@ pub(crate) fn handle_request(
                 "initialize is not part of protocol revision {PROTOCOL_VERSION}; \
                  this server is stateless and speaks {PROTOCOL_VERSION} only"
             ),
-            Some(json!({ "supported": [PROTOCOL_VERSION] })),
+            Some(json!({
+                "supported": [PROTOCOL_VERSION],
+                "requested": requested,
+            })),
         );
     }
 
@@ -645,10 +655,26 @@ mod tests {
                 .unwrap()
                 .contains(PROTOCOL_VERSION)
         );
+        // The error schema requires `data.requested`; the legacy handshake
+        // carries it in `params.protocolVersion`.
+        let legacy = json!({
+            "jsonrpc": "2.0",
+            "id": 1,
+            "method": method,
+            "params": { "protocolVersion": "2025-11-25" },
+        });
+        let (status, body) = call(&FakeHandler::new(), &legacy, &headers(method, None));
+        assert_eq!((status, error_code(&body)), (400, VERSION_NOT_SUPPORTED));
+        assert_eq!(body["error"]["data"]["requested"], json!("2025-11-25"));
+        assert_eq!(
+            body["error"]["data"]["supported"],
+            json!([PROTOCOL_VERSION])
+        );
         // The special case wins even when `_meta` is missing entirely.
         let bare = json!({ "jsonrpc": "2.0", "id": 1, "method": method });
         let (status, body) = call(&FakeHandler::new(), &bare, &headers(method, None));
         assert_eq!((status, error_code(&body)), (400, VERSION_NOT_SUPPORTED));
+        assert_eq!(body["error"]["data"]["requested"], json!(""));
     }
 
     #[test]
