@@ -57,7 +57,7 @@ export function TaskDetail({ detail, onClose, onSave, onDelete }: TaskDetailProp
       // Light dismiss: backdrop clicks close the dialog natively.
       {...({ closedby: "any" } as object)}
       aria-labelledby="detail-title"
-      className="outline-none m-auto w-[26rem] rounded-2xl border border-line bg-raised p-4 text-ink shadow-xl backdrop:bg-black/40"
+      className="outline-none m-auto w-[26rem] rounded-2xl border border-line bg-sunken p-4 text-ink shadow-xl backdrop:bg-black/40"
     >
       <div className="mb-3">
         <h1 id="detail-title" className="text-base font-semibold">
@@ -75,18 +75,26 @@ export function TaskDetail({ detail, onClose, onSave, onDelete }: TaskDetailProp
           required
           value={title}
           onChange={(e) => setTitle(e.target.value)}
-          className="detail-focus w-full rounded-lg border border-line bg-input px-3 py-2 text-sm text-ink"
+          className="detail-focus w-full rounded-lg border border-line bg-raised px-3 py-2 text-sm text-ink"
         />
         <label className="mt-2 mb-1 block text-xs font-medium text-muted" htmlFor="detail-description-field">
           {t("detail.descriptionField")}
         </label>
-        <textarea
-          id="detail-description-field"
-          value={description}
-          onChange={(e) => setDescription(e.target.value)}
-          rows={4}
-          className="detail-focus w-full resize-none rounded-lg border border-line bg-input px-3 py-2 text-sm text-ink"
-        />
+        {/* The scroll lives here, outside the text zone: this wrapper is the
+            scroll view (sunken, like the dialog card), and the textarea grows
+            with its content (field-sizing) so no scrollbar ever appears inside
+            it. Right gutter pr-0.5 mirrors the dashboard column scroller
+            (p-0.5): the same gap between the scrollbar and the content card.
+            Left stays flush (no padding) so the field aligns with the other
+            fields, like the dashboard cards align with the column header. */}
+        <div className="max-h-48 overflow-y-auto rounded-lg bg-sunken py-0.5 pr-0.5">
+          <textarea
+            id="detail-description-field"
+            value={description}
+            onChange={(e) => setDescription(e.target.value)}
+            className="detail-focus block min-h-20 w-full resize-none rounded-lg border border-line bg-raised px-3 py-2 text-sm text-ink field-sizing-content"
+          />
+        </div>
 
         <div className="mt-4 flex items-center justify-between">
           {editing ? (
