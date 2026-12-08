@@ -377,11 +377,20 @@ fn tools_list_result(
         .list_tools(ctx)
         .into_iter()
         .map(|tool| {
-            json!({
-                "name": tool.name,
-                "description": tool.description,
-                "inputSchema": tool.input_schema,
-            })
+            let mut entry = Map::new();
+            entry.insert("name".to_string(), json!(tool.name));
+            entry.insert("description".to_string(), json!(tool.description));
+            if let Some(title) = &tool.title {
+                entry.insert("title".to_string(), json!(title));
+            }
+            entry.insert("inputSchema".to_string(), tool.input_schema);
+            if let Some(output_schema) = &tool.output_schema {
+                entry.insert("outputSchema".to_string(), output_schema.clone());
+            }
+            if let Some(annotations) = &tool.annotations {
+                entry.insert("annotations".to_string(), annotations.clone());
+            }
+            Value::Object(entry)
         })
         .collect();
     json!({
@@ -899,6 +908,41 @@ mod tests {
         assert_eq!(first["result"]["resultType"], json!("complete"));
         assert!(first["result"]["ttlMs"].as_u64().unwrap() > 0);
         assert_eq!(first["result"]["cacheScope"], json!("public"));
+    }
+
+    /// A handler whose first tool carries all three optional catalog fields.
+    fn handler_with_metadata() -> FakeHandler {
+        let mut handler = FakeHandler::new();
+        let tool = &mut handler.tools[0];
+        tool.title = Some("List projects".to_string());
+        tool.output_schema = Some(json!({ "type": "object" }));
+        tool.annotations = Some(json!({ "readOnlyHint": true }));
+        handler
+    }
+
+    #[test]
+    fn tools_list_emits_the_optional_fields_only_when_the_handler_provides_them() {
+        let (_, enriched) = call(
+            &handler_with_metadata(),
+            &body_for("tools/list", json!(1)),
+            &headers("tools/list", None),
+        );
+        let first = &enriched["result"]["tools"][0];
+        assert_eq!(first["title"], json!("List projects"));
+        assert_eq!(first["outputSchema"], json!({ "type": "object" }));
+        assert_eq!(first["annotations"], json!({ "readOnlyHint": true }));
+
+        // The default handler leaves all three out of every entry.
+        let (_, plain) = call(
+            &FakeHandler::new(),
+            &body_for("tools/list", json!(2)),
+            &headers("tools/list", None),
+        );
+        for tool in plain["result"]["tools"].as_array().unwrap() {
+            assert!(tool.get("title").is_none(), "{tool}");
+            assert!(tool.get("outputSchema").is_none(), "{tool}");
+            assert!(tool.get("annotations").is_none(), "{tool}");
+        }
     }
 
     #[test]
