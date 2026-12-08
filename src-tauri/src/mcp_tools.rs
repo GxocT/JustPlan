@@ -892,4 +892,117 @@ mod tests {
         // The database is untouched.
         assert_eq!(projects::list_projects(&conn).unwrap().len(), 1);
     }
+
+    // 4.5 — output-schema conformance. The wire carries no validation crate,
+    // so these assertions are what keep `dispatch` and `catalog` from
+    // drifting apart.
+
+    /// One declared type, or the first of a declared list, against a value.
+    fn assert_type(value: &Value, schema: &Value, key: &str) {
+        let declared: Vec<Value> = match schema["type"].as_array() {
+            Some(types) => types.clone(),
+            None => vec![schema["type"].clone()],
+        };
+        let matches = declared.iter().any(|declared| match declared.as_str() {
+            Some("object") => value.is_object(),
+            Some("array") => value.is_array(),
+            Some("string") => value.is_string(),
+            Some("boolean") => value.is_boolean(),
+            Some("integer") => value.as_i64().is_some(),
+            _ => false,
+        });
+        assert!(matches, "{key} does not match its declared type: {value}");
+        if let Some(values) = schema["enum"].as_array() {
+            assert!(
+                values.contains(value),
+                "{key} is not one of its enum values: {value}"
+            );
+        }
+        if let Some(items) = schema["items"].as_object() {
+            if let Some(array) = value.as_array() {
+                let items = Value::Object(items.clone());
+                for entry in array {
+                    assert_type(entry, &items, key);
+                }
+            }
+        }
+    }
+
+    /// Asserts `value` conforms to `schema`: every required key is present and
+    /// every declared key has a declared type and enum membership.
+    fn assert_conforms(value: &Value, schema: &Value) {
+        let properties = schema["properties"].as_object().unwrap();
+        for key in schema["required"].as_array().unwrap() {
+            let key = key.as_str().unwrap();
+            let entry = value
+                .get(key)
+                .unwrap_or_else(|| panic!("missing required key {key}: {value}"));
+            assert_type(entry, properties.get(key).unwrap(), key);
+        }
+        for (key, schema) in properties {
+            if let Some(entry) = value.get(key) {
+                assert_type(entry, schema, key);
+            }
+        }
+    }
+
+    #[test]
+    fn every_tool_result_conforms_to_its_declared_output_schema() {
+        let tools = catalog();
+        let schema_of = |name: &str| -> Value {
+            tools
+                .iter()
+                .find(|tool| tool.name == name)
+                .unwrap()
+                .output_schema
+                .clone()
+                .unwrap()
+        };
+        let (conn, project_id) = seeded_db("tools-output-conformance");
+
+        let (value, _) = call(&conn, "project_list", json!({})).unwrap();
+        assert_conforms(&value, &schema_of("project_list"));
+
+        let (value, _) = call(&conn, "project_create", json!({ "name": "Kitchen" })).unwrap();
+        assert_conforms(&value, &schema_of("project_create"));
+
+        let (value, _) = call(
+            &conn,
+            "project_set_avatar",
+            json!({ "id": project_id, "data_url": VALID_IMAGE }),
+        )
+        .unwrap();
+        assert_conforms(&value, &schema_of("project_set_avatar"));
+
+        let (value, _) = call(
+            &conn,
+            "task_create",
+            json!({
+                "project_id": project_id,
+                "status": "todo",
+                "title": "Water",
+                "description": "Every morning",
+            }),
+        )
+        .unwrap();
+        assert_conforms(&value, &schema_of("task_create"));
+        let task_id = value["id"].as_i64().unwrap();
+
+        let (value, _) = call(
+            &conn,
+            "task_move",
+            json!({ "task_id": task_id, "status": "backlog", "index": 0 }),
+        )
+        .unwrap();
+        assert_conforms(&value, &schema_of("task_move"));
+
+        let (value, _) = call(&conn, "task_list", json!({ "project_id": project_id })).unwrap();
+        assert_conforms(&value, &schema_of("task_list"));
+
+        let (value, _) = call(&conn, "task_delete", json!({ "id": task_id })).unwrap();
+        assert_conforms(&value, &schema_of("task_delete"));
+
+        let (value, _) = call(&conn, "project_delete", json!({ "id": project_id })).unwrap();
+        assert_conforms(&value, &schema_of("project_delete"));
+    }
 }
