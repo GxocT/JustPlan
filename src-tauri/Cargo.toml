@@ -31,8 +31,11 @@ tauri-plugin-dialog = "2"
 
 # Read the optimization guideline for more details: https://tauri.app/concept/size/#cargo-configuration
 [profile.release]
-codegen-units = 1
+# 16 codegen units + incremental keep rebuilds fast (parallel codegen, cached
+# units); fat LTO stays for maximum runtime performance of the app itself.
+codegen-units = 16
 lto = true
 opt-level = 3
 panic = "abort"
 strip = true
+incremental = true

@@ -49,9 +49,15 @@
      the latest Chromium WebView2 only, and scrollbar-color is never animated
      (WebKit flicker bug). */
   --scrollbar-thumb: light-dark(#767d8a, #6b7280);
-  --scrollbar-track: light-dark(#dfe2e8, #1a1d23);
+  --scrollbar-track: light-dark(#eceef2, #1a1d23);
   scrollbar-color: var(--scrollbar-thumb) var(--scrollbar-track);
 }
+
+/* The track always matches the background of its own scroll container, so the
+   scrollbar reads as a pill floating on a flat surface (as on the dashboard
+   columns). The task description textarea no longer scrolls itself (it grows
+   with field-sizing: content); its scroll-view wrapper is sunken, which the
+   global track already matches, so no scoped override is needed. */
 .dark {
   color-scheme: dark;
 }
