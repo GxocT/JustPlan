@@ -4,6 +4,7 @@ import { useT } from "../i18n";
 import { CHIP_CLASSES } from "../palette";
 import type { ProjectDto } from "../types";
 import { chipLabel, cn, isValidProjectName } from "../utils";
+import { CloseIcon } from "./Icons";
 import { ProjectAvatar } from "./ProjectAvatar";
 
 interface ProjectSettingsDialogProps {
@@ -78,10 +79,26 @@ export function ProjectSettingsDialog({
       </h1>
       <form onSubmit={handleSubmit}>
         <div className="mb-3 flex items-center gap-3">
-          <ProjectAvatar
-            project={{ label: chipLabel(name), colorIndex, iconImage }}
-            className="size-14 text-base"
-          />
+          {/* The remove control lives on the preview itself: an X at the
+              top-right corner, shown only while the draft has an image. It is
+              a sibling of the avatar (which is aria-hidden), not a child. */}
+          <div className="relative shrink-0">
+            <ProjectAvatar
+              project={{ label: chipLabel(name), colorIndex, iconImage }}
+              className="size-14 text-base"
+            />
+            {iconImage && (
+              <button
+                type="button"
+                disabled={saving}
+                onClick={() => setIconImage(null)}
+                aria-label={t("projectSettings.imageRemove")}
+                className="absolute -top-1.5 -right-1.5 grid size-5 place-items-center rounded-full border border-line bg-raised text-muted hover:bg-sunken hover:text-ink disabled:cursor-not-allowed disabled:opacity-50"
+              >
+                <CloseIcon className="size-3" />
+              </button>
+            )}
+          </div>
           <div className="min-w-0 flex-1">
             <label
               htmlFor="project-settings-name"
@@ -139,16 +156,6 @@ export function ProjectSettingsDialog({
             >
               {t("projectSettings.imageChoose")}
             </button>
-            {iconImage && (
-              <button
-                type="button"
-                disabled={saving}
-                onClick={() => setIconImage(null)}
-                className="rounded-lg border border-danger px-3 py-1.5 text-sm font-medium text-danger hover:bg-sunken disabled:cursor-not-allowed disabled:opacity-50"
-              >
-                {t("projectSettings.imageRemove")}
-              </button>
-            )}
           </div>
           {imageError && (
             <p role="alert" className="mt-1 text-xs text-danger">
