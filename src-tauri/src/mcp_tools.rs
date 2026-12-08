@@ -43,10 +43,11 @@ pub(crate) struct Change {
 }
 
 /// The eight-tool catalog, in the order `tools/list` reports it. The order
-/// is stable for a given build; the schemas are JSON Schema 2020-12 object
-/// schemas describing the snake_case arguments of each tool.
+/// is stable for a given build; the argument schemas describe the snake_case
+/// inputs and the output schemas the camelCase payloads `dispatch` returns.
 pub(crate) fn catalog() -> Vec<ToolDefinition> {
     let statuses = serde_json::to_value(tasks::STATUSES).unwrap();
+    let task = task_output_schema(&statuses);
     vec![
         ToolDefinition {
             name: "project_list".to_string(),
@@ -59,8 +60,15 @@ pub(crate) fn catalog() -> Vec<ToolDefinition> {
                 "properties": {},
                 "additionalProperties": false,
             }),
-            title: None,
-            output_schema: None,
+            title: Some("List JustPlan projects".to_string()),
+            output_schema: Some(json!({
+                "type": "object",
+                "properties": {
+                    "projects": { "type": "array", "items": project_output_schema() },
+                },
+                "required": ["projects"],
+                "additionalProperties": false,
+            })),
             annotations: None,
         },
         ToolDefinition {
@@ -76,8 +84,8 @@ pub(crate) fn catalog() -> Vec<ToolDefinition> {
                 "required": ["name"],
                 "additionalProperties": false,
             }),
-            title: None,
-            output_schema: None,
+            title: Some("Create a JustPlan project".to_string()),
+            output_schema: Some(project_output_schema()),
             annotations: None,
         },
         ToolDefinition {
@@ -93,8 +101,8 @@ pub(crate) fn catalog() -> Vec<ToolDefinition> {
                 "required": ["id"],
                 "additionalProperties": false,
             }),
-            title: None,
-            output_schema: None,
+            title: Some("Delete a JustPlan project".to_string()),
+            output_schema: Some(deleted_output_schema()),
             annotations: None,
         },
         ToolDefinition {
@@ -115,8 +123,8 @@ pub(crate) fn catalog() -> Vec<ToolDefinition> {
                 "anyOf": [{ "required": ["data_url"] }, { "required": ["path"] }],
                 "additionalProperties": false,
             }),
-            title: None,
-            output_schema: None,
+            title: Some("Set a JustPlan project avatar".to_string()),
+            output_schema: Some(avatar_output_schema()),
             annotations: None,
         },
         ToolDefinition {
@@ -132,8 +140,8 @@ pub(crate) fn catalog() -> Vec<ToolDefinition> {
                 "required": ["project_id"],
                 "additionalProperties": false,
             }),
-            title: None,
-            output_schema: None,
+            title: Some("List JustPlan tasks".to_string()),
+            output_schema: Some(board_output_schema(&task)),
             annotations: None,
         },
         ToolDefinition {
@@ -152,8 +160,8 @@ pub(crate) fn catalog() -> Vec<ToolDefinition> {
                 "required": ["project_id", "status", "title", "description"],
                 "additionalProperties": false,
             }),
-            title: None,
-            output_schema: None,
+            title: Some("Create a JustPlan task".to_string()),
+            output_schema: Some(task.clone()),
             annotations: None,
         },
         ToolDefinition {
@@ -172,8 +180,8 @@ pub(crate) fn catalog() -> Vec<ToolDefinition> {
                 "required": ["task_id", "status", "index"],
                 "additionalProperties": false,
             }),
-            title: None,
-            output_schema: None,
+            title: Some("Move a JustPlan task".to_string()),
+            output_schema: Some(task.clone()),
             annotations: None,
         },
         ToolDefinition {
@@ -189,11 +197,89 @@ pub(crate) fn catalog() -> Vec<ToolDefinition> {
                 "required": ["id"],
                 "additionalProperties": false,
             }),
-            title: None,
-            output_schema: None,
+            title: Some("Delete a JustPlan task".to_string()),
+            output_schema: Some(deleted_output_schema()),
             annotations: None,
         },
     ]
+}
+
+/// JSON Schema 2020-12 for the project wire shape every project tool returns:
+/// the chip label and the `hasImage` flag, never the image data itself.
+fn project_output_schema() -> Value {
+    json!({
+        "type": "object",
+        "properties": {
+            "id": { "type": "integer" },
+            "name": { "type": "string" },
+            "label": { "type": "string" },
+            "colorIndex": { "type": "integer" },
+            "hasImage": { "type": "boolean" },
+        },
+        "required": ["id", "name", "label", "colorIndex", "hasImage"],
+        "additionalProperties": false,
+    })
+}
+
+/// JSON Schema 2020-12 for the task DTO the task tools return; `description`
+/// is nullable because the column accepts an empty description.
+fn task_output_schema(statuses: &Value) -> Value {
+    json!({
+        "type": "object",
+        "properties": {
+            "id": { "type": "integer" },
+            "projectId": { "type": "integer" },
+            "title": { "type": "string" },
+            "description": { "type": ["string", "null"] },
+            "status": { "type": "string", "enum": statuses },
+            "position": { "type": "integer" },
+        },
+        "required": ["id", "projectId", "title", "description", "status", "position"],
+        "additionalProperties": false,
+    })
+}
+
+/// JSON Schema 2020-12 for the board payload: the four columns in their
+/// board order, each an array of task DTOs.
+fn board_output_schema(task: &Value) -> Value {
+    let column = || json!({ "type": "array", "items": task });
+    json!({
+        "type": "object",
+        "properties": {
+            "backlog": column(),
+            "todo": column(),
+            "inProgress": column(),
+            "done": column(),
+        },
+        "required": ["backlog", "todo", "inProgress", "done"],
+        "additionalProperties": false,
+    })
+}
+
+/// JSON Schema 2020-12 for the acknowledgement a delete returns.
+fn deleted_output_schema() -> Value {
+    json!({
+        "type": "object",
+        "properties": {
+            "deleted": { "type": "boolean" },
+            "id": { "type": "integer" },
+        },
+        "required": ["deleted", "id"],
+        "additionalProperties": false,
+    })
+}
+
+/// JSON Schema 2020-12 for the `project_set_avatar` acknowledgement.
+fn avatar_output_schema() -> Value {
+    json!({
+        "type": "object",
+        "properties": {
+            "id": { "type": "integer" },
+            "hasImage": { "type": "boolean" },
+        },
+        "required": ["id", "hasImage"],
+        "additionalProperties": false,
+    })
 }
 
 /// Runs one tool against the live connection and returns the success
@@ -450,6 +536,26 @@ mod tests {
             assert!(seen.insert(tool.name.clone()), "duplicate {}", tool.name);
             assert_eq!(tool.input_schema["type"], json!("object"));
             assert!(!tool.description.is_empty());
+            assert!(
+                tool.title.as_deref().is_some_and(|title| !title.is_empty()),
+                "{} has no title",
+                tool.name
+            );
+            let output = tool.output_schema.as_ref().unwrap_or_else(|| {
+                panic!("{} declares no output schema", tool.name)
+            });
+            assert_eq!(output["type"], json!("object"), "{} output schema", tool.name);
+            assert_eq!(
+                output["additionalProperties"],
+                json!(false),
+                "{} output schema",
+                tool.name
+            );
+            assert!(
+                output["required"].as_array().is_some_and(|required| !required.is_empty()),
+                "{} output schema requires nothing",
+                tool.name
+            );
         }
     }
 
