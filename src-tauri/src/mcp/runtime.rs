@@ -175,6 +175,7 @@ mod tests {
             port,
             server_name: "test".to_string(),
             server_version: "0.0.0".to_string(),
+            instructions: None,
         }
     }
 

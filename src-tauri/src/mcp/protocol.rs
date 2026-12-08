@@ -550,6 +550,7 @@ mod tests {
             port: 47821,
             server_name: "justplan".to_string(),
             server_version: "0.2.0".to_string(),
+            instructions: Some("Lists the projects.".to_string()),
         }
     }
 

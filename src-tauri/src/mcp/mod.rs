@@ -23,6 +23,9 @@ pub(crate) struct ServerConfig {
     pub server_name: String,
     /// Server version advertised in `_meta.serverInfo` on every result.
     pub server_version: String,
+    /// Natural-language guidance for the model, advertised by `server/discover`;
+    /// omitted from the result when `None`.
+    pub instructions: Option<String>,
 }
 
 impl ServerConfig {

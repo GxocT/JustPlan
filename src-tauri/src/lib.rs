@@ -759,6 +759,7 @@ mod tests {
                     port: 0,
                     server_name: "justplan-test".to_string(),
                     server_version: "0.0.0".to_string(),
+                    instructions: None,
                 },
                 handler.clone(),
             )

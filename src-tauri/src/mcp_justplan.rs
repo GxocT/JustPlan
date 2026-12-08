@@ -72,6 +72,7 @@ pub(crate) fn server_config(port: u16) -> crate::mcp::ServerConfig {
         port,
         server_name: "justplan".to_string(),
         server_version: env!("CARGO_PKG_VERSION").to_string(),
+        instructions: None,
     }
 }
 
