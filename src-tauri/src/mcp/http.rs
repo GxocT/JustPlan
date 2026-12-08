@@ -85,18 +85,26 @@ impl HttpRequest {
     }
 }
 
+/// Sentinel markers from the 2026-07-28 spec's Value Encoding rules; a
+/// header-unsafe value arrives as `=?base64?<payload>?=` with these exact,
+/// case-sensitive markers. The markers themselves contain no Base64
+/// alphabet characters, so suffix stripping is unambiguous.
+const SENTINEL_PREFIX: &str = "=?base64?";
+const SENTINEL_SUFFIX: &str = "?=";
+
 /// Tool names are plain ASCII in the common case; a client may send the
-/// Base64-sentinel form `base64:<payload>` for names that are not
-/// header-safe. The sentinel prefix is decoded before comparison; anything
-/// without the prefix is taken literally.
+/// Base64-sentinel form `=?base64?<payload>?=` for names that are not
+/// header-safe. A complete sentinel form is decoded before comparison;
+/// everything else — including values that merely start with `base64:` or
+/// an unterminated `=?base64?` prefix — is taken literally.
 pub(crate) fn decode_tool_name(value: &str) -> Result<String, ()> {
-    match value.strip_prefix("base64:") {
-        Some(payload) => {
+    if let Some(rest) = value.strip_prefix(SENTINEL_PREFIX) {
+        if let Some(payload) = rest.strip_suffix(SENTINEL_SUFFIX) {
             let bytes = base64_decode(payload).ok_or(())?;
-            String::from_utf8(bytes).map_err(|_| ())
+            return String::from_utf8(bytes).map_err(|_| ());
         }
-        None => Ok(value.to_string()),
     }
+    Ok(value.to_string())
 }
 
 /// Strict standard Base64 decode: canonical padding, no whitespace, no
@@ -548,10 +556,11 @@ mod tests {
 
     #[test]
     fn a_base64_sentinel_mcp_name_is_decoded() {
-        // "task_move" is not header-safe-free by assumption; the sentinel
-        // form must decode to the literal name before comparison.
+        // A header-unsafe name arrives Base64-encoded between the spec's
+        // case-sensitive markers; the sentinel must decode to the literal
+        // name before comparison.
         let req = request(
-            "POST /mcp HTTP/1.1\r\nMcp-Name: base64:dGFza19tb3Zl\r\nContent-Length: 2\r\n\r\n{}",
+            "POST /mcp HTTP/1.1\r\nMcp-Name: =?base64?dGFza19tb3Zl?=\r\nContent-Length: 2\r\n\r\n{}",
         );
         assert_eq!(req.tool_name(), Some(Ok("task_move".to_string())));
     }
@@ -559,12 +568,12 @@ mod tests {
     #[test]
     fn a_broken_sentinel_mcp_name_is_an_error() {
         let req = request(
-            "POST /mcp HTTP/1.1\r\nMcp-Name: base64:!!!!\r\nContent-Length: 2\r\n\r\n{}",
+            "POST /mcp HTTP/1.1\r\nMcp-Name: =?base64?!!!!?=\r\nContent-Length: 2\r\n\r\n{}",
         );
         assert_eq!(req.tool_name(), Some(Err(())));
         // A sentinel payload that decodes to invalid UTF-8 also fails.
         let req = request(
-            "POST /mcp HTTP/1.1\r\nMcp-Name: base64:/w==\r\nContent-Length: 2\r\n\r\n{}",
+            "POST /mcp HTTP/1.1\r\nMcp-Name: =?base64?/w==?=\r\nContent-Length: 2\r\n\r\n{}",
         );
         assert_eq!(req.tool_name(), Some(Err(())));
     }
@@ -588,10 +597,26 @@ mod tests {
     fn decode_tool_name_accepts_plain_and_sentinel_forms() {
         assert_eq!(decode_tool_name("task_delete"), Ok("task_delete".to_string()));
         assert_eq!(
-            decode_tool_name("base64:dGFza19kZWxldGU="),
+            decode_tool_name("=?base64?dGFza19kZWxldGU=?="),
             Ok("task_delete".to_string())
         );
-        assert!(decode_tool_name("base64:").is_err());
+        // A complete sentinel with an empty payload is still an error.
+        assert!(decode_tool_name("=?base64??=").is_err());
+    }
+
+    #[test]
+    fn only_the_spec_sentinel_form_is_decoded() {
+        // A literal that merely starts with the old `base64:` prefix is a
+        // name, not a sentinel: clients only know their own markers.
+        assert_eq!(
+            decode_tool_name("base64:dGFza19tb3Zl"),
+            Ok("base64:dGFza19tb3Zl".to_string())
+        );
+        // An unterminated spec sentinel is malformed, not a value to decode.
+        assert_eq!(
+            decode_tool_name("=?base64?dGFza19tb3Zl"),
+            Ok("=?base64?dGFza19tb3Zl".to_string())
+        );
     }
 
     #[test]

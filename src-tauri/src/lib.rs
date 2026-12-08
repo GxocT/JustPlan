@@ -770,7 +770,12 @@ mod tests {
         let result = &body["result"];
         assert_eq!(result["resultType"], serde_json::json!("complete"));
         assert_eq!(result["supportedVersions"][0], serde_json::json!("2026-07-28"));
-        assert_eq!(result["serverInfo"]["name"], serde_json::json!("justplan-test"));
+        // Identity is `_meta`-only; no top-level `serverInfo` field.
+        assert!(result.get("serverInfo").is_none());
+        assert_eq!(
+            result["_meta"]["io.modelcontextprotocol/serverInfo"]["name"],
+            serde_json::json!("justplan-test")
+        );
 
         // tools/list reports the eight-tool catalog in its stable order.
         let (status, body) = mcp_round_trip(addr, "tools/list", None, None);

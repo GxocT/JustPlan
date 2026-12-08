@@ -347,10 +347,11 @@ fn discover_result(config: &ServerConfig) -> Value {
         "ttlMs": CACHE_TTL_MS,
         "cacheScope": CACHE_SCOPE,
         "supportedVersions": [PROTOCOL_VERSION],
-        "serverInfo": { "name": config.server_name, "version": config.server_version },
         "capabilities": {
             "tools": { "listChanged": false }
         },
+        // Identity lives only here: DiscoverResult defines no top-level
+        // `serverInfo` field.
         "_meta": server_info_meta(config),
     })
 }
@@ -797,7 +798,7 @@ mod tests {
         let sentinel = [
             ("MCP-Protocol-Version".to_string(), PROTOCOL_VERSION.to_string()),
             ("Mcp-Method".to_string(), method.to_string()),
-            ("Mcp-Name".to_string(), "base64:cHJvamVjdF9saXN0".to_string()),
+            ("Mcp-Name".to_string(), "=?base64?cHJvamVjdF9saXN0?=".to_string()),
         ];
         let (status, body) = call(&FakeHandler::new(), &body, &sentinel);
         assert_eq!(status, 200);
@@ -837,8 +838,8 @@ mod tests {
         assert_eq!(result["resultType"], json!("complete"));
         assert_eq!(result["supportedVersions"], json!([PROTOCOL_VERSION]));
         assert!(result["capabilities"]["tools"].is_object());
-        assert_eq!(result["serverInfo"]["name"], json!("justplan"));
-        assert_eq!(result["serverInfo"]["version"], json!("0.2.0"));
+        // No top-level `serverInfo`: identity is `_meta`-only.
+        assert!(result.get("serverInfo").is_none());
         assert!(result["ttlMs"].as_u64().unwrap() > 0);
         assert_eq!(result["cacheScope"], json!("public"));
         assert_eq!(
