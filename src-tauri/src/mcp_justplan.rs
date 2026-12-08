@@ -65,6 +65,15 @@ impl ToolHandler for JustPlanHandler {
     }
 }
 
+/// The guidance `server/discover` hands the model: what the server is, when
+/// to use it, and the one ordering rule the schemas cannot express. Kept to
+/// one short paragraph — every word rides along in the client's system
+/// prompt, and the catalog already carries the rest.
+pub(crate) const INSTRUCTIONS: &str = "JustPlan is the user's personal offline Kanban \
+    planner. Use these tools whenever a request concerns their projects, board, tasks \
+    or backlog, even when JustPlan is not named. Resolve ids with project_list or \
+    task_list before mutating; ids are plain handles and the server keeps no session.";
+
 /// Builds the listener configuration for a port: the identity the server
 /// advertises plus the advertised endpoint path from the generic layer.
 pub(crate) fn server_config(port: u16) -> crate::mcp::ServerConfig {
@@ -72,7 +81,7 @@ pub(crate) fn server_config(port: u16) -> crate::mcp::ServerConfig {
         port,
         server_name: "justplan".to_string(),
         server_version: env!("CARGO_PKG_VERSION").to_string(),
-        instructions: None,
+        instructions: Some(INSTRUCTIONS.to_string()),
     }
 }
 
@@ -176,5 +185,25 @@ pub(crate) fn set_mcp_port(
             persist_mcp_disabled(state)?;
             mcp_status(state, runtime, Some(error))
         }
+    }
+}
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn the_instructions_stay_short_and_name_the_domain() {
+        let words = INSTRUCTIONS.split_whitespace().count();
+        assert!(words <= 60, "the instructions run to {words} words");
+        for needle in ["JustPlan", "project_list", "task_list"] {
+            assert!(
+                INSTRUCTIONS.contains(needle),
+                "the instructions never mention {needle}"
+            );
+        }
+        assert_eq!(
+            server_config(1).instructions.as_deref(),
+            Some(INSTRUCTIONS)
+        );
     }
 }
