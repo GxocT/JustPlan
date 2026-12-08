@@ -37,7 +37,15 @@ export function TaskDetail({ detail, onClose, onSave, onDelete }: TaskDetailProp
   function handleSubmit(e: React.FormEvent) {
     e.preventDefault();
     if (!canSave) return;
-    void onSave(title.trim(), description.trim());
+    const trimmedTitle = title.trim();
+    const trimmedDescription = description.trim();
+    // A blank description falls back to the title (create and edit modes), so
+    // every stored task keeps content and the backend's non-empty-description
+    // invariant holds without any backend change.
+    void onSave(
+      trimmedTitle,
+      trimmedDescription !== "" ? trimmedDescription : trimmedTitle,
+    );
   }
 
   return (
