@@ -384,6 +384,7 @@ export default function App() {
             {weekView && (
               <WeekStrip
                 view={weekView}
+                projects={projects}
                 collapsed={weekCollapsed}
                 onToggleCollapse={toggleCollapse}
                 onOpenTask={openTaskFromStrip}
