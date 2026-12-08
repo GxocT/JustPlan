@@ -1,6 +1,9 @@
 mod config;
 mod db;
 mod dto;
+mod mcp;
+mod mcp_justplan;
+mod mcp_tools;
 mod migrations;
 mod projects;
 mod settings;
@@ -11,10 +14,11 @@ use std::path::{Path, PathBuf};
 use std::sync::Mutex;
 
 use rusqlite::Connection;
-use tauri::{Manager, State};
+use tauri::{AppHandle, Manager, State};
 
 use crate::config::{AppConfig, ConfigPaths};
-use crate::dto::{BoardDto, DatabaseInfoDto, ProjectDto, TaskDto, WeekViewDto};
+use crate::dto::{BoardDto, DatabaseInfoDto, McpStatusDto, ProjectDto, TaskDto, WeekViewDto};
+use crate::mcp::McpRuntime;
 
 /// The live database connection and the file it belongs to. Swapped as a unit
 /// when the user loads another database.
@@ -29,7 +33,10 @@ pub struct AppState {
 }
 
 impl AppState {
-    fn with_conn<T, F: FnOnce(&Connection) -> Result<T, String>>(
+    /// Runs `f` with the live connection under the database mutex. `pub(crate)`
+    /// so the MCP adapter can share the same serialization point as the
+    /// Tauri commands.
+    pub(crate) fn with_conn<T, F: FnOnce(&Connection) -> Result<T, String>>(
         &self,
         f: F,
     ) -> Result<T, String> {
@@ -193,6 +200,36 @@ fn load_database(state: State<AppState>, path: String) -> Result<DatabaseInfoDto
     swap_database(&mut current, &state.config_paths, &path)
 }
 
+#[tauri::command]
+fn mcp_status(
+    state: State<AppState>,
+    runtime: State<McpRuntime>,
+) -> Result<McpStatusDto, String> {
+    mcp_justplan::mcp_status(&state, &runtime, None)
+}
+
+#[tauri::command]
+fn mcp_set_enabled(
+    app: AppHandle,
+    state: State<AppState>,
+    runtime: State<McpRuntime>,
+    enabled: bool,
+) -> Result<McpStatusDto, String> {
+    let handler = mcp_justplan::shared_handler(&app);
+    mcp_justplan::set_mcp_enabled(&state, &runtime, handler, enabled)
+}
+
+#[tauri::command]
+fn mcp_set_port(
+    app: AppHandle,
+    state: State<AppState>,
+    runtime: State<McpRuntime>,
+    port: u16,
+) -> Result<McpStatusDto, String> {
+    let handler = mcp_justplan::shared_handler(&app);
+    mcp_justplan::set_mcp_port(&state, &runtime, handler, port)
+}
+
 #[cfg_attr(mobile, tauri::mobile_entry_point)]
 pub fn run() {
     tauri::Builder::default()
@@ -234,6 +271,26 @@ pub fn run() {
                 }),
                 config_paths,
             });
+            // MCP lifecycle: the runtime is managed state; an enabled
+            // preference starts the listener now, and a bind failure is
+            // logged and persisted as disabled so the next launch does not
+            // retry a broken port silently.
+            app.manage(McpRuntime::new());
+            let state = app.state::<AppState>();
+            let (enabled, port) = mcp_justplan::read_mcp_settings(&state)?;
+            if enabled {
+                let runtime = app.state::<McpRuntime>();
+                if let Err(error) = runtime.start(
+                    &mcp_justplan::server_config(port),
+                    mcp_justplan::shared_handler(&app.handle().clone()),
+                ) {
+                    db::log_message(
+                        &fallback,
+                        &format!("could not start the MCP listener on port {port}: {error}"),
+                    );
+                    let _ = mcp_justplan::persist_mcp_disabled(&state);
+                }
+            }
             Ok(())
         })
         .invoke_handler(tauri::generate_handler![
@@ -252,7 +309,10 @@ pub fn run() {
             set_setting,
             get_database_info,
             validate_database,
-            load_database
+            load_database,
+            mcp_status,
+            mcp_set_enabled,
+            mcp_set_port
         ])
         .run(tauri::generate_context!())
         .expect("error while running tauri application");
@@ -360,6 +420,37 @@ mod tests {
     }
 
     #[test]
+    fn the_generic_mcp_module_stays_free_of_application_and_host_dependencies() {
+        // Match import paths and the host handle type, not bare words, so
+        // comments explaining the boundary stay legal.
+        let forbidden = [
+            "use tauri",
+            "use rusqlite",
+            "use rand",
+            "use chrono",
+            "use crate::projects",
+            "use crate::tasks",
+            "use crate::dto",
+            "AppHandle",
+        ];
+        let files = [
+            ("mcp/mod.rs", include_str!("mcp/mod.rs")),
+            ("mcp/protocol.rs", include_str!("mcp/protocol.rs")),
+            ("mcp/http.rs", include_str!("mcp/http.rs")),
+            ("mcp/runtime.rs", include_str!("mcp/runtime.rs")),
+        ];
+        for (file, source) in files {
+            for token in forbidden {
+                assert!(
+                    !source.contains(token),
+                    "{file} must not contain {token:?}: the mcp/ module is the \
+                     future crate root and only imports std and serde_json"
+                );
+            }
+        }
+    }
+
+    #[test]
     fn a_switch_is_aborted_when_the_bootstrap_config_cannot_be_written() {
         let root = temp_dir("swap-config-failure");
         let first = root.join("first");
@@ -390,5 +481,474 @@ mod tests {
             current_version(&current.conn).unwrap(),
             CURRENT_SCHEMA_VERSION
         );
+    }
+
+    // ---- MCP settings and lifecycle (task 5.3) ----
+
+    /// An `AppState` over a fresh temporary database, with config paths that
+    /// point into the same temp root.
+    fn mcp_test_state(tag: &str) -> AppState {
+        let root = temp_dir(tag);
+        let handle = open_database(&root, &root).unwrap();
+        AppState {
+            db: Mutex::new(DatabaseState {
+                conn: handle.conn,
+                path: handle.path,
+            }),
+            config_paths: ConfigPaths::new(&root.join("config"), &root.join("config-app")),
+        }
+    }
+
+    /// A handler that accepts everything; the lifecycle tests never call it.
+    struct AcceptAll;
+
+    impl crate::mcp::ToolHandler for AcceptAll {
+        fn list_tools(
+            &self,
+            _ctx: &crate::mcp::RequestContext,
+        ) -> Vec<crate::mcp::ToolDefinition> {
+            vec![]
+        }
+
+        fn call_tool(
+            &self,
+            _name: &str,
+            _arguments: &serde_json::Value,
+            _ctx: &crate::mcp::RequestContext,
+        ) -> Result<crate::mcp::ToolOutput, crate::mcp::ToolFailure> {
+            Ok(crate::mcp::ToolOutput {
+                value: serde_json::json!({}),
+            })
+        }
+    }
+
+    fn handler() -> std::sync::Arc<dyn crate::mcp::ToolHandler> {
+        std::sync::Arc::new(AcceptAll)
+    }
+
+    /// A port that is free at this moment: bind, read, drop.
+    fn free_port() -> u16 {
+        let probe = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+        let port = probe.local_addr().unwrap().port();
+        drop(probe);
+        port
+    }
+
+    #[test]
+    fn mcp_defaults_to_disabled_on_the_default_port() {
+        let state = mcp_test_state("mcp-defaults");
+        let runtime = McpRuntime::new();
+
+        let (enabled, port) = mcp_justplan::read_mcp_settings(&state).unwrap();
+        assert!(!enabled);
+        assert_eq!(port, 47821);
+
+        let status = mcp_justplan::mcp_status(&state, &runtime, None).unwrap();
+        assert!(!status.enabled);
+        assert_eq!(status.port, 47821);
+        assert!(!status.running);
+        assert_eq!(status.endpoint, "http://127.0.0.1:47821/mcp");
+        assert_eq!(status.error, None);
+    }
+
+    #[test]
+    fn enabling_and_disabling_persist_the_preference_and_the_listener() {
+        let state = mcp_test_state("mcp-toggle");
+        let runtime = McpRuntime::new();
+        let port = free_port();
+        state
+            .with_conn(|conn| settings::set_setting(conn, "mcp.port", &port.to_string()))
+            .unwrap();
+
+        let status = mcp_justplan::set_mcp_enabled(&state, &runtime, handler(), true).unwrap();
+        assert!(status.enabled);
+        assert!(status.running);
+        assert_eq!(status.port, port);
+        assert_eq!(status.error, None);
+        assert_eq!(
+            state
+                .with_conn(|conn| settings::get_setting(conn, "mcp.enabled"))
+                .unwrap()
+                .as_deref(),
+            Some("1")
+        );
+
+        let status = mcp_justplan::set_mcp_enabled(&state, &runtime, handler(), false).unwrap();
+        assert!(!status.enabled);
+        assert!(!status.running);
+        assert_eq!(
+            state
+                .with_conn(|conn| settings::get_setting(conn, "mcp.enabled"))
+                .unwrap()
+                .as_deref(),
+            Some("0")
+        );
+    }
+
+    #[test]
+    fn a_busy_port_leaves_mcp_disabled_with_an_inline_error() {
+        let state = mcp_test_state("mcp-busy");
+        let runtime = McpRuntime::new();
+        // Hold the port so the synchronous bind must fail.
+        let blocker = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+        let port = blocker.local_addr().unwrap().port();
+        state
+            .with_conn(|conn| settings::set_setting(conn, "mcp.port", &port.to_string()))
+            .unwrap();
+
+        let status = mcp_justplan::set_mcp_enabled(&state, &runtime, handler(), true).unwrap();
+        assert!(!status.enabled);
+        assert!(!status.running);
+        assert!(status.error.is_some());
+        // The preference is switched off so the next launch does not retry.
+        assert_eq!(
+            state
+                .with_conn(|conn| settings::get_setting(conn, "mcp.enabled"))
+                .unwrap()
+                .as_deref(),
+            Some("0")
+        );
+    }
+
+    #[test]
+    fn a_port_change_while_enabled_restarts_the_listener_on_the_new_port() {
+        let state = mcp_test_state("mcp-port-change");
+        let runtime = McpRuntime::new();
+        let first = free_port();
+        let second = free_port();
+        state
+            .with_conn(|conn| settings::set_setting(conn, "mcp.port", &first.to_string()))
+            .unwrap();
+        mcp_justplan::set_mcp_enabled(&state, &runtime, handler(), true).unwrap();
+        assert_eq!(runtime.addr().unwrap().port(), first);
+
+        let status = mcp_justplan::set_mcp_port(&state, &runtime, handler(), second).unwrap();
+        assert!(status.enabled);
+        assert!(status.running);
+        assert_eq!(status.port, second);
+        assert_eq!(status.endpoint, format!("http://127.0.0.1:{second}/mcp"));
+        assert_eq!(runtime.addr().unwrap().port(), second);
+        // The old port is free again.
+        let rebound = std::net::TcpListener::bind(("127.0.0.1", first));
+        assert!(rebound.is_ok());
+
+        runtime.stop();
+    }
+
+    #[test]
+    fn a_port_change_while_disabled_only_persists_the_value() {
+        let state = mcp_test_state("mcp-port-disabled");
+        let runtime = McpRuntime::new();
+        let port = free_port();
+
+        let status = mcp_justplan::set_mcp_port(&state, &runtime, handler(), port).unwrap();
+        assert!(!status.enabled);
+        assert!(!status.running);
+        assert_eq!(status.port, port);
+        assert!(!runtime.is_running());
+        // A port below the registered range is refused.
+        assert!(mcp_justplan::set_mcp_port(&state, &runtime, handler(), 80).is_err());
+    }
+
+    // ---- End-to-end agent session over HTTP (task 7.1) ----
+
+    /// A handler over a temporary database that records every reported
+    /// change; it stands in for the Tauri adapter without an `AppHandle`.
+    struct RecordingHandler {
+        conn: Mutex<rusqlite::Connection>,
+        changes: Mutex<Vec<crate::mcp_tools::Change>>,
+    }
+
+    impl crate::mcp::ToolHandler for RecordingHandler {
+        fn list_tools(
+            &self,
+            _ctx: &crate::mcp::RequestContext,
+        ) -> Vec<crate::mcp::ToolDefinition> {
+            crate::mcp_tools::catalog()
+        }
+
+        fn call_tool(
+            &self,
+            name: &str,
+            arguments: &serde_json::Value,
+            _ctx: &crate::mcp::RequestContext,
+        ) -> Result<crate::mcp::ToolOutput, crate::mcp::ToolFailure> {
+            let conn = self
+                .conn
+                .lock()
+                .map_err(|e| crate::mcp::ToolFailure {
+                    message: e.to_string(),
+                })?;
+            let (value, change) = crate::mcp_tools::dispatch(&conn, name, arguments)
+                .map_err(|message| crate::mcp::ToolFailure { message })?;
+            drop(conn);
+            if let Some(change) = change {
+                self.changes.lock().unwrap().push(change);
+            }
+            Ok(crate::mcp::ToolOutput { value })
+        }
+    }
+
+    /// The per-request `_meta` the 2026-07-28 wire format carries inside
+    /// `params` (this is where real clients such as the OpenCode SDK put it).
+    fn mcp_meta() -> serde_json::Value {
+        serde_json::json!({
+            "io.modelcontextprotocol/protocolVersion": "2026-07-28",
+            "io.modelcontextprotocol/clientCapabilities": {},
+        })
+    }
+
+    /// One MCP request over a real socket with an explicit `params` object;
+    /// returns the status line and the parsed JSON body.
+    fn mcp_params_round_trip(
+        addr: std::net::SocketAddr,
+        method: &str,
+        params: serde_json::Value,
+        method_header_override: Option<&str>,
+    ) -> (String, serde_json::Value) {
+        let body = serde_json::json!({
+            "jsonrpc": "2.0",
+            "id": 1,
+            "method": method,
+            "params": params,
+        });
+        let raw_body = serde_json::to_string(&body).unwrap();
+        let mut raw = format!(
+            "POST /mcp HTTP/1.1\r\nHost: 127.0.0.1\r\nContent-Length: {}\r\n\
+             MCP-Protocol-Version: 2026-07-28\r\nMcp-Method: {}\r\n",
+            raw_body.len(),
+            method_header_override.unwrap_or(method),
+        );
+        if let Some(name) = params["name"].as_str() {
+            raw.push_str(&format!("Mcp-Name: {name}\r\n"));
+        }
+        raw.push_str(&format!("\r\n{raw_body}"));
+
+        use std::io::{Read, Write};
+        let mut stream = std::net::TcpStream::connect(addr).unwrap();
+        stream.write_all(raw.as_bytes()).unwrap();
+        let mut response = String::new();
+        stream.read_to_string(&mut response).unwrap();
+        let (head, payload) = response.split_once("\r\n\r\n").unwrap();
+        (
+            head.lines().next().unwrap().to_string(),
+            serde_json::from_str(payload).unwrap(),
+        )
+    }
+
+    /// One MCP request over a real socket; returns the status line and the
+    /// parsed JSON body. `method_header_override` desynchronizes the
+    /// `Mcp-Method` header from the request method.
+    fn mcp_round_trip(
+        addr: std::net::SocketAddr,
+        method: &str,
+        tool: Option<(&str, serde_json::Value)>,
+        method_header_override: Option<&str>,
+    ) -> (String, serde_json::Value) {
+        let params = match &tool {
+            Some((name, arguments)) => serde_json::json!({
+                "name": name,
+                "arguments": arguments,
+                "_meta": mcp_meta(),
+            }),
+            None => serde_json::json!({ "_meta": mcp_meta() }),
+        };
+        mcp_params_round_trip(addr, method, params, method_header_override)
+    }
+
+    #[test]
+    fn a_full_agent_session_runs_over_http_against_a_temporary_database() {
+        let root = temp_dir("mcp-integration");
+        let handle = open_database(&root, &root).unwrap();
+        let handler = std::sync::Arc::new(RecordingHandler {
+            conn: Mutex::new(handle.conn),
+            changes: Mutex::new(vec![]),
+        });
+        let runtime = McpRuntime::new();
+        let addr = runtime
+            .start(
+                &crate::mcp::ServerConfig {
+                    port: 0,
+                    server_name: "justplan-test".to_string(),
+                    server_version: "0.0.0".to_string(),
+                    instructions: Some(crate::mcp_justplan::INSTRUCTIONS.to_string()),
+                },
+                handler.clone(),
+            )
+            .expect("the ephemeral bind must succeed");
+
+        // server/discover announces the revision and the identity.
+        let (status, body) = mcp_round_trip(addr, "server/discover", None, None);
+        assert!(status.starts_with("HTTP/1.1 200"), "{status}");
+        let result = &body["result"];
+        assert_eq!(result["resultType"], serde_json::json!("complete"));
+        assert_eq!(result["supportedVersions"][0], serde_json::json!("2026-07-28"));
+        // Identity is `_meta`-only; no top-level `serverInfo` field.
+        assert!(result.get("serverInfo").is_none());
+        assert_eq!(
+            result["_meta"]["io.modelcontextprotocol/serverInfo"]["name"],
+            serde_json::json!("justplan-test")
+        );
+        // The guidance the model reads: terse, and naming the application.
+        let instructions = result["instructions"].as_str().unwrap();
+        assert!(
+            instructions.split_whitespace().count() <= 60,
+            "the instructions run to {} words",
+            instructions.split_whitespace().count()
+        );
+        assert!(instructions.contains("JustPlan"));
+
+        // tools/list reports the eight-tool catalog in its stable order.
+        let (status, body) = mcp_round_trip(addr, "tools/list", None, None);
+        assert!(status.starts_with("HTTP/1.1 200"), "{status}");
+        let tools = body["result"]["tools"].as_array().unwrap();
+        assert_eq!(tools.len(), 8);
+        assert_eq!(tools[0]["name"], serde_json::json!("project_list"));
+        assert_eq!(tools[7]["name"], serde_json::json!("task_delete"));
+        for tool in tools {
+            let name = tool["name"].as_str().unwrap();
+            assert!(
+                tool["title"].as_str().is_some_and(|title| !title.is_empty()),
+                "{name} has no title"
+            );
+            assert_eq!(
+                tool["outputSchema"]["type"],
+                serde_json::json!("object"),
+                "{name} declares no output schema"
+            );
+            let annotations = &tool["annotations"];
+            assert_eq!(
+                annotations["openWorldHint"],
+                serde_json::json!(false),
+                "{name} is not closed-world"
+            );
+            assert_eq!(
+                annotations["readOnlyHint"].as_bool().unwrap(),
+                name.ends_with("_list"),
+                "{name} read-only hint"
+            );
+            assert_eq!(
+                annotations["destructiveHint"].as_bool().unwrap_or(false),
+                name.ends_with("_delete"),
+                "{name} destructive hint"
+            );
+        }
+
+        // A pagination cursor is refused: the catalog never paginates.
+        for cursor in [serde_json::json!("page-2"), serde_json::Value::Null] {
+            let (status, body) = mcp_params_round_trip(
+                addr,
+                "tools/list",
+                serde_json::json!({ "cursor": cursor, "_meta": mcp_meta() }),
+                None,
+            );
+            assert!(status.starts_with("HTTP/1.1 400"), "{status}");
+            assert_eq!(body["error"]["code"], serde_json::json!(-32602));
+        }
+
+        // project_create
+        let (status, body) = mcp_round_trip(
+            addr,
+            "tools/call",
+            Some((
+                "project_create",
+                serde_json::json!({ "name": "Integration" }),
+            )),
+            None,
+        );
+        assert!(status.starts_with("HTTP/1.1 200"), "{status}");
+        assert_eq!(body["result"]["isError"], serde_json::json!(false));
+        let project_id = body["result"]["structuredContent"]["id"]
+            .as_i64()
+            .unwrap();
+        assert_eq!(body["result"]["structuredContent"]["hasImage"], serde_json::json!(false));
+
+        // task_create into To-Do
+        let (status, body) = mcp_round_trip(
+            addr,
+            "tools/call",
+            Some((
+                "task_create",
+                serde_json::json!({
+                    "project_id": project_id,
+                    "status": "todo",
+                    "title": "Session task",
+                    "description": "End to end",
+                }),
+            )),
+            None,
+        );
+        assert!(status.starts_with("HTTP/1.1 200"), "{status}");
+        let task_id = body["result"]["structuredContent"]["id"].as_i64().unwrap();
+        assert_eq!(body["result"]["structuredContent"]["status"], serde_json::json!("todo"));
+
+        // task_move into Backlog
+        let (status, body) = mcp_round_trip(
+            addr,
+            "tools/call",
+            Some((
+                "task_move",
+                serde_json::json!({ "task_id": task_id, "status": "backlog", "index": 0 }),
+            )),
+            None,
+        );
+        assert!(status.starts_with("HTTP/1.1 200"), "{status}");
+        assert_eq!(body["result"]["structuredContent"]["status"], serde_json::json!("backlog"));
+
+        // task_list shows the board: the task sits in Backlog, To-Do is empty.
+        let (status, body) = mcp_round_trip(
+            addr,
+            "tools/call",
+            Some(("task_list", serde_json::json!({ "project_id": project_id }))),
+            None,
+        );
+        assert!(status.starts_with("HTTP/1.1 200"), "{status}");
+        let board = &body["result"]["structuredContent"];
+        assert_eq!(board["backlog"].as_array().unwrap().len(), 1);
+        assert_eq!(board["todo"].as_array().unwrap().len(), 0);
+
+        // task_delete
+        let (status, body) = mcp_round_trip(
+            addr,
+            "tools/call",
+            Some(("task_delete", serde_json::json!({ "id": task_id }))),
+            None,
+        );
+        assert!(status.starts_with("HTTP/1.1 200"), "{status}");
+        assert_eq!(body["result"]["structuredContent"]["deleted"], serde_json::json!(true));
+
+        // project_delete cascades
+        let (status, body) = mcp_round_trip(
+            addr,
+            "tools/call",
+            Some(("project_delete", serde_json::json!({ "id": project_id }))),
+            None,
+        );
+        assert!(status.starts_with("HTTP/1.1 200"), "{status}");
+        assert_eq!(body["result"]["structuredContent"]["deleted"], serde_json::json!(true));
+
+        // A desynchronized Mcp-Method header is refused before routing.
+        let (status, body) = mcp_round_trip(addr, "tools/list", None, Some("tools/call"));
+        assert!(status.starts_with("HTTP/1.1 400"), "{status}");
+        assert_eq!(body["error"]["code"], serde_json::json!(-32020));
+
+        // Exactly one change per mutation, in order; reads stay silent.
+        let changes = handler.changes.lock().unwrap();
+        let recorded: Vec<(&str, i64)> = changes
+            .iter()
+            .map(|c| (c.kind.as_str(), c.project_id))
+            .collect();
+        assert_eq!(
+            recorded,
+            vec![
+                ("project", project_id),
+                ("task", project_id),
+                ("task-move", project_id),
+                ("task", project_id),
+                ("project", project_id),
+            ]
+        );
+
+        runtime.stop();
     }
 }

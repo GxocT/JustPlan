@@ -1,8 +1,11 @@
 import { invoke } from "@tauri-apps/api/core";
+import { listen } from "@tauri-apps/api/event";
 import { downscaleImage, pickImageFile } from "./image";
 import type {
   BoardDto,
   DatabaseInfoDto,
+  McpChangedEvent,
+  McpStatusDto,
   ProjectDto,
   TaskDto,
   TaskStatus,
@@ -110,6 +113,18 @@ export const api = {
     hasTauriIpc
       ? invoke<DatabaseInfoDto>("load_database", { path })
       : (mock(m => m.loadDatabase(path)) as Promise<DatabaseInfoDto>),
+  mcpStatus: () =>
+    hasTauriIpc
+      ? invoke<McpStatusDto>("mcp_status")
+      : (mock(m => m.mcpStatus()) as Promise<McpStatusDto>),
+  setMcpEnabled: (enabled: boolean) =>
+    hasTauriIpc
+      ? invoke<McpStatusDto>("mcp_set_enabled", { enabled })
+      : (mock(m => m.setMcpEnabled(enabled)) as Promise<McpStatusDto>),
+  setMcpPort: (port: number) =>
+    hasTauriIpc
+      ? invoke<McpStatusDto>("mcp_set_port", { port })
+      : (mock(m => m.setMcpPort(port)) as Promise<McpStatusDto>),
   // Native file picker under Tauri: any file name is allowed, only the file
   // content decides whether it is a JustPlan database. The harness has no
   // filesystem, so it prompts for a simulated path instead.
@@ -131,3 +146,22 @@ export const api = {
     return typeof selected === "string" ? selected : null;
   },
 };
+
+// Subscribes to agent-driven changes and returns the unsubscribe function.
+// The browser harness has no agent, so the subscription is inert there.
+export function onMcpChanged(handler: (event: McpChangedEvent) => void): () => void {
+  if (!hasTauriIpc) return () => {};
+  let cancelled = false;
+  let unlisten: (() => void) | undefined;
+  void listen<McpChangedEvent>("mcp:changed", (event) => handler(event.payload)).then(
+    (fn) => {
+      // The subscription may resolve after an immediate unmount.
+      if (cancelled) fn();
+      else unlisten = fn;
+    },
+  );
+  return () => {
+    cancelled = true;
+    unlisten?.();
+  };
+}

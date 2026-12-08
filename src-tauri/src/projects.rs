@@ -214,6 +214,12 @@ pub fn update_project(
     project_row(conn, id)
 }
 
+/// Reads a single project row; used by callers that must confirm existence
+/// before acting (the MCP delete tool pre-checks instead of deleting blindly).
+pub fn get_project(conn: &Connection, id: i64) -> Result<ProjectDto, String> {
+    project_row(conn, id)
+}
+
 pub fn list_projects(conn: &Connection) -> Result<Vec<ProjectDto>, String> {
     let mut stmt = conn
         .prepare("SELECT id, name, color_index, icon_image FROM projects ORDER BY id")

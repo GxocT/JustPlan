@@ -1,7 +1,8 @@
 # JustPlan
 
 A personal, fully offline planner: a kanban board per project plus a week strip that
-surfaces every To-Do task. Single-user, no accounts, no network.
+surfaces every To-Do task. Single-user, no accounts, no outgoing connections — the
+optional MCP server listens on loopback only.
 
 ## ✨ Features
 
@@ -23,6 +24,8 @@ surfaces every To-Do task. Single-user, no accounts, no network.
   your choice
 - 🌍 English and Russian — the gear opens Settings, where the language applies immediately
   and is remembered; the week strip and every screen follow the chosen language
+- 🤖 Optional MCP v2 server on loopback — local agents can manage projects and tasks
+  while the app is open; the open board follows their changes live
 
 ## 📁 Data
 
@@ -39,6 +42,34 @@ The chosen file is stored as `databasePath` in `planner.config.json` next to the
 executable. If that location is not writable, the config falls back to the OS app-data
 directory; a missing, corrupt or unreachable configured file simply means the portable
 default is used.
+
+## 🤖 Agent access (MCP)
+
+JustPlan can serve an MCP (Model Context Protocol, revision `2026-07-28`) endpoint for
+local agents. It is disabled by default. Enable it in **Settings → Agent**, pick a port
+(1024–65535, default `47821`) and flip the switch; the endpoint is
+
+```
+http://127.0.0.1:<port>/mcp
+```
+
+The server binds to loopback only and validates the `Origin` header, so it is never
+reachable from other machines — but any local process can call it without authentication.
+Point an MCP client at the endpoint and it gets eight tools:
+
+| Tool | What it does |
+| --- | --- |
+| `project_list` | Lists all projects |
+| `project_create` | Creates a project |
+| `project_delete` | Deletes a project and its tasks |
+| `project_set_avatar` | Sets a project avatar from an image data URL or a local file path |
+| `task_list` | Lists one project's tasks by column |
+| `task_create` | Creates a task in a column |
+| `task_move` | Moves a task to a column at an index |
+| `task_delete` | Deletes a task |
+
+Every mutation the agent makes shows up in the open app immediately — the rail, board
+and week strip refresh without a restart.
 
 ## 🔧 Building
 

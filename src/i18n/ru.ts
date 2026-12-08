@@ -60,4 +60,14 @@ export const ru: Catalog = {
     "Загрузка открывает существующий файл базы JustPlan. Имя файла может быть любым. Текущие данные не изменятся до нажатия «Загрузить».",
   "settings.general.loadFailed":
     "Не удалось загрузить базу данных. Текущая база остаётся активной.",
+  "settings.section.mcp": "Агент",
+  "settings.mcp.title": "Доступ для агентов (MCP)",
+  "settings.mcp.hint":
+    "Эндпоинт MCP v2 для локальных агентов. Сервер слушает только этот компьютер и недоступен с других машин.",
+  "settings.mcp.enable": "Включить MCP-сервер",
+  "settings.mcp.port": "Порт",
+  "settings.mcp.portHint": "Свободный порт от 1024 до 65535.",
+  "settings.mcp.portInvalid": "Введите целое число от 1024 до 65535.",
+  "settings.mcp.endpoint": "Эндпоинт",
+  "settings.mcp.changeFailed": "Не удалось сохранить изменение. Попробуйте снова.",
 };

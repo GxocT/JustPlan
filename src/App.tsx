@@ -1,5 +1,5 @@
 import { useCallback, useEffect, useRef, useState } from "react";
-import { api, SETTINGS_KEYS } from "./api";
+import { api, onMcpChanged, SETTINGS_KEYS } from "./api";
 import { Board } from "./components/Board";
 import { NameDialog } from "./components/Dialogs";
 import { ProjectSettingsDialog } from "./components/ProjectSettingsDialog";
@@ -164,6 +164,27 @@ export default function App() {
     if (activeProjectId === null) return;
     void api.getBoard(activeProjectId).then(setBoard);
   }, [activeProjectId]);
+
+  // An agent mutated data: the event only invalidates, everything is re-read
+  // from the backend. A deleted active project falls back like deleteProject.
+  const handleMcpChanged = useCallback(() => {
+    void (async () => {
+      const list = await api.listProjects();
+      setProjects(list);
+      if (activeProjectId === null || !list.some((p) => p.id === activeProjectId)) {
+        const fallback = list[0]?.id ?? null;
+        setActiveProjectId(fallback);
+        void api.setSetting(
+          SETTINGS_KEYS.lastActiveProject,
+          fallback === null ? "" : String(fallback),
+        );
+      }
+      setDataEpoch((epoch) => epoch + 1);
+      refreshWeek();
+    })();
+  }, [activeProjectId, refreshWeek]);
+
+  useEffect(() => onMcpChanged(handleMcpChanged), [handleMcpChanged]);
 
   async function toggleTheme() {
     const next: Theme = theme === "dark" ? "light" : "dark";
