@@ -14,7 +14,7 @@ use crate::dto::McpStatusDto;
 use crate::mcp::{
     McpRuntime, RequestContext, ToolDefinition, ToolFailure, ToolHandler, ToolOutput,
 };
-use crate::{AppState, mcp_tools, settings};
+use crate::{AppState, mcp_tools, settings, tasks};
 
 /// Event name the frontend listens on; the payload invalidates caches, it
 /// never mutates frontend state directly.
@@ -35,8 +35,14 @@ impl JustPlanHandler {
 }
 
 impl ToolHandler for JustPlanHandler {
-    fn list_tools(&self, _ctx: &RequestContext) -> Vec<ToolDefinition> {
-        mcp_tools::catalog()
+    fn list_tools(&self, _ctx: &RequestContext) -> Result<Vec<ToolDefinition>, ToolFailure> {
+        let state = self.app.state::<AppState>();
+        // The catalog is rebuilt per request: a database switch or a status
+        // change is picked up by the next `tools/list`, and a failed status
+        // read surfaces as a protocol error instead of a degraded catalog.
+        state
+            .with_conn(|conn| Ok(mcp_tools::catalog(&tasks::list_statuses(conn)?)))
+            .map_err(|message| ToolFailure { message })
     }
 
     fn call_tool(

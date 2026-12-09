@@ -195,15 +195,15 @@ mod tests {
     struct Echo;
 
     impl ToolHandler for Echo {
-        fn list_tools(&self, _ctx: &RequestContext) -> Vec<ToolDefinition> {
-            vec![ToolDefinition {
+        fn list_tools(&self, _ctx: &RequestContext) -> Result<Vec<ToolDefinition>, ToolFailure> {
+            Ok(vec![ToolDefinition {
                 name: "echo".to_string(),
                 description: "Echoes its arguments".to_string(),
                 input_schema: json!({ "type": "object" }),
                 title: None,
                 output_schema: None,
                 annotations: None,
-            }]
+            }])
         }
 
         fn call_tool(
@@ -235,17 +235,17 @@ mod tests {
     }
 
     impl ToolHandler for SlowCounting {
-        fn list_tools(&self, _ctx: &RequestContext) -> Vec<ToolDefinition> {
+        fn list_tools(&self, _ctx: &RequestContext) -> Result<Vec<ToolDefinition>, ToolFailure> {
             std::thread::sleep(std::time::Duration::from_millis(200));
             self.calls.fetch_add(1, Ordering::Release);
-            vec![ToolDefinition {
+            Ok(vec![ToolDefinition {
                 name: "echo".to_string(),
                 description: "Echoes its arguments".to_string(),
                 input_schema: json!({ "type": "object" }),
                 title: None,
                 output_schema: None,
                 annotations: None,
-            }]
+            }])
         }
 
         fn call_tool(

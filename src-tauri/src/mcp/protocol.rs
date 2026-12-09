@@ -27,6 +27,9 @@ const PARSE_ERROR: i64 = -32700;
 const INVALID_REQUEST: i64 = -32600;
 const METHOD_NOT_FOUND: i64 = -32601;
 const INVALID_PARAMS: i64 = -32602;
+/// Internal server error: the tool catalog could not be built. Reported
+/// instead of a partial, empty or degraded tool list.
+const INTERNAL_ERROR: i64 = -32603;
 /// Mirrored-header validation failure (protocol version, method, tool name).
 const HEADER_MISMATCH: i64 = -32020;
 /// Protocol revision not supported.
@@ -317,7 +320,7 @@ pub(crate) fn handle_request(
                     None,
                 );
             }
-            rpc_result(id, tools_list_result(handler, config, &ctx))
+            tools_list_result(handler, config, &ctx, id)
         }
         "tools/call" => call_tool(handler, config, &ctx, id, body.get("params")),
         _ => rpc_error(
@@ -399,11 +402,19 @@ fn tools_list_result(
     handler: &dyn ToolHandler,
     config: &ServerConfig,
     ctx: &RequestContext,
-) -> Value {
+    id: Value,
+) -> (u16, Value) {
     // The catalog order is whatever the handler returns, unchanged: stable
-    // for a given build and identical across calls.
-    let tools: Vec<Value> = handler
-        .list_tools(ctx)
+    // for a given build and identical across calls. A catalog that cannot be
+    // built is a protocol error: no partial, empty or degraded tool list is
+    // ever answered.
+    let tools = match handler.list_tools(ctx) {
+        Ok(tools) => tools,
+        Err(failure) => {
+            return rpc_error(500, id, INTERNAL_ERROR, &failure.message, None);
+        }
+    };
+    let tools: Vec<Value> = tools
         .into_iter()
         .map(|tool| {
             let mut entry = Map::new();
@@ -422,13 +433,16 @@ fn tools_list_result(
             Value::Object(entry)
         })
         .collect();
-    json!({
-        "resultType": "complete",
-        "ttlMs": CACHE_TTL_MS,
-        "cacheScope": CACHE_SCOPE,
-        "tools": tools,
-        "_meta": server_info_meta(config),
-    })
+    rpc_result(
+        id,
+        json!({
+            "resultType": "complete",
+            "ttlMs": CACHE_TTL_MS,
+            "cacheScope": CACHE_SCOPE,
+            "tools": tools,
+            "_meta": server_info_meta(config),
+        }),
+    )
 }
 
 fn call_tool(
@@ -455,8 +469,15 @@ fn call_tool(
         .and_then(Value::as_str)
         .unwrap_or_default();
     // Unknown tool: a protocol error, not a tool failure. The catalog scan
-    // lives here so an adapter cannot forget it.
-    if !handler.list_tools(ctx).iter().any(|tool| tool.name == name) {
+    // lives here so an adapter cannot forget it; a catalog that cannot be
+    // built fails the same way `tools/list` fails, never a degraded scan.
+    let tools = match handler.list_tools(ctx) {
+        Ok(tools) => tools,
+        Err(failure) => {
+            return rpc_error(500, id, INTERNAL_ERROR, &failure.message, None);
+        }
+    };
+    if !tools.iter().any(|tool| tool.name == name) {
         return rpc_error(
             400,
             id,
@@ -511,6 +532,9 @@ mod tests {
         /// When set, the named tool fails with this message instead of
         /// succeeding.
         failure_for: Option<(&'static str, &'static str)>,
+        /// When set, building the catalog fails with this message: the
+        /// protocol layer must answer a JSON-RPC error, never a tool list.
+        catalog_failure: Option<&'static str>,
     }
 
     impl FakeHandler {
@@ -535,6 +559,7 @@ mod tests {
                     },
                 ],
                 failure_for: None,
+                catalog_failure: None,
             }
         }
 
@@ -542,11 +567,21 @@ mod tests {
             self.failure_for = Some((tool, message));
             self
         }
+
+        fn failing_catalog(mut self, message: &'static str) -> Self {
+            self.catalog_failure = Some(message);
+            self
+        }
     }
 
     impl ToolHandler for FakeHandler {
-        fn list_tools(&self, _ctx: &RequestContext) -> Vec<ToolDefinition> {
-            self.tools.clone()
+        fn list_tools(&self, _ctx: &RequestContext) -> Result<Vec<ToolDefinition>, ToolFailure> {
+            match self.catalog_failure {
+                Some(message) => Err(ToolFailure {
+                    message: message.to_string(),
+                }),
+                None => Ok(self.tools.clone()),
+            }
         }
 
         fn call_tool(
@@ -1006,6 +1041,36 @@ mod tests {
         assert_eq!(first["result"]["resultType"], json!("complete"));
         assert!(first["result"]["ttlMs"].as_u64().unwrap() > 0);
         assert_eq!(first["result"]["cacheScope"], json!("public"));
+    }
+
+    #[test]
+    fn a_catalog_build_failure_is_a_protocol_error_without_a_tool_array() {
+        let handler = FakeHandler::new().failing_catalog("status rows are unreadable");
+        // `tools/list`: the error names the failure and carries no tools.
+        let (status, body) = call(
+            &handler,
+            &body_for("tools/list", json!(1)),
+            &headers("tools/list", None),
+        );
+        assert_eq!(status, 500);
+        assert_eq!(error_code(&body), INTERNAL_ERROR);
+        assert_eq!(body["id"], json!(1));
+        assert!(body.get("result").is_none());
+        assert_eq!(
+            body["error"]["message"],
+            json!("status rows are unreadable")
+        );
+        // The pre-call catalog scan hits the same wall: no degraded answer.
+        let mut body = body_for("tools/call", json!(2));
+        body["params"] = json!({ "name": "project_list", "arguments": {} });
+        let (status, body) = call(
+            &handler,
+            &body,
+            &headers("tools/call", Some("project_list")),
+        );
+        assert_eq!(status, 500);
+        assert_eq!(error_code(&body), INTERNAL_ERROR);
+        assert!(body.get("result").is_none());
     }
 
     /// A handler whose first tool carries all three optional catalog fields.
