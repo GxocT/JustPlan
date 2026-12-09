@@ -71,7 +71,8 @@ impl ToolHandler for JustPlanHandler {
 /// prompt, and the catalog already carries the rest.
 pub(crate) const INSTRUCTIONS: &str = "JustPlan is the user's personal offline Kanban \
     planner. Use these tools whenever a request concerns their projects, board, tasks \
-    or backlog, even when JustPlan is not named. Resolve ids with project_list or \
+    or backlog, even when JustPlan is not named. Never read planner.db directly; \
+    every read and write goes through these tools. Resolve ids with project_list or \
     task_list before mutating; ids are plain handles and the server keeps no session.";
 
 /// Builds the listener configuration for a port: the identity the server
@@ -195,7 +196,7 @@ mod tests {
     fn the_instructions_stay_short_and_name_the_domain() {
         let words = INSTRUCTIONS.split_whitespace().count();
         assert!(words <= 60, "the instructions run to {words} words");
-        for needle in ["JustPlan", "project_list", "task_list"] {
+        for needle in ["JustPlan", "project_list", "task_list", "planner.db"] {
             assert!(
                 INSTRUCTIONS.contains(needle),
                 "the instructions never mention {needle}"

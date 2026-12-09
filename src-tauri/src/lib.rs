@@ -861,7 +861,10 @@ mod tests {
         let project_id = body["result"]["structuredContent"]["id"]
             .as_i64()
             .unwrap();
-        assert_eq!(body["result"]["structuredContent"]["hasImage"], serde_json::json!(false));
+        assert_eq!(
+            body["result"]["structuredContent"]["has_image"],
+            serde_json::json!(false)
+        );
 
         // task_create into To-Do
         let (status, body) = mcp_round_trip(

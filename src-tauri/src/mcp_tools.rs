@@ -12,7 +12,7 @@ use std::path::Path;
 use rusqlite::Connection;
 use serde_json::{json, Map, Value};
 
-use crate::dto::ProjectDto;
+use crate::dto::{ProjectDto, TaskDto};
 use crate::mcp::ToolDefinition;
 use crate::{projects, tasks};
 
@@ -44,7 +44,7 @@ pub(crate) struct Change {
 
 /// The eight-tool catalog, in the order `tools/list` reports it. The order
 /// is stable for a given build; the argument schemas describe the snake_case
-/// inputs and the output schemas the camelCase payloads `dispatch` returns.
+/// inputs and the output schemas the snake_case payloads `dispatch` returns.
 pub(crate) fn catalog() -> Vec<ToolDefinition> {
     let statuses = serde_json::to_value(tasks::STATUSES).unwrap();
     let task = task_output_schema(&statuses);
@@ -52,7 +52,7 @@ pub(crate) fn catalog() -> Vec<ToolDefinition> {
         ToolDefinition {
             name: "project_list".to_string(),
             description: "Lists all JustPlan projects with their id, name, two-letter \
-                chip label, palette color index and hasImage flag. Call this first to \
+                chip label, palette color index and has_image flag. Call this first to \
                 resolve a project id."
                 .to_string(),
             input_schema: json!({
@@ -128,9 +128,9 @@ pub(crate) fn catalog() -> Vec<ToolDefinition> {
         },
         ToolDefinition {
             name: "task_list".to_string(),
-            description: "Lists every task of one JustPlan project, grouped by the four \
-                board columns in board order. Call this before moving or deleting a task \
-                to resolve a task id."
+            description: "Lists every task of one JustPlan project as an object keyed by \
+                the task status values in board order. Call this before moving or \
+                deleting a task to resolve a task id."
                 .to_string(),
             input_schema: json!({
                 "type": "object",
@@ -141,7 +141,7 @@ pub(crate) fn catalog() -> Vec<ToolDefinition> {
                 "additionalProperties": false,
             }),
             title: Some("List JustPlan tasks".to_string()),
-            output_schema: Some(board_output_schema(&task)),
+            output_schema: Some(board_output_schema(&statuses, &task)),
             annotations: Some(read_annotations()),
         },
         ToolDefinition {
@@ -233,7 +233,8 @@ fn delete_annotations() -> Value {
 }
 
 /// JSON Schema 2020-12 for the project wire shape every project tool returns:
-/// the chip label and the `hasImage` flag, never the image data itself.
+/// the chip label and the `has_image` flag, database-aligned field names,
+/// never the image data itself.
 fn project_output_schema() -> Value {
     json!({
         "type": "object",
@@ -241,10 +242,10 @@ fn project_output_schema() -> Value {
             "id": { "type": "integer" },
             "name": { "type": "string" },
             "label": { "type": "string" },
-            "colorIndex": { "type": "integer" },
-            "hasImage": { "type": "boolean" },
+            "color_index": { "type": "integer" },
+            "has_image": { "type": "boolean" },
         },
-        "required": ["id", "name", "label", "colorIndex", "hasImage"],
+        "required": ["id", "name", "label", "color_index", "has_image"],
         "additionalProperties": false,
     })
 }
@@ -256,31 +257,26 @@ fn task_output_schema(statuses: &Value) -> Value {
         "type": "object",
         "properties": {
             "id": { "type": "integer" },
-            "projectId": { "type": "integer" },
+            "project_id": { "type": "integer" },
             "title": { "type": "string" },
             "description": { "type": ["string", "null"] },
             "status": { "type": "string", "enum": statuses },
             "position": { "type": "integer" },
         },
-        "required": ["id", "projectId", "title", "description", "status", "position"],
+        "required": ["id", "project_id", "title", "description", "status", "position"],
         "additionalProperties": false,
     })
 }
 
-/// JSON Schema 2020-12 for the board payload: the four columns in their
-/// board order, each an array of task DTOs.
-fn board_output_schema(task: &Value) -> Value {
-    let column = || json!({ "type": "array", "items": task });
+/// JSON Schema 2020-12 for the board payload: an object keyed by the status
+/// values themselves, each holding that column's task array. The status list
+/// is the only source of the key names.
+fn board_output_schema(statuses: &Value, task: &Value) -> Value {
     json!({
         "type": "object",
-        "properties": {
-            "backlog": column(),
-            "todo": column(),
-            "inProgress": column(),
-            "done": column(),
-        },
-        "required": ["backlog", "todo", "inProgress", "done"],
-        "additionalProperties": false,
+        "propertyNames": { "enum": statuses },
+        "additionalProperties": { "type": "array", "items": task },
+        "required": statuses,
     })
 }
 
@@ -303,9 +299,9 @@ fn avatar_output_schema() -> Value {
         "type": "object",
         "properties": {
             "id": { "type": "integer" },
-            "hasImage": { "type": "boolean" },
+            "has_image": { "type": "boolean" },
         },
-        "required": ["id", "hasImage"],
+        "required": ["id", "has_image"],
         "additionalProperties": false,
     })
 }
@@ -335,15 +331,28 @@ pub(crate) fn dispatch(
     }
 }
 
-/// The wire shape of a project: the chip label and the `hasImage` flag,
-/// never the image data itself.
+/// The wire shape of a project: the chip label and the `has_image` flag,
+/// database-aligned field names, never the image data itself.
 fn project_json(project: &ProjectDto) -> Value {
     json!({
         "id": project.id,
         "name": project.name,
         "label": project.label,
-        "colorIndex": project.color_index,
-        "hasImage": project.icon_image.is_some(),
+        "color_index": project.color_index,
+        "has_image": project.icon_image.is_some(),
+    })
+}
+
+/// The wire shape of a task: database column names verbatim, so the payload
+/// keys read the same as the arguments and the status values.
+fn task_json(task: &TaskDto) -> Value {
+    json!({
+        "id": task.id,
+        "project_id": task.project_id,
+        "title": task.title,
+        "description": task.description,
+        "status": task.status,
+        "position": task.position,
     })
 }
 
@@ -420,7 +429,7 @@ fn project_set_avatar(
     };
     projects::update_project(conn, id, &current.name, current.color_index, Some(&data_url))?;
     Ok((
-        json!({ "id": id, "hasImage": true }),
+        json!({ "id": id, "has_image": true }),
         Some(Change {
             kind: ChangeKind::Project,
             project_id: id,
@@ -434,9 +443,16 @@ fn task_list(
 ) -> Result<(Value, Option<Change>), String> {
     let project_id = arg_id(args, "project_id")?;
     projects::get_project(conn, project_id)?;
-    let board = serde_json::to_value(tasks::get_board(conn, project_id)?)
-        .map_err(|e| e.to_string())?;
-    Ok((board, None))
+    // Status-keyed board: the keys are the status values themselves, so the
+    // payload never carries a column name that is not a status.
+    let board: Map<String, Value> = tasks::board_columns(conn, project_id)?
+        .into_iter()
+        .map(|(status, tasks)| {
+            let entries: Vec<Value> = tasks.iter().map(task_json).collect();
+            (status.to_string(), Value::Array(entries))
+        })
+        .collect();
+    Ok((Value::Object(board), None))
 }
 
 fn task_create(
@@ -449,7 +465,7 @@ fn task_create(
     let description = arg_str(args, "description")?;
     let created = tasks::add_task(conn, project_id, status, title, description)?;
     Ok((
-        serde_json::to_value(&created).map_err(|e| e.to_string())?,
+        task_json(&created),
         Some(Change {
             kind: ChangeKind::Task,
             project_id: created.project_id,
@@ -466,7 +482,7 @@ fn task_move(
     let index = arg_id(args, "index")?;
     let moved = tasks::move_task(conn, task_id, status, index)?;
     Ok((
-        serde_json::to_value(&moved).map_err(|e| e.to_string())?,
+        task_json(&moved),
         Some(Change {
             kind: ChangeKind::TaskMove,
             project_id: moved.project_id,
@@ -579,12 +595,11 @@ mod tests {
                 panic!("{} declares no output schema", tool.name)
             });
             assert_eq!(output["type"], json!("object"), "{} output schema", tool.name);
-            assert_eq!(
-                output["additionalProperties"],
-                json!(false),
-                "{} output schema",
-                tool.name
-            );
+            // Every schema is closed: either undeclared keys are refused, or
+            // the keys are restricted to an enum (the status-keyed board).
+            let closed = output["additionalProperties"] == json!(false)
+                || output["propertyNames"]["enum"].as_array().is_some();
+            assert!(closed, "{} output schema is not closed", tool.name);
             assert!(
                 output["required"].as_array().is_some_and(|required| !required.is_empty()),
                 "{} output schema requires nothing",
@@ -606,6 +621,17 @@ mod tests {
                 tool.description
             );
         }
+    }
+
+    #[test]
+    fn the_board_schema_is_derived_from_the_status_list() {
+        let tools = catalog();
+        let tool = tools.iter().find(|tool| tool.name == "task_list").unwrap();
+        let output = tool.output_schema.as_ref().unwrap();
+        let statuses = serde_json::to_value(tasks::STATUSES).unwrap();
+        assert_eq!(output["propertyNames"]["enum"], statuses);
+        assert_eq!(output["required"], statuses);
+        assert_eq!(output["additionalProperties"]["type"], json!("array"));
     }
 
     #[test]
@@ -691,7 +717,7 @@ mod tests {
 
         let (value, change) = call(&conn, "project_create", json!({ "name": "Kitchen" })).unwrap();
         assert_eq!(value["name"], json!("Kitchen"));
-        assert_eq!(value["hasImage"], json!(false));
+        assert_eq!(value["has_image"], json!(false));
         assert_eq!(
             change,
             Some(Change {
@@ -714,7 +740,7 @@ mod tests {
         assert_eq!(change, None);
         let projects = value["projects"].as_array().unwrap();
         assert_eq!(projects.len(), 1);
-        assert_eq!(projects[0]["hasImage"], json!(true));
+        assert_eq!(projects[0]["has_image"], json!(true));
         // No image data ever leaves through the list.
         assert!(projects[0].get("iconImage").is_none());
         assert!(projects[0].get("icon_image").is_none());
@@ -758,7 +784,7 @@ mod tests {
             json!({ "id": id, "data_url": VALID_IMAGE }),
         )
         .unwrap();
-        assert_eq!(value, json!({ "id": id, "hasImage": true }));
+        assert_eq!(value, json!({ "id": id, "has_image": true }));
         assert_eq!(change.unwrap().kind, ChangeKind::Project);
 
         // A local file goes through the same read-and-validate pipeline.
@@ -773,7 +799,7 @@ mod tests {
             json!({ "id": id, "path": path.to_string_lossy() }),
         )
         .unwrap();
-        assert_eq!(value, json!({ "id": id, "hasImage": true }));
+        assert_eq!(value, json!({ "id": id, "has_image": true }));
 
         // Both or neither source is rejected.
         assert!(call(
@@ -806,7 +832,7 @@ mod tests {
 
         // The previous avatar and the row identity survived.
         let (value, _) = call(&conn, "project_list", json!({})).unwrap();
-        assert_eq!(value["projects"][0]["hasImage"], json!(true));
+        assert_eq!(value["projects"][0]["has_image"], json!(true));
         let stored = projects::get_project(&conn, id).unwrap();
         assert_eq!(stored.icon_image.as_deref(), Some(VALID_IMAGE));
     }
@@ -834,10 +860,18 @@ mod tests {
 
         let (value, change) = call(&conn, "task_list", json!({ "project_id": id })).unwrap();
         assert_eq!(change, None);
-        // The board shape: camelCase columns, TaskDto field names inside.
+        // The board shape: every status is a key, tasks carry snake_case fields.
+        let mut keys: Vec<&str> = value
+            .as_object()
+            .unwrap()
+            .keys()
+            .map(String::as_str)
+            .collect();
+        keys.sort_unstable();
+        assert_eq!(keys, ["backlog", "done", "in_progress", "todo"]);
         assert_eq!(value["todo"].as_array().unwrap().len(), 2);
-        assert!(value["inProgress"].as_array().unwrap().is_empty());
-        assert_eq!(value["todo"][0]["projectId"], json!(id));
+        assert!(value["in_progress"].as_array().unwrap().is_empty());
+        assert_eq!(value["todo"][0]["project_id"], json!(id));
         assert_eq!(value["todo"][0]["title"], json!("One"));
     }
 
@@ -899,7 +933,7 @@ mod tests {
             .map(|t| t["title"].as_str().unwrap())
             .collect();
         assert_eq!(todo_titles, ["C", "B"]);
-        assert_eq!(board["inProgress"][0]["title"], json!("A"));
+        assert_eq!(board["in_progress"][0]["title"], json!("A"));
     }
 
     #[test]
@@ -1018,9 +1052,33 @@ mod tests {
         }
     }
 
-    /// Asserts `value` conforms to `schema`: every required key is present and
-    /// every declared key has a declared type and enum membership.
+    /// Asserts `value` conforms to `schema`. Two shapes exist: a flat schema
+    /// with declared properties, and the board schema whose keys are the
+    /// status enum and whose values are task arrays.
     fn assert_conforms(value: &Value, schema: &Value) {
+        if schema["propertyNames"]["enum"].as_array().is_some() {
+            let value = value.as_object().unwrap();
+            let enum_values = schema["propertyNames"]["enum"].as_array().unwrap();
+            for (key, entry) in value {
+                assert!(
+                    enum_values.contains(&Value::String(key.clone())),
+                    "board key is not a status value: {key}"
+                );
+                assert_type(entry, &schema["additionalProperties"], key);
+            }
+            let required: std::collections::BTreeSet<String> = schema["required"]
+                .as_array()
+                .unwrap()
+                .iter()
+                .map(|key| key.as_str().unwrap().to_string())
+                .collect();
+            let keys: std::collections::BTreeSet<String> = value.keys().cloned().collect();
+            assert_eq!(
+                keys, required,
+                "board keys and the status list differ: {value:?}"
+            );
+            return;
+        }
         let properties = schema["properties"].as_object().unwrap();
         for key in schema["required"].as_array().unwrap() {
             let key = key.as_str().unwrap();
@@ -1029,6 +1087,18 @@ mod tests {
                 .unwrap_or_else(|| panic!("missing required key {key}: {value}"));
             assert_type(entry, properties.get(key).unwrap(), key);
         }
+        let value_keys: std::collections::BTreeSet<String> = value
+            .as_object()
+            .unwrap()
+            .keys()
+            .cloned()
+            .collect();
+        let schema_keys: std::collections::BTreeSet<String> =
+            properties.keys().cloned().collect();
+        assert_eq!(
+            value_keys, schema_keys,
+            "payload keys and declared schema keys differ: {value}"
+        );
         for (key, schema) in properties {
             if let Some(entry) = value.get(key) {
                 assert_type(entry, schema, key);

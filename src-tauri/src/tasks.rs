@@ -131,6 +131,19 @@ pub fn get_board(conn: &Connection, project_id: i64) -> Result<BoardDto, String>
     })
 }
 
+/// The board as ordered `(status, tasks)` pairs, derived from `STATUSES` so
+/// a consumer that keys results by status never maintains its own column
+/// list. The UI keeps using `get_board` and the fixed-field `BoardDto`.
+pub fn board_columns(
+    conn: &Connection,
+    project_id: i64,
+) -> Result<Vec<(&'static str, Vec<TaskDto>)>, String> {
+    STATUSES
+        .iter()
+        .map(|status| Ok((*status, tasks_in(conn, project_id, status)?)))
+        .collect()
+}
+
 /// Moves a task to `target_status` at `target_index`, renumbering the affected
 /// columns fully (0..n) inside one transaction. A same-column drop reorders
 /// within the column.
@@ -374,5 +387,30 @@ mod tests {
         let task = add_task(&conn, project_id, "todo", "X", "D").unwrap();
         assert!(move_task(&conn, task.id, "someday", 0).is_err());
         assert!(move_task(&conn, 9999, "todo", 0).is_err());
+    }
+
+    #[test]
+    fn board_columns_expose_every_status_in_order_with_positions() {
+        let (conn, project_id) = seeded_db("tasks-board-columns");
+        add_task(&conn, project_id, "done", "First", "D").unwrap();
+        add_task(&conn, project_id, "done", "Second", "D").unwrap();
+        add_task(&conn, project_id, "todo", "Todo task", "D").unwrap();
+
+        let columns = board_columns(&conn, project_id).unwrap();
+        let keys: Vec<&str> = columns.iter().map(|(status, _)| *status).collect();
+        assert_eq!(keys, STATUSES.to_vec());
+
+        let column = |status: &str| {
+            columns
+                .iter()
+                .find(|(name, _)| *name == status)
+                .map(|(_, tasks)| tasks)
+                .unwrap()
+        };
+        assert_eq!(column("todo")[0].title, "Todo task");
+        let done = column("done");
+        assert_eq!(done.len(), 2);
+        let positions: Vec<i64> = done.iter().map(|t| t.position).collect();
+        assert_eq!(positions, [0, 1]);
     }
 }
