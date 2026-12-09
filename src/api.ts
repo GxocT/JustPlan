@@ -19,7 +19,13 @@ export const SETTINGS_KEYS = {
   language: "language",
   clampEnabled: "board.clamp.enabled",
   clampLines: "board.clamp.lines",
+  agentPrompt: "board.agent.prompt",
 } as const;
+
+// Built-in fallback for the agent prompt template: used whenever the stored
+// value is missing or empty, so a fresh database still copies a useful command.
+export const DEFAULT_AGENT_PROMPT =
+  "Execute the task with task_id: [task_id] from JustPlan, project [project_name]";
 
 // Browser test harness: without the Tauri IPC the command layer is served by
 // the in-memory mock (src/mockApi.ts). Under Tauri - dev or release - the mock

@@ -12,6 +12,7 @@ const catalog = {
   "board.menu.label": "Actions",
   "board.menu.create": "Create task",
   "board.menu.delete": "Delete task",
+  "board.agent.copy": "Copy agent prompt",
   "empty.title": "No projects yet",
   "empty.hint": "Add your first project with the “+” button at the top of the rail.",
   "week.collapse": "Collapse week strip",
@@ -70,6 +71,9 @@ const catalog = {
   "settings.mcp.portHint": "Any free port between 1024 and 65535.",
   "settings.mcp.portInvalid": "Enter a whole number from 1024 to 65535.",
   "settings.mcp.endpoint": "Endpoint",
+  "settings.mcp.promptLabel": "Agent prompt template",
+  "settings.mcp.promptHint":
+    "Available placeholders: [task_id], [project_id], [title], [description], [status], [project_name].",
   "settings.mcp.changeFailed": "The change could not be saved. Try again.",
 } as const;
 
