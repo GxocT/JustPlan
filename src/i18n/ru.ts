@@ -15,6 +15,7 @@ export const ru: Catalog = {
   "board.menu.label": "Действия",
   "board.menu.create": "Создать задачу",
   "board.menu.delete": "Удалить задачу",
+  "board.agent.copy": "Скопировать промпт для агента",
   "empty.title": "Пока нет проектов",
   "empty.hint": "Добавьте первый проект кнопкой «+» в верхней части панели.",
   "week.collapse": "Свернуть неделю",
@@ -78,5 +79,8 @@ export const ru: Catalog = {
   "settings.mcp.portHint": "Свободный порт от 1024 до 65535.",
   "settings.mcp.portInvalid": "Введите целое число от 1024 до 65535.",
   "settings.mcp.endpoint": "Эндпоинт",
+  "settings.mcp.promptLabel": "Шаблон промпта для агента",
+  "settings.mcp.promptHint":
+    "Доступные плейсхолдеры: [task_id], [project_id], [title], [description], [status], [project_name].",
   "settings.mcp.changeFailed": "Не удалось сохранить изменение. Попробуйте снова.",
 };

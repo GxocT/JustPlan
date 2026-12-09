@@ -13,10 +13,11 @@ import {
 } from "@dnd-kit/core";
 import { SortableContext, useSortable, verticalListSortingStrategy } from "@dnd-kit/sortable";
 import { CSS } from "@dnd-kit/utilities";
+import { DEFAULT_AGENT_PROMPT } from "../api";
 import { t, type MessageKey } from "../i18n";
 import type { BoardDto, TaskDto, TaskStatus } from "../types";
 import { cn } from "../utils";
-import { PlusIcon } from "./Icons";
+import { CheckIcon, PlusIcon, RobotIcon } from "./Icons";
 
 const COLUMNS: Array<{ status: TaskStatus; labelKey: MessageKey }> = [
   { status: "backlog", labelKey: "column.backlog" },
@@ -38,8 +39,35 @@ function columnTasks(board: BoardDto, status: TaskStatus): TaskDto[] {
   }
 }
 
+// Known placeholder keys of the agent prompt template; bracketed text outside
+// this set is copied literally.
+const AGENT_PLACEHOLDER = /\[(task_id|project_id|title|description|status|project_name)\]/g;
+
+// Renders the agent command for one task: every known key is replaced with the
+// task's or project's value, a missing description substitutes an empty string,
+// and an empty template falls back to the built-in default. The command is user
+// data, so the interface language never enters it.
+function renderAgentPrompt(
+  template: string,
+  task: TaskDto,
+  projectName: string,
+): string {
+  const values: Record<string, string> = {
+    "[task_id]": String(task.id),
+    "[project_id]": String(task.projectId),
+    "[title]": task.title,
+    "[description]": task.description ?? "",
+    "[status]": task.status,
+    "[project_name]": projectName,
+  };
+  const source = template === "" ? DEFAULT_AGENT_PROMPT : template;
+  return source.replaceAll(AGENT_PLACEHOLDER, (match) => values[match]);
+}
+
 interface BoardProps {
   board: BoardDto;
+  projectName: string;
+  agentPrompt: string;
   onAddTask(status?: TaskStatus): void;
   onOpenTask(taskId: number): void;
   onMove(taskId: number, targetStatus: TaskStatus, targetIndex: number): void;
@@ -67,6 +95,8 @@ interface MenuState {
 
 export function Board({
   board,
+  projectName,
+  agentPrompt,
   onAddTask,
   onOpenTask,
   onMove,
@@ -95,6 +125,27 @@ export function Board({
   const menuAnchorRef = useRef<HTMLSpanElement>(null);
   const menuPopoverRef = useRef<HTMLDivElement>(null);
   const [menu, setMenu] = useState<MenuState | null>(null);
+  // The card whose agent button shows its check-mark confirmation; one
+  // board-level timer means a repeated copy restarts the window instead of
+  // stacking timers.
+  const [copiedTaskId, setCopiedTaskId] = useState<number | null>(null);
+  const copyTimer = useRef<number | undefined>(undefined);
+  useEffect(() => () => window.clearTimeout(copyTimer.current), []);
+
+  function copyAgentPrompt(task: TaskDto) {
+    const command = renderAgentPrompt(agentPrompt, task, projectName);
+    navigator.clipboard.writeText(command).then(
+      () => {
+        window.clearTimeout(copyTimer.current);
+        setCopiedTaskId(task.id);
+        copyTimer.current = window.setTimeout(() => setCopiedTaskId(null), 1000);
+      },
+      (error: unknown) => {
+        // The check-mark confirms success only; a denied write stays in the log.
+        console.error("agent prompt copy rejected", error);
+      },
+    );
+  }
 
   function openMenu(e: React.MouseEvent, status: TaskStatus, taskId: number | null) {
     e.preventDefault();
@@ -224,8 +275,10 @@ export function Board({
             tasks={columnTasks(board, status)}
             canAdd={status === "backlog"}
             landingId={landingId}
+            copiedTaskId={copiedTaskId}
             onAddTask={onAddTask}
             onOpenTask={guardedOpen}
+            onAgentCopy={copyAgentPrompt}
             onColumnMenu={(e) => openMenu(e, status, null)}
             onCardMenu={(e, taskId) => openMenu(e, status, taskId)}
           />
@@ -309,8 +362,10 @@ interface ColumnProps {
   tasks: TaskDto[];
   canAdd: boolean;
   landingId: number | null;
+  copiedTaskId: number | null;
   onAddTask(status?: TaskStatus): void;
   onOpenTask(taskId: number): void;
+  onAgentCopy(task: TaskDto): void;
   onColumnMenu(e: React.MouseEvent): void;
   onCardMenu(e: React.MouseEvent, taskId: number): void;
 }
@@ -321,8 +376,10 @@ function BoardColumn({
   tasks,
   canAdd,
   landingId,
+  copiedTaskId,
   onAddTask,
   onOpenTask,
+  onAgentCopy,
   onColumnMenu,
   onCardMenu,
 }: ColumnProps) {
@@ -361,6 +418,8 @@ function BoardColumn({
               key={task.id}
               task={task}
               isLanding={task.id === landingId}
+              agentChecked={task.id === copiedTaskId}
+              onAgentCopy={() => onAgentCopy(task)}
               onOpen={() => onOpenTask(task.id)}
               onMenu={(e) => onCardMenu(e, task.id)}
             />
@@ -375,6 +434,8 @@ interface CardProps {
   task: TaskDto;
   // Hidden (but still laid out) while the drag preview flies into its slot.
   isLanding?: boolean;
+  agentChecked: boolean;
+  onAgentCopy(): void;
   onOpen(): void;
   onMenu(e: React.MouseEvent): void;
 }
@@ -383,16 +444,42 @@ interface CardProps {
 // The title sits in a sunken header band; when a description follows, a 1px
 // divider in the card's border tone separates the two. The description keeps
 // the line breaks the user entered.
-function TaskCardSurface({ task }: { task: TaskDto }) {
+interface TaskCardSurfaceProps {
+  task: TaskDto;
+  // Agent button wiring; the drag preview copy omits both, so its button
+  // renders for visual parity but stays inert.
+  agentChecked?: boolean;
+  onAgentCopy?(): void;
+}
+
+function TaskCardSurface({ task, agentChecked = false, onAgentCopy }: TaskCardSurfaceProps) {
   return (
     <>
       <div
         className={cn(
-          "-mx-3 -mt-3 bg-sunken px-3 py-2 text-sm font-semibold break-words text-ink",
+          "-mx-3 -mt-3 flex items-start gap-2 bg-sunken px-3 py-2 text-sm font-semibold text-ink",
           task.description && "border-b border-line",
         )}
       >
-        {task.title}
+        <span className="min-w-0 flex-1 break-words">{task.title}</span>
+        <button
+          type="button"
+          aria-label={t("board.agent.copy")}
+          // The pointer press must not reach the card's drag listeners, and the
+          // click must not open the task detail.
+          onPointerDown={(e) => e.stopPropagation()}
+          onClick={(e) => {
+            e.stopPropagation();
+            onAgentCopy?.();
+          }}
+          className="grid size-6 shrink-0 cursor-pointer place-items-center rounded-lg text-muted hover:bg-raised hover:text-ink"
+        >
+          {agentChecked ? (
+            <CheckIcon className="size-3.5" />
+          ) : (
+            <RobotIcon className="size-3.5" />
+          )}
+        </button>
       </div>
       {task.description && (
         <div className="card-clamp px-3 pt-2 pb-3 text-xs whitespace-pre-wrap break-words text-muted">
@@ -403,7 +490,14 @@ function TaskCardSurface({ task }: { task: TaskDto }) {
   );
 }
 
-function TaskCard({ task, isLanding = false, onOpen, onMenu }: CardProps) {
+function TaskCard({
+  task,
+  isLanding = false,
+  agentChecked,
+  onAgentCopy,
+  onOpen,
+  onMenu,
+}: CardProps) {
   const { attributes, listeners, setNodeRef, transform, transition, isDragging } = useSortable({
     id: task.id,
     data: { status: task.status },
@@ -434,7 +528,7 @@ function TaskCard({ task, isLanding = false, onOpen, onMenu }: CardProps) {
         isLanding && "opacity-0",
       )}
     >
-      <TaskCardSurface task={task} />
+      <TaskCardSurface task={task} agentChecked={agentChecked} onAgentCopy={onAgentCopy} />
     </article>
   );
 }

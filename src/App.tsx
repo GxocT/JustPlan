@@ -1,5 +1,5 @@
 import { useCallback, useEffect, useRef, useState } from "react";
-import { api, onMcpChanged, SETTINGS_KEYS } from "./api";
+import { api, DEFAULT_AGENT_PROMPT, onMcpChanged, SETTINGS_KEYS } from "./api";
 import { Board } from "./components/Board";
 import { NameDialog } from "./components/Dialogs";
 import { ProjectSettingsDialog } from "./components/ProjectSettingsDialog";
@@ -22,6 +22,13 @@ type View = "board" | "settings";
 
 function allTasks(board: BoardDto): TaskDto[] {
   return [...board.backlog, ...board.todo, ...board.inProgress, ...board.done];
+}
+
+// Sanitize-on-load for the agent prompt template: a missing or empty stored
+// value falls back to the built-in English default, the same pattern the clamp
+// settings use (documented defaults win over a broken or absent row).
+function storedAgentPrompt(stored: string | null): string {
+  return stored === null || stored === "" ? DEFAULT_AGENT_PROMPT : stored;
 }
 
 // Local mirror of the backend's move-with-renumbering, so an optimistically
@@ -77,6 +84,7 @@ export default function App() {
   const [scrollToTaskId, setScrollToTaskId] = useState<number | null>(null);
   const [clampEnabled, setClampEnabled] = useState(true);
   const [clampLines, setClampLines] = useState(4);
+  const [agentPrompt, setAgentPrompt] = useState(DEFAULT_AGENT_PROMPT);
   const [nameDialogOpen, setNameDialogOpen] = useState(false);
   const [settingsProjectId, setSettingsProjectId] = useState<number | null>(null);
   const [view, setView] = useState<View>("board");
@@ -98,6 +106,13 @@ export default function App() {
     void api.setSetting(SETTINGS_KEYS.clampLines, String(lines));
   }, []);
 
+  // The agent prompt template persists immediately on change, like every other
+  // setting — there is no save action.
+  const changeAgentPrompt = useCallback((value: string) => {
+    setAgentPrompt(value);
+    void api.setSetting(SETTINGS_KEYS.agentPrompt, value);
+  }, []);
+
   // Startup load: the stored language, projects, persisted UI state and the
   // week view. Rendering waits behind `ready` so Russian never flashes English.
   useEffect(() => {
@@ -111,6 +126,7 @@ export default function App() {
         info,
         clampStored,
         clampLinesStored,
+        agentPromptStored,
       ] = await Promise.all([
         api.listProjects(),
         api.getSetting(SETTINGS_KEYS.weekCollapsed),
@@ -120,6 +136,7 @@ export default function App() {
         api.getDatabaseInfo(),
         api.getSetting(SETTINGS_KEYS.clampEnabled),
         api.getSetting(SETTINGS_KEYS.clampLines),
+        api.getSetting(SETTINGS_KEYS.agentPrompt),
       ]);
       if (storedLanguage === "en" || storedLanguage === "ru") {
         setLanguage(storedLanguage);
@@ -140,6 +157,7 @@ export default function App() {
           ? storedLines
           : 4,
       );
+      setAgentPrompt(storedAgentPrompt(agentPromptStored));
       const stored = list.find((p) => p.id === Number(lastActive));
       const initial = stored ?? list[0] ?? null;
       if (initial) setActiveProjectId(initial.id);
@@ -243,20 +261,30 @@ export default function App() {
   // comes from the newly active database, and `dataEpoch` refetches the board
   // even when project ids overlap between the two databases.
   const reloadAll = useCallback(async () => {
-    const [info, list, collapsed, lastActive, week, storedLanguage, storedTheme] =
-      await Promise.all([
-        api.getDatabaseInfo(),
-        api.listProjects(),
-        api.getSetting(SETTINGS_KEYS.weekCollapsed),
-        api.getSetting(SETTINGS_KEYS.lastActiveProject),
-        api.getWeekView(),
-        api.getSetting(SETTINGS_KEYS.language),
-        api.getSetting(SETTINGS_KEYS.theme),
-      ]);
+    const [
+      info,
+      list,
+      collapsed,
+      lastActive,
+      week,
+      storedLanguage,
+      storedTheme,
+      agentPromptStored,
+    ] = await Promise.all([
+      api.getDatabaseInfo(),
+      api.listProjects(),
+      api.getSetting(SETTINGS_KEYS.weekCollapsed),
+      api.getSetting(SETTINGS_KEYS.lastActiveProject),
+      api.getWeekView(),
+      api.getSetting(SETTINGS_KEYS.language),
+      api.getSetting(SETTINGS_KEYS.theme),
+      api.getSetting(SETTINGS_KEYS.agentPrompt),
+    ]);
     setDbInfo(info);
     setProjects(list);
     setWeekCollapsed(collapsed === "1");
     setWeekView(week);
+    setAgentPrompt(storedAgentPrompt(agentPromptStored));
     if (storedLanguage === "en" || storedLanguage === "ru") {
       setLanguage(storedLanguage);
     }
@@ -403,6 +431,10 @@ export default function App() {
   // deleted; a stale id simply renders nothing.
   const settingsProject = projects.find((p) => p.id === settingsProjectId) ?? null;
 
+  // The active project's name feeds the [project_name] placeholder of the
+  // agent command; the board always shows the active project's tasks.
+  const activeProjectName = projects.find((p) => p.id === activeProjectId)?.name ?? "";
+
   // Neutral shell: no localized text can flash before the stored language and
   // first data resolve.
   if (!ready) {
@@ -433,6 +465,8 @@ export default function App() {
             clampEnabled={clampEnabled}
             clampLines={clampLines}
             onClampChange={changeClamp}
+            agentPrompt={agentPrompt}
+            onAgentPromptChange={changeAgentPrompt}
           />
         ) : (
           <>
@@ -448,6 +482,8 @@ export default function App() {
             {board ? (
               <Board
                 board={board}
+                projectName={activeProjectName}
+                agentPrompt={agentPrompt}
                 onAddTask={(status?: TaskStatus) =>
                   setDetail({ mode: "create", targetStatus: status })
                 }

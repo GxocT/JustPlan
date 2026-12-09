@@ -17,6 +17,8 @@ interface SettingsScreenProps {
   clampEnabled: boolean;
   clampLines: number;
   onClampChange(enabled: boolean, lines: number): void;
+  agentPrompt: string;
+  onAgentPromptChange(value: string): void;
 }
 
 // Application settings replaces the dashboard in the main area; the rail stays
@@ -29,6 +31,8 @@ export function SettingsScreen({
   clampEnabled,
   clampLines,
   onClampChange,
+  agentPrompt,
+  onAgentPromptChange,
 }: SettingsScreenProps) {
   const t = useT();
   const [section, setSection] = useState<Section>("general");
@@ -273,8 +277,8 @@ export function SettingsScreen({
         ) : (
           <>
             <h2 className="text-base font-semibold">{t("settings.section.mcp")}</h2>
-            {mcpStatus && (
-              <div className="mt-4 flex max-w-xl flex-col gap-6">
+            <div className="mt-4 flex max-w-xl flex-col gap-6">
+              {mcpStatus && (
                 <fieldset className="min-w-0" disabled={mcpBusy}>
                   <legend className="mb-2 text-xs font-medium text-muted">
                     {t("settings.mcp.title")}
@@ -360,8 +364,28 @@ export function SettingsScreen({
                   )}
                   <p className="mt-2 text-xs text-muted">{t("settings.mcp.hint")}</p>
                 </fieldset>
+              )}
+              <div className="min-w-0">
+                <label
+                  htmlFor="agent-prompt-template"
+                  className="mb-2 block text-xs font-medium text-muted"
+                >
+                  {t("settings.mcp.promptLabel")}
+                </label>
+                {/* The template is user data: every change persists immediately
+                    (no save action) and the rendered command is never localized. */}
+                <textarea
+                  id="agent-prompt-template"
+                  value={agentPrompt}
+                  aria-describedby="agent-prompt-hint"
+                  onChange={(e) => onAgentPromptChange(e.target.value)}
+                  className="w-full resize-y rounded-lg border border-line bg-input px-3 py-2 text-sm text-ink"
+                />
+                <p id="agent-prompt-hint" className="mt-1 text-xs text-muted">
+                  {t("settings.mcp.promptHint")}
+                </p>
               </div>
-            )}
+            </div>
           </>
         )}
       </section>
