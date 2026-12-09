@@ -473,6 +473,31 @@ fn task_create(
     ))
 }
 
+fn task_update(
+    conn: &Connection,
+    args: &Map<String, Value>,
+) -> Result<(Value, Option<Change>), String> {
+    let task_id = arg_id(args, "task_id")?;
+    // Existence pre-check; the current row supplies whatever the call omits.
+    let current = tasks::get_task(conn, task_id)?;
+    let title = arg_opt_str(args, "title")?;
+    let description = arg_opt_str(args, "description")?;
+    if title.is_none() && description.is_none() {
+        return Err("provide at least one of title or description".to_string());
+    }
+    // A legacy NULL description has no value to carry over; the empty
+    // fallback is rejected by the non-empty rule inside `update_task`.
+    let description = description.unwrap_or(current.description.as_deref().unwrap_or(""));
+    let updated = tasks::update_task(conn, task_id, title.unwrap_or(&current.title), description)?;
+    Ok((
+        task_json(&updated),
+        Some(Change {
+            kind: ChangeKind::Task,
+            project_id: updated.project_id,
+        }),
+    ))
+}
+
 fn task_move(
     conn: &Connection,
     args: &Map<String, Value>,
@@ -513,6 +538,18 @@ fn arg_str<'a>(args: &'a Map<String, Value>, key: &str) -> Result<&'a str, Strin
     args.get(key)
         .and_then(Value::as_str)
         .ok_or_else(|| format!("argument `{key}` must be a string"))
+}
+
+/// An optional string argument: a missing key is `None`, a present key must
+/// still be a string.
+fn arg_opt_str<'a>(args: &'a Map<String, Value>, key: &str) -> Result<Option<&'a str>, String> {
+    match args.get(key) {
+        None => Ok(None),
+        Some(value) => value
+            .as_str()
+            .map(Some)
+            .ok_or_else(|| format!("argument `{key}` must be a string")),
+    }
 }
 
 /// A required integer argument; fractional and string values are rejected.
@@ -873,6 +910,126 @@ mod tests {
         assert!(value["in_progress"].as_array().unwrap().is_empty());
         assert_eq!(value["todo"][0]["project_id"], json!(id));
         assert_eq!(value["todo"][0]["title"], json!("One"));
+    }
+
+    #[test]
+    fn task_update_replaces_only_the_provided_fields() {
+        let (conn, project_id) = seeded_db("tools-task-update");
+        let (created, _) = call(
+            &conn,
+            "task_create",
+            json!({ "project_id": project_id, "status": "todo", "title": "Old", "description": "Old desc" }),
+        )
+        .unwrap();
+        let task_id = created["id"].as_i64().unwrap();
+
+        // Title only: the description, status and position survive.
+        let (value, change) = task_update(
+            &conn,
+            json!({ "task_id": task_id, "title": "New" })
+                .as_object()
+                .unwrap(),
+        )
+        .unwrap();
+        assert_eq!(value["title"], json!("New"));
+        assert_eq!(value["description"], json!("Old desc"));
+        assert_eq!(value["status"], json!("todo"));
+        assert_eq!(value["position"], created["position"]);
+        assert_eq!(
+            change,
+            Some(Change {
+                kind: ChangeKind::Task,
+                project_id,
+            })
+        );
+
+        // Description only: the title survives.
+        let (value, _) = task_update(
+            &conn,
+            json!({ "task_id": task_id, "description": "New desc" })
+                .as_object()
+                .unwrap(),
+        )
+        .unwrap();
+        assert_eq!(value["title"], json!("New"));
+        assert_eq!(value["description"], json!("New desc"));
+
+        // Both at once: both are replaced.
+        let (value, _) = task_update(
+            &conn,
+            json!({ "task_id": task_id, "title": "Latest", "description": "Latest desc" })
+                .as_object()
+                .unwrap(),
+        )
+        .unwrap();
+        assert_eq!(value["title"], json!("Latest"));
+        assert_eq!(value["description"], json!("Latest desc"));
+    }
+
+    #[test]
+    fn task_update_rejects_an_id_only_call_and_empty_fields() {
+        let (conn, project_id) = seeded_db("tools-task-update-invalid");
+        let (created, _) = call(
+            &conn,
+            "task_create",
+            json!({ "project_id": project_id, "status": "todo", "title": "Keep", "description": "Kept" }),
+        )
+        .unwrap();
+        let task_id = created["id"].as_i64().unwrap();
+
+        // Id only: no field to change, and the row stays untouched.
+        let error = task_update(&conn, json!({ "task_id": task_id }).as_object().unwrap())
+            .unwrap_err();
+        assert!(
+            error.contains("title") && error.contains("description"),
+            "unexpected error: {error}"
+        );
+
+        // Empty-after-trim fields fail the existing non-empty rule.
+        let blank_title = task_update(
+            &conn,
+            json!({ "task_id": task_id, "title": "  " })
+                .as_object()
+                .unwrap(),
+        )
+        .unwrap_err();
+        assert!(
+            blank_title.contains("must not be empty"),
+            "unexpected error: {blank_title}"
+        );
+        let blank_desc = task_update(
+            &conn,
+            json!({ "task_id": task_id, "description": " " })
+                .as_object()
+                .unwrap(),
+        )
+        .unwrap_err();
+        assert!(
+            blank_desc.contains("must not be empty"),
+            "unexpected error: {blank_desc}"
+        );
+
+        // A wrong-typed field is refused by the argument helper.
+        let wrong_type = task_update(&conn, json!({ "task_id": task_id, "title": 5 })
+            .as_object()
+            .unwrap())
+        .unwrap_err();
+        assert!(
+            wrong_type.contains("must be a string"),
+            "unexpected error: {wrong_type}"
+        );
+
+        // A missing task fails the existence pre-check.
+        let missing = task_update(&conn, json!({ "task_id": 999, "title": "x" })
+            .as_object()
+            .unwrap())
+        .unwrap_err();
+        assert!(missing.contains("not found"), "unexpected error: {missing}");
+
+        // None of the failures touched the row.
+        let stored = tasks::get_task(&conn, task_id).unwrap();
+        assert_eq!(stored.title, "Keep");
+        assert_eq!(stored.description.as_deref(), Some("Kept"));
     }
 
     #[test]
