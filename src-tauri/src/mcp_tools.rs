@@ -89,6 +89,26 @@ pub(crate) fn catalog() -> Vec<ToolDefinition> {
             annotations: Some(write_annotations(false)),
         },
         ToolDefinition {
+            name: "project_update".to_string(),
+            description: "Updates the name and/or palette color index of a JustPlan \
+                project. Omitted fields keep their current values; the avatar is \
+                unchanged."
+                .to_string(),
+            input_schema: json!({
+                "type": "object",
+                "properties": {
+                    "id": { "type": "integer", "description": "The project id." },
+                    "name": { "type": "string", "description": "The new project name." },
+                    "color_index": { "type": "integer", "description": "The new palette color index." }
+                },
+                "required": ["id"],
+                "additionalProperties": false,
+            }),
+            title: Some("Update a JustPlan project".to_string()),
+            output_schema: Some(project_output_schema()),
+            annotations: Some(write_annotations(true)),
+        },
+        ToolDefinition {
             name: "project_delete".to_string(),
             description: "Deletes a JustPlan project and all of its tasks. The cascade \
                 cannot be undone."
@@ -341,6 +361,7 @@ pub(crate) fn dispatch(
     match tool {
         "project_list" => project_list(conn, args),
         "project_create" => project_create(conn, args),
+        "project_update" => project_update(conn, args),
         "project_delete" => project_delete(conn, args),
         "project_set_avatar" => project_set_avatar(conn, args),
         "task_list" => task_list(conn, args),
@@ -657,6 +678,7 @@ mod tests {
             [
                 "project_list",
                 "project_create",
+                "project_update",
                 "project_delete",
                 "project_set_avatar",
                 "task_list",
@@ -761,7 +783,7 @@ mod tests {
                 idempotent,
                 matches!(
                     tool.name.as_str(),
-                    "task_move" | "project_set_avatar" | "task_update"
+                    "task_move" | "project_set_avatar" | "task_update" | "project_update"
                 ),
                 "{}: idempotent hint",
                 tool.name
@@ -784,6 +806,7 @@ mod tests {
         };
         assert_eq!(required("project_list"), Value::Null);
         assert_eq!(required("project_create"), json!(["name"]));
+        assert_eq!(required("project_update"), json!(["id"]));
         assert_eq!(required("project_delete"), json!(["id"]));
         assert_eq!(required("project_set_avatar"), json!(["id"]));
         assert_eq!(required("task_list"), json!(["project_id"]));
@@ -1442,6 +1465,14 @@ mod tests {
 
         let (value, _) = call(&conn, "project_create", json!({ "name": "Kitchen" })).unwrap();
         assert_conforms(&value, &schema_of("project_create"));
+
+        let (value, _) = call(
+            &conn,
+            "project_update",
+            json!({ "id": project_id, "name": "Kitchen Sink" }),
+        )
+        .unwrap();
+        assert_conforms(&value, &schema_of("project_update"));
 
         let (value, _) = call(
             &conn,
