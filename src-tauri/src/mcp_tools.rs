@@ -1,7 +1,7 @@
 //! JustPlan tool catalog and pure dispatch.
 //!
 //! Sits between the generic `mcp/` module and the app layer: it knows the
-//! eight tools, extracts and validates their arguments by hand, calls the
+//! ten tools, extracts and validates their arguments by hand, calls the
 //! same `projects::*` / `tasks::*` functions the UI uses, and reports every
 //! mutation as a [`Change`] the adapter turns into an `mcp:changed` event.
 //! It never sees the socket or Tauri, and `dispatch` is a pure function over
@@ -42,7 +42,7 @@ pub(crate) struct Change {
     pub project_id: i64,
 }
 
-/// The eight-tool catalog, in the order `tools/list` reports it. The order
+/// The ten-tool catalog, in the order `tools/list` reports it. The order
 /// is stable for a given build; the argument schemas describe the snake_case
 /// inputs and the output schemas the snake_case payloads `dispatch` returns.
 pub(crate) fn catalog() -> Vec<ToolDefinition> {
