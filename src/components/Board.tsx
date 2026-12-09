@@ -14,30 +14,10 @@ import {
 import { SortableContext, useSortable, verticalListSortingStrategy } from "@dnd-kit/sortable";
 import { CSS } from "@dnd-kit/utilities";
 import { DEFAULT_AGENT_PROMPT } from "../api";
-import { t, type MessageKey } from "../i18n";
-import type { BoardDto, TaskDto, TaskStatus } from "../types";
+import { hasMessageKey, t } from "../i18n";
+import type { BoardColumnDto, BoardDto, TaskDto } from "../types";
 import { cn } from "../utils";
 import { CheckIcon, PlusIcon, RobotIcon } from "./Icons";
-
-const COLUMNS: Array<{ status: TaskStatus; labelKey: MessageKey }> = [
-  { status: "backlog", labelKey: "column.backlog" },
-  { status: "todo", labelKey: "column.todo" },
-  { status: "in_progress", labelKey: "column.inProgress" },
-  { status: "done", labelKey: "column.done" },
-];
-
-function columnTasks(board: BoardDto, status: TaskStatus): TaskDto[] {
-  switch (status) {
-    case "backlog":
-      return board.backlog;
-    case "todo":
-      return board.todo;
-    case "in_progress":
-      return board.inProgress;
-    case "done":
-      return board.done;
-  }
-}
 
 // Known placeholder keys of the agent prompt template; bracketed text outside
 // this set is copied literally.
@@ -68,9 +48,9 @@ interface BoardProps {
   board: BoardDto;
   projectName: string;
   agentPrompt: string;
-  onAddTask(status?: TaskStatus): void;
+  onAddTask(status: string): void;
   onOpenTask(taskId: number): void;
-  onMove(taskId: number, targetStatus: TaskStatus, targetIndex: number): void;
+  onMove(taskId: number, targetStatus: string, targetIndex: number): void;
   onMenuDelete(taskId: number): void;
   clampEnabled: boolean;
   clampLines: number;
@@ -89,7 +69,7 @@ const collisionDetection: CollisionDetection = (args) => {
 // The open board context menu: which column it belongs to and, for the card
 // variant, which card. Null while closed; the popover itself stays mounted.
 interface MenuState {
-  status: TaskStatus;
+  status: string;
   taskId: number | null;
 }
 
@@ -147,7 +127,7 @@ export function Board({
     );
   }
 
-  function openMenu(e: React.MouseEvent, status: TaskStatus, taskId: number | null) {
+  function openMenu(e: React.MouseEvent, status: string, taskId: number | null) {
     e.preventDefault();
     // Suppress while a card is in flight: menu and drag would fight the pointer.
     if (activeTask !== null) return;
@@ -187,7 +167,9 @@ export function Board({
   function handleDragStart(e: DragStartEvent) {
     suppressClick.current = true;
     const id = Number(e.active.id);
-    const task = COLUMNS.flatMap((c) => columnTasks(board, c.status)).find((x) => x.id === id);
+    const task = board.columns
+      .flatMap((column) => column.tasks)
+      .find((x) => x.id === id);
     setActiveTask(task ?? null);
   }
 
@@ -209,38 +191,41 @@ export function Board({
     lastOverRef.current = null;
     if (overId == null) return;
     const activeId = Number(active.id);
-    const activeStatus = (active.data.current as { status: TaskStatus }).status;
+    const activeStatus = (active.data.current as { status: string }).status;
 
-    let targetStatus: TaskStatus;
+    const columns = board.columns;
+    let target: BoardColumnDto;
     let targetIndex: number;
     if (typeof overId === "string" && overId.startsWith("column:")) {
-      targetStatus = overId.slice("column:".length) as TaskStatus;
-      targetIndex = columnTasks(board, targetStatus).length;
+      const column = columns.find((c) => c.status === overId.slice("column:".length));
+      if (!column) return;
+      target = column;
+      targetIndex = column.tasks.length;
     } else {
       const overNum = Number(overId);
       if (Number.isNaN(overNum)) return;
-      const overTask = COLUMNS.map((c) => columnTasks(board, c.status).find((x) => x.id === overNum))
-        .find((x) => x !== undefined);
-      if (!overTask) return;
-      targetStatus = overTask.status;
-      const column = columnTasks(board, targetStatus);
-      const activeIndex = column.findIndex((x) => x.id === activeId);
-      const overIndex = column.findIndex((x) => x.id === overNum);
-      if (targetStatus === activeStatus && activeIndex !== -1 && activeIndex < overIndex) {
+      const column = columns.find((c) => c.tasks.some((x) => x.id === overNum));
+      if (!column) return;
+      target = column;
+      const activeIndex = column.tasks.findIndex((x) => x.id === activeId);
+      const overIndex = column.tasks.findIndex((x) => x.id === overNum);
+      if (target.status === activeStatus && activeIndex !== -1 && activeIndex < overIndex) {
         targetIndex = overIndex;
       } else {
-        targetIndex = column.filter((x) => x.id !== activeId).findIndex((x) => x.id === overNum);
+        targetIndex = column.tasks
+          .filter((x) => x.id !== activeId)
+          .findIndex((x) => x.id === overNum);
       }
     }
 
-    if (targetStatus === activeStatus) {
-      const current = columnTasks(board, targetStatus).findIndex((x) => x.id === activeId);
+    if (target.status === activeStatus) {
+      const current = target.tasks.findIndex((x) => x.id === activeId);
       if (current === targetIndex) return;
     }
     // The board moves in this same frame, so hide the card the preview is
     // flying to until the animation cleanup reveals it.
     setLandingId(activeId);
-    onMove(activeId, targetStatus, targetIndex);
+    onMove(activeId, target.status, targetIndex);
   }
 
   return (
@@ -258,29 +243,35 @@ export function Board({
         setLandingId(null);
       }}    >
       <div
-        className="grid min-h-0 flex-1 grid-cols-4 gap-3 p-3"
-        // The clamp line count travels as a CSS custom property so every card
-        // description picks it up without a class per column; `none` disables.
+        className="grid min-h-0 flex-1 gap-3 p-3"
+        // One equal-width track per status row, so every column the table can
+        // hold stays side by side in a single row. The clamp line count
+        // travels as a CSS custom property so every card description picks it
+        // up without a class per column; `none` disables.
         style={
           {
+            gridTemplateColumns: `repeat(${board.columns.length}, minmax(0, 1fr))`,
             "--card-clamp-lines": clampEnabled ? String(clampLines) : "none",
           } as React.CSSProperties
         }
       >
-        {COLUMNS.map(({ status, labelKey }) => (
+        {board.columns.map((column, index) => (
           <BoardColumn
-            key={status}
-            status={status}
-            label={t(labelKey)}
-            tasks={columnTasks(board, status)}
-            canAdd={status === "backlog"}
+            key={column.status}
+            status={column.status}
+            // The label key names a catalog entry when the row carries one;
+            // a foreign key falls back to the raw status key, in either
+            // language.
+            label={hasMessageKey(column.labelKey) ? t(column.labelKey) : column.status}
+            tasks={column.tasks}
+            canAdd={index === 0}
             landingId={landingId}
             copiedTaskId={copiedTaskId}
             onAddTask={onAddTask}
             onOpenTask={guardedOpen}
             onAgentCopy={copyAgentPrompt}
-            onColumnMenu={(e) => openMenu(e, status, null)}
-            onCardMenu={(e, taskId) => openMenu(e, status, taskId)}
+            onColumnMenu={(e) => openMenu(e, column.status, null)}
+            onCardMenu={(e, taskId) => openMenu(e, column.status, taskId)}
           />
         ))}
       </div>
@@ -357,13 +348,13 @@ export function Board({
 }
 
 interface ColumnProps {
-  status: TaskStatus;
+  status: string;
   label: string;
   tasks: TaskDto[];
   canAdd: boolean;
   landingId: number | null;
   copiedTaskId: number | null;
-  onAddTask(status?: TaskStatus): void;
+  onAddTask(status: string): void;
   onOpenTask(taskId: number): void;
   onAgentCopy(task: TaskDto): void;
   onColumnMenu(e: React.MouseEvent): void;
@@ -398,7 +389,7 @@ function BoardColumn({
           <button
             type="button"
             aria-label={t("column.addTask")}
-            onClick={() => onAddTask()}
+            onClick={() => onAddTask(status)}
             className="grid size-7 place-items-center rounded-lg text-muted hover:bg-raised hover:text-ink"
           >
             <PlusIcon className="size-3.5" />

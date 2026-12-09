@@ -13,7 +13,6 @@ import type {
   DatabaseInfoDto,
   ProjectDto,
   TaskDto,
-  TaskStatus,
   WeekViewDto,
 } from "./types";
 
@@ -21,7 +20,7 @@ type Theme = "light" | "dark";
 type View = "board" | "settings";
 
 function allTasks(board: BoardDto): TaskDto[] {
-  return [...board.backlog, ...board.todo, ...board.inProgress, ...board.done];
+  return board.columns.flatMap((column) => column.tasks);
 }
 
 // Sanitize-on-load for the agent prompt template: a missing or empty stored
@@ -36,38 +35,34 @@ function storedAgentPrompt(stored: string | null): string {
 function applyBoardMove(
   board: BoardDto,
   taskId: number,
-  targetStatus: TaskStatus,
+  targetStatus: string,
   targetIndex: number,
 ): BoardDto {
-  const keys = ["backlog", "todo", "inProgress", "done"] as const;
-  const statusOf: Record<(typeof keys)[number], TaskStatus> = {
-    backlog: "backlog",
-    todo: "todo",
-    inProgress: "in_progress",
-    done: "done",
-  };
-  const cols: Record<(typeof keys)[number], TaskDto[]> = {
-    backlog: [...board.backlog],
-    todo: [...board.todo],
-    inProgress: [...board.inProgress],
-    done: [...board.done],
-  };
+  const columns = board.columns.map((column) => ({
+    ...column,
+    tasks: [...column.tasks],
+  }));
+  // An unknown target status is a no-op: the card stays where it is, and the
+  // server would reject the move anyway.
+  const target = columns.find((column) => column.status === targetStatus);
+  if (!target) return board;
   let moved: TaskDto | undefined;
-  for (const key of keys) {
-    const i = cols[key].findIndex((t) => t.id === taskId);
-    if (i !== -1) moved = cols[key].splice(i, 1)[0];
+  for (const column of columns) {
+    const i = column.tasks.findIndex((t) => t.id === taskId);
+    if (i !== -1) moved = column.tasks.splice(i, 1)[0];
   }
   if (!moved) return board;
-  const targetKey = keys.find((k) => statusOf[k] === targetStatus) ?? "backlog";
-  const target = cols[targetKey];
-  target.splice(Math.max(0, Math.min(targetIndex, target.length)), 0, moved);
-  const next: BoardDto = { backlog: [], todo: [], inProgress: [], done: [] };
-  for (const key of keys) {
-    next[key] = cols[key].map((t, i) =>
-      t.position === i && t.status === statusOf[key] ? t : { ...t, position: i, status: statusOf[key] },
-    );
-  }
-  return next;
+  target.tasks.splice(Math.max(0, Math.min(targetIndex, target.tasks.length)), 0, moved);
+  return {
+    columns: columns.map((column) => ({
+      ...column,
+      tasks: column.tasks.map((t, i) =>
+        t.position === i && t.status === column.status
+          ? t
+          : { ...t, position: i, status: column.status },
+      ),
+    })),
+  };
 }
 
 export default function App() {
@@ -353,12 +348,11 @@ export default function App() {
   async function createTask(
     title: string,
     description: string,
-    status: TaskStatus = "backlog",
+    status: string,
   ): Promise<boolean> {
     if (activeProjectId === null) return false;
     try {
-      // New work enters through the menu's column; the Backlog "+" path
-      // passes nothing and keeps the default.
+      // New work enters through the column the "+" or the context menu named.
       const created = await api.addTask(activeProjectId, status, title, description);
       refreshBoard();
       refreshWeek();
@@ -371,7 +365,7 @@ export default function App() {
     }
   }
 
-  async function moveTask(taskId: number, targetStatus: TaskStatus, targetIndex: number) {
+  async function moveTask(taskId: number, targetStatus: string, targetIndex: number) {
     // Optimistic reorder: the DragOverlay's drop animation needs the card to be
     // in its new slot in the same frame the drop happens, so the local board is
     // updated synchronously first and the API call lands in the background.
@@ -484,9 +478,7 @@ export default function App() {
                 board={board}
                 projectName={activeProjectName}
                 agentPrompt={agentPrompt}
-                onAddTask={(status?: TaskStatus) =>
-                  setDetail({ mode: "create", targetStatus: status })
-                }
+                onAddTask={(status) => setDetail({ mode: "create", targetStatus: status })}
                 onOpenTask={openTaskFromBoard}
                 onMove={moveTask}
                 onMenuDelete={(taskId) => {

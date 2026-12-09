@@ -7,8 +7,8 @@ import type {
   McpChangedEvent,
   McpStatusDto,
   ProjectDto,
+  StatusDto,
   TaskDto,
-  TaskStatus,
   WeekViewDto,
 } from "./types";
 
@@ -77,7 +77,7 @@ export const api = {
     hasTauriIpc
       ? invoke<void>("delete_project", { id })
       : (mock(m => m.deleteProject(id)) as Promise<void>),
-  addTask: (projectId: number, status: TaskStatus, title: string, description: string) =>
+  addTask: (projectId: number, status: string, title: string, description: string) =>
     hasTauriIpc
       ? invoke<TaskDto>("add_task", { projectId, status, title, description })
       : (mock(m => m.addTask(projectId, status, title, description)) as Promise<TaskDto>),
@@ -93,10 +93,16 @@ export const api = {
     hasTauriIpc
       ? invoke<BoardDto>("get_board", { projectId })
       : (mock(m => m.getBoard(projectId)) as Promise<BoardDto>),
-  moveTask: (taskId: number, targetStatus: TaskStatus, targetIndex: number) =>
+  moveTask: (taskId: number, targetStatus: string, targetIndex: number) =>
     hasTauriIpc
       ? invoke<TaskDto>("move_task", { taskId, targetStatus, targetIndex })
       : (mock(m => m.moveTask(taskId, targetStatus, targetIndex)) as Promise<TaskDto>),
+  // Status creation goes straight to the backend: the capacity limit lives
+  // only in the database trigger and the rejection travels back unchanged.
+  // No screen calls it yet; the browser harness exercises statuses through
+  // its own mock hook.
+  addStatus: (key: string, position: number, labelKey: string) =>
+    invoke<StatusDto>("status_create", { key, position, labelKey }),
   getWeekView: () =>
     hasTauriIpc
       ? invoke<WeekViewDto>("get_week_view")

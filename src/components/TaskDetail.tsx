@@ -1,15 +1,15 @@
 import { useEffect, useRef, useState } from "react";
 import { useT } from "../i18n";
-import type { TaskDto, TaskStatus } from "../types";
+import type { TaskDto } from "../types";
 import { TrashIcon } from "./Icons";
 
 // App state driving the overlay: edit an existing task, or create a new one
-// from the Backlog "+" or a board context menu. There is no close control;
-// Escape and a backdrop click dismiss through the dialog, and a successful
-// save closes it (App).
+// in the column the "+" or the board context menu named. There is no close
+// control; Escape and a backdrop click dismiss through the dialog, and a
+// successful save closes it (App).
 export type DetailState =
   | { mode: "edit"; task: TaskDto }
-  | { mode: "create"; targetStatus?: TaskStatus };
+  | { mode: "create"; targetStatus: string };
 
 interface TaskDetailProps {
   detail: DetailState;
