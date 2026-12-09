@@ -798,13 +798,13 @@ mod tests {
         );
         assert!(instructions.contains("JustPlan"));
 
-        // tools/list reports the eight-tool catalog in its stable order.
+        // tools/list reports the nine-tool catalog in its stable order.
         let (status, body) = mcp_round_trip(addr, "tools/list", None, None);
         assert!(status.starts_with("HTTP/1.1 200"), "{status}");
         let tools = body["result"]["tools"].as_array().unwrap();
-        assert_eq!(tools.len(), 8);
+        assert_eq!(tools.len(), 9);
         assert_eq!(tools[0]["name"], serde_json::json!("project_list"));
-        assert_eq!(tools[7]["name"], serde_json::json!("task_delete"));
+        assert_eq!(tools[8]["name"], serde_json::json!("task_delete"));
         for tool in tools {
             let name = tool["name"].as_str().unwrap();
             assert!(

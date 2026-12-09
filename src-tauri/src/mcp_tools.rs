@@ -165,6 +165,26 @@ pub(crate) fn catalog() -> Vec<ToolDefinition> {
             annotations: Some(write_annotations(false)),
         },
         ToolDefinition {
+            name: "task_update".to_string(),
+            description: "Updates the title and/or description of a JustPlan task. \
+                Omitted fields keep their current values; status and position stay \
+                owned by task_move."
+                .to_string(),
+            input_schema: json!({
+                "type": "object",
+                "properties": {
+                    "task_id": { "type": "integer", "description": "The task id." },
+                    "title": { "type": "string", "description": "The new task title." },
+                    "description": { "type": "string", "description": "The new task description." }
+                },
+                "required": ["task_id"],
+                "additionalProperties": false,
+            }),
+            title: Some("Update a JustPlan task".to_string()),
+            output_schema: Some(task.clone()),
+            annotations: Some(write_annotations(true)),
+        },
+        ToolDefinition {
             name: "task_move".to_string(),
             description: "Moves a JustPlan task to a column at a zero-based index, \
                 renumbering the affected columns exactly like a board drag. The index is \
@@ -325,6 +345,7 @@ pub(crate) fn dispatch(
         "project_set_avatar" => project_set_avatar(conn, args),
         "task_list" => task_list(conn, args),
         "task_create" => task_create(conn, args),
+        "task_update" => task_update(conn, args),
         "task_move" => task_move(conn, args),
         "task_delete" => task_delete(conn, args),
         other => Err(format!("unknown tool {other}")),
@@ -596,7 +617,7 @@ mod tests {
     // 4.1 — catalog shape.
 
     #[test]
-    fn the_catalog_lists_eight_unique_object_schemas() {
+    fn the_catalog_lists_the_expected_tools() {
         let tools = catalog();
         let names: Vec<&str> = tools.iter().map(|t| t.name.as_str()).collect();
         assert_eq!(
@@ -608,6 +629,7 @@ mod tests {
                 "project_set_avatar",
                 "task_list",
                 "task_create",
+                "task_update",
                 "task_move",
                 "task_delete",
             ]
@@ -705,7 +727,10 @@ mod tests {
             let idempotent = annotations["idempotentHint"].as_bool().unwrap_or(false);
             assert_eq!(
                 idempotent,
-                matches!(tool.name.as_str(), "task_move" | "project_set_avatar"),
+                matches!(
+                    tool.name.as_str(),
+                    "task_move" | "project_set_avatar" | "task_update"
+                ),
                 "{}: idempotent hint",
                 tool.name
             );
@@ -734,6 +759,7 @@ mod tests {
             required("task_create"),
             json!(["project_id", "status", "title", "description"])
         );
+        assert_eq!(required("task_update"), json!(["task_id"]));
         assert_eq!(required("task_move"), json!(["task_id", "status", "index"]));
         assert_eq!(required("task_delete"), json!(["id"]));
         // The status enum mirrors the board columns.
@@ -1304,6 +1330,14 @@ mod tests {
         .unwrap();
         assert_conforms(&value, &schema_of("task_create"));
         let task_id = value["id"].as_i64().unwrap();
+
+        let (value, _) = call(
+            &conn,
+            "task_update",
+            json!({ "task_id": task_id, "title": "Watered" }),
+        )
+        .unwrap();
+        assert_conforms(&value, &schema_of("task_update"));
 
         let (value, _) = call(
             &conn,
