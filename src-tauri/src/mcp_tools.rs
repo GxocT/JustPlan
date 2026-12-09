@@ -12,7 +12,7 @@ use std::path::Path;
 use rusqlite::Connection;
 use serde_json::{json, Map, Value};
 
-use crate::dto::ProjectDto;
+use crate::dto::{ProjectDto, TaskDto};
 use crate::mcp::ToolDefinition;
 use crate::{projects, tasks};
 
@@ -233,7 +233,8 @@ fn delete_annotations() -> Value {
 }
 
 /// JSON Schema 2020-12 for the project wire shape every project tool returns:
-/// the chip label and the `hasImage` flag, never the image data itself.
+/// the chip label and the `has_image` flag, database-aligned field names,
+/// never the image data itself.
 fn project_output_schema() -> Value {
     json!({
         "type": "object",
@@ -241,10 +242,10 @@ fn project_output_schema() -> Value {
             "id": { "type": "integer" },
             "name": { "type": "string" },
             "label": { "type": "string" },
-            "colorIndex": { "type": "integer" },
-            "hasImage": { "type": "boolean" },
+            "color_index": { "type": "integer" },
+            "has_image": { "type": "boolean" },
         },
-        "required": ["id", "name", "label", "colorIndex", "hasImage"],
+        "required": ["id", "name", "label", "color_index", "has_image"],
         "additionalProperties": false,
     })
 }
@@ -256,13 +257,13 @@ fn task_output_schema(statuses: &Value) -> Value {
         "type": "object",
         "properties": {
             "id": { "type": "integer" },
-            "projectId": { "type": "integer" },
+            "project_id": { "type": "integer" },
             "title": { "type": "string" },
             "description": { "type": ["string", "null"] },
             "status": { "type": "string", "enum": statuses },
             "position": { "type": "integer" },
         },
-        "required": ["id", "projectId", "title", "description", "status", "position"],
+        "required": ["id", "project_id", "title", "description", "status", "position"],
         "additionalProperties": false,
     })
 }
@@ -303,9 +304,9 @@ fn avatar_output_schema() -> Value {
         "type": "object",
         "properties": {
             "id": { "type": "integer" },
-            "hasImage": { "type": "boolean" },
+            "has_image": { "type": "boolean" },
         },
-        "required": ["id", "hasImage"],
+        "required": ["id", "has_image"],
         "additionalProperties": false,
     })
 }
@@ -335,15 +336,28 @@ pub(crate) fn dispatch(
     }
 }
 
-/// The wire shape of a project: the chip label and the `hasImage` flag,
-/// never the image data itself.
+/// The wire shape of a project: the chip label and the `has_image` flag,
+/// database-aligned field names, never the image data itself.
 fn project_json(project: &ProjectDto) -> Value {
     json!({
         "id": project.id,
         "name": project.name,
         "label": project.label,
-        "colorIndex": project.color_index,
-        "hasImage": project.icon_image.is_some(),
+        "color_index": project.color_index,
+        "has_image": project.icon_image.is_some(),
+    })
+}
+
+/// The wire shape of a task: database column names verbatim, so the payload
+/// keys read the same as the arguments and the status values.
+fn task_json(task: &TaskDto) -> Value {
+    json!({
+        "id": task.id,
+        "project_id": task.project_id,
+        "title": task.title,
+        "description": task.description,
+        "status": task.status,
+        "position": task.position,
     })
 }
 
@@ -420,7 +434,7 @@ fn project_set_avatar(
     };
     projects::update_project(conn, id, &current.name, current.color_index, Some(&data_url))?;
     Ok((
-        json!({ "id": id, "hasImage": true }),
+        json!({ "id": id, "has_image": true }),
         Some(Change {
             kind: ChangeKind::Project,
             project_id: id,
@@ -449,7 +463,7 @@ fn task_create(
     let description = arg_str(args, "description")?;
     let created = tasks::add_task(conn, project_id, status, title, description)?;
     Ok((
-        serde_json::to_value(&created).map_err(|e| e.to_string())?,
+        task_json(&created),
         Some(Change {
             kind: ChangeKind::Task,
             project_id: created.project_id,
@@ -466,7 +480,7 @@ fn task_move(
     let index = arg_id(args, "index")?;
     let moved = tasks::move_task(conn, task_id, status, index)?;
     Ok((
-        serde_json::to_value(&moved).map_err(|e| e.to_string())?,
+        task_json(&moved),
         Some(Change {
             kind: ChangeKind::TaskMove,
             project_id: moved.project_id,
@@ -691,7 +705,7 @@ mod tests {
 
         let (value, change) = call(&conn, "project_create", json!({ "name": "Kitchen" })).unwrap();
         assert_eq!(value["name"], json!("Kitchen"));
-        assert_eq!(value["hasImage"], json!(false));
+        assert_eq!(value["has_image"], json!(false));
         assert_eq!(
             change,
             Some(Change {
@@ -714,7 +728,7 @@ mod tests {
         assert_eq!(change, None);
         let projects = value["projects"].as_array().unwrap();
         assert_eq!(projects.len(), 1);
-        assert_eq!(projects[0]["hasImage"], json!(true));
+        assert_eq!(projects[0]["has_image"], json!(true));
         // No image data ever leaves through the list.
         assert!(projects[0].get("iconImage").is_none());
         assert!(projects[0].get("icon_image").is_none());
@@ -758,7 +772,7 @@ mod tests {
             json!({ "id": id, "data_url": VALID_IMAGE }),
         )
         .unwrap();
-        assert_eq!(value, json!({ "id": id, "hasImage": true }));
+        assert_eq!(value, json!({ "id": id, "has_image": true }));
         assert_eq!(change.unwrap().kind, ChangeKind::Project);
 
         // A local file goes through the same read-and-validate pipeline.
@@ -773,7 +787,7 @@ mod tests {
             json!({ "id": id, "path": path.to_string_lossy() }),
         )
         .unwrap();
-        assert_eq!(value, json!({ "id": id, "hasImage": true }));
+        assert_eq!(value, json!({ "id": id, "has_image": true }));
 
         // Both or neither source is rejected.
         assert!(call(
@@ -806,7 +820,7 @@ mod tests {
 
         // The previous avatar and the row identity survived.
         let (value, _) = call(&conn, "project_list", json!({})).unwrap();
-        assert_eq!(value["projects"][0]["hasImage"], json!(true));
+        assert_eq!(value["projects"][0]["has_image"], json!(true));
         let stored = projects::get_project(&conn, id).unwrap();
         assert_eq!(stored.icon_image.as_deref(), Some(VALID_IMAGE));
     }
@@ -1018,8 +1032,9 @@ mod tests {
         }
     }
 
-    /// Asserts `value` conforms to `schema`: every required key is present and
-    /// every declared key has a declared type and enum membership.
+    /// Asserts `value` conforms to `schema`: every required key is present,
+    /// every declared key has a declared type and enum membership, and the
+    /// value carries exactly the declared keys.
     fn assert_conforms(value: &Value, schema: &Value) {
         let properties = schema["properties"].as_object().unwrap();
         for key in schema["required"].as_array().unwrap() {
@@ -1029,6 +1044,19 @@ mod tests {
                 .unwrap_or_else(|| panic!("missing required key {key}: {value}"));
             assert_type(entry, properties.get(key).unwrap(), key);
         }
+        let value_keys: std::collections::BTreeSet<String> = value
+            .as_object()
+            .unwrap()
+            .keys()
+            .cloned()
+            .collect();
+        let schema_keys: std::collections::BTreeSet<&String> = properties.keys().collect();
+        let schema_keys: std::collections::BTreeSet<String> =
+            schema_keys.into_iter().cloned().collect();
+        assert_eq!(
+            value_keys, schema_keys,
+            "payload keys and declared schema keys differ: {value}"
+        );
         for (key, schema) in properties {
             if let Some(entry) = value.get(key) {
                 assert_type(entry, schema, key);
