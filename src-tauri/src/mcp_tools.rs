@@ -44,7 +44,7 @@ pub(crate) struct Change {
 
 /// The eight-tool catalog, in the order `tools/list` reports it. The order
 /// is stable for a given build; the argument schemas describe the snake_case
-/// inputs and the output schemas the camelCase payloads `dispatch` returns.
+/// inputs and the output schemas the snake_case payloads `dispatch` returns.
 pub(crate) fn catalog() -> Vec<ToolDefinition> {
     let statuses = serde_json::to_value(tasks::STATUSES).unwrap();
     let task = task_output_schema(&statuses);
@@ -52,7 +52,7 @@ pub(crate) fn catalog() -> Vec<ToolDefinition> {
         ToolDefinition {
             name: "project_list".to_string(),
             description: "Lists all JustPlan projects with their id, name, two-letter \
-                chip label, palette color index and hasImage flag. Call this first to \
+                chip label, palette color index and has_image flag. Call this first to \
                 resolve a project id."
                 .to_string(),
             input_schema: json!({
@@ -128,9 +128,9 @@ pub(crate) fn catalog() -> Vec<ToolDefinition> {
         },
         ToolDefinition {
             name: "task_list".to_string(),
-            description: "Lists every task of one JustPlan project, grouped by the four \
-                board columns in board order. Call this before moving or deleting a task \
-                to resolve a task id."
+            description: "Lists every task of one JustPlan project as an object keyed by \
+                the task status values in board order. Call this before moving or \
+                deleting a task to resolve a task id."
                 .to_string(),
             input_schema: json!({
                 "type": "object",
@@ -141,7 +141,7 @@ pub(crate) fn catalog() -> Vec<ToolDefinition> {
                 "additionalProperties": false,
             }),
             title: Some("List JustPlan tasks".to_string()),
-            output_schema: Some(board_output_schema(&task)),
+            output_schema: Some(board_output_schema(&statuses, &task)),
             annotations: Some(read_annotations()),
         },
         ToolDefinition {
@@ -268,20 +268,15 @@ fn task_output_schema(statuses: &Value) -> Value {
     })
 }
 
-/// JSON Schema 2020-12 for the board payload: the four columns in their
-/// board order, each an array of task DTOs.
-fn board_output_schema(task: &Value) -> Value {
-    let column = || json!({ "type": "array", "items": task });
+/// JSON Schema 2020-12 for the board payload: an object keyed by the status
+/// values themselves, each holding that column's task array. The status list
+/// is the only source of the key names.
+fn board_output_schema(statuses: &Value, task: &Value) -> Value {
     json!({
         "type": "object",
-        "properties": {
-            "backlog": column(),
-            "todo": column(),
-            "inProgress": column(),
-            "done": column(),
-        },
-        "required": ["backlog", "todo", "inProgress", "done"],
-        "additionalProperties": false,
+        "propertyNames": { "enum": statuses },
+        "additionalProperties": { "type": "array", "items": task },
+        "required": statuses,
     })
 }
 
@@ -448,9 +443,16 @@ fn task_list(
 ) -> Result<(Value, Option<Change>), String> {
     let project_id = arg_id(args, "project_id")?;
     projects::get_project(conn, project_id)?;
-    let board = serde_json::to_value(tasks::get_board(conn, project_id)?)
-        .map_err(|e| e.to_string())?;
-    Ok((board, None))
+    // Status-keyed board: the keys are the status values themselves, so the
+    // payload never carries a column name that is not a status.
+    let board: Map<String, Value> = tasks::board_columns(conn, project_id)?
+        .into_iter()
+        .map(|(status, tasks)| {
+            let entries: Vec<Value> = tasks.iter().map(task_json).collect();
+            (status.to_string(), Value::Array(entries))
+        })
+        .collect();
+    Ok((Value::Object(board), None))
 }
 
 fn task_create(
@@ -593,12 +595,11 @@ mod tests {
                 panic!("{} declares no output schema", tool.name)
             });
             assert_eq!(output["type"], json!("object"), "{} output schema", tool.name);
-            assert_eq!(
-                output["additionalProperties"],
-                json!(false),
-                "{} output schema",
-                tool.name
-            );
+            // Every schema is closed: either undeclared keys are refused, or
+            // the keys are restricted to an enum (the status-keyed board).
+            let closed = output["additionalProperties"] == json!(false)
+                || output["propertyNames"]["enum"].as_array().is_some();
+            assert!(closed, "{} output schema is not closed", tool.name);
             assert!(
                 output["required"].as_array().is_some_and(|required| !required.is_empty()),
                 "{} output schema requires nothing",
@@ -620,6 +621,17 @@ mod tests {
                 tool.description
             );
         }
+    }
+
+    #[test]
+    fn the_board_schema_is_derived_from_the_status_list() {
+        let tools = catalog();
+        let tool = tools.iter().find(|tool| tool.name == "task_list").unwrap();
+        let output = tool.output_schema.as_ref().unwrap();
+        let statuses = serde_json::to_value(tasks::STATUSES).unwrap();
+        assert_eq!(output["propertyNames"]["enum"], statuses);
+        assert_eq!(output["required"], statuses);
+        assert_eq!(output["additionalProperties"]["type"], json!("array"));
     }
 
     #[test]
@@ -848,10 +860,18 @@ mod tests {
 
         let (value, change) = call(&conn, "task_list", json!({ "project_id": id })).unwrap();
         assert_eq!(change, None);
-        // The board shape: camelCase columns, TaskDto field names inside.
+        // The board shape: every status is a key, tasks carry snake_case fields.
+        let mut keys: Vec<&str> = value
+            .as_object()
+            .unwrap()
+            .keys()
+            .map(String::as_str)
+            .collect();
+        keys.sort_unstable();
+        assert_eq!(keys, ["backlog", "done", "in_progress", "todo"]);
         assert_eq!(value["todo"].as_array().unwrap().len(), 2);
-        assert!(value["inProgress"].as_array().unwrap().is_empty());
-        assert_eq!(value["todo"][0]["projectId"], json!(id));
+        assert!(value["in_progress"].as_array().unwrap().is_empty());
+        assert_eq!(value["todo"][0]["project_id"], json!(id));
         assert_eq!(value["todo"][0]["title"], json!("One"));
     }
 
@@ -913,7 +933,7 @@ mod tests {
             .map(|t| t["title"].as_str().unwrap())
             .collect();
         assert_eq!(todo_titles, ["C", "B"]);
-        assert_eq!(board["inProgress"][0]["title"], json!("A"));
+        assert_eq!(board["in_progress"][0]["title"], json!("A"));
     }
 
     #[test]
@@ -1032,10 +1052,33 @@ mod tests {
         }
     }
 
-    /// Asserts `value` conforms to `schema`: every required key is present,
-    /// every declared key has a declared type and enum membership, and the
-    /// value carries exactly the declared keys.
+    /// Asserts `value` conforms to `schema`. Two shapes exist: a flat schema
+    /// with declared properties, and the board schema whose keys are the
+    /// status enum and whose values are task arrays.
     fn assert_conforms(value: &Value, schema: &Value) {
+        if schema["propertyNames"]["enum"].as_array().is_some() {
+            let value = value.as_object().unwrap();
+            let enum_values = schema["propertyNames"]["enum"].as_array().unwrap();
+            for (key, entry) in value {
+                assert!(
+                    enum_values.contains(&Value::String(key.clone())),
+                    "board key is not a status value: {key}"
+                );
+                assert_type(entry, &schema["additionalProperties"], key);
+            }
+            let required: std::collections::BTreeSet<String> = schema["required"]
+                .as_array()
+                .unwrap()
+                .iter()
+                .map(|key| key.as_str().unwrap().to_string())
+                .collect();
+            let keys: std::collections::BTreeSet<String> = value.keys().cloned().collect();
+            assert_eq!(
+                keys, required,
+                "board keys and the status list differ: {value:?}"
+            );
+            return;
+        }
         let properties = schema["properties"].as_object().unwrap();
         for key in schema["required"].as_array().unwrap() {
             let key = key.as_str().unwrap();
@@ -1050,9 +1093,8 @@ mod tests {
             .keys()
             .cloned()
             .collect();
-        let schema_keys: std::collections::BTreeSet<&String> = properties.keys().collect();
         let schema_keys: std::collections::BTreeSet<String> =
-            schema_keys.into_iter().cloned().collect();
+            properties.keys().cloned().collect();
         assert_eq!(
             value_keys, schema_keys,
             "payload keys and declared schema keys differ: {value}"
