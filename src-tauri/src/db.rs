@@ -9,7 +9,7 @@ pub const LOG_FILE_NAME: &str = "planner.log";
 
 /// Highest schema version this build understands. Databases above it are
 /// rejected instead of being opened by an older build.
-pub const CURRENT_SCHEMA_VERSION: i64 = 2;
+pub const CURRENT_SCHEMA_VERSION: i64 = 3;
 
 #[derive(Debug)]
 pub struct DbHandle {
@@ -164,6 +164,44 @@ CREATE TABLE settings (
 );
 ";
 
+/// V2 → V3: the `statuses` table becomes the single source of truth for task
+/// statuses. The whole step — seed, capacity trigger and the `tasks` rebuild —
+/// runs inside one transaction (see `migrate`), so a failure part-way leaves
+/// the database at version 2. The explicit column list in the copy keeps
+/// `id` and `created_at`; the rebuilt `tasks` carries the foreign key and no
+/// `CHECK`. The capacity cap lives only here: Rust holds no constant for it,
+/// and the trigger message is count-free so changing the cap touches only SQL.
+pub(crate) const SCHEMA_V2_TO_V3: &str = "
+CREATE TABLE statuses (
+    key TEXT PRIMARY KEY,
+    position INTEGER NOT NULL,
+    label_key TEXT NOT NULL
+);
+INSERT INTO statuses (key, position, label_key) VALUES
+    ('backlog', 0, 'column.backlog'),
+    ('todo', 1, 'column.todo'),
+    ('in_progress', 2, 'column.inProgress'),
+    ('done', 3, 'column.done');
+CREATE TRIGGER statuses_capacity BEFORE INSERT ON statuses
+WHEN (SELECT COUNT(*) FROM statuses) >= 5
+BEGIN
+    SELECT RAISE(ABORT, 'status limit reached');
+END;
+CREATE TABLE tasks_new (
+    id INTEGER PRIMARY KEY,
+    project_id INTEGER NOT NULL REFERENCES projects(id) ON DELETE CASCADE,
+    title TEXT NOT NULL,
+    description TEXT NULL,
+    status TEXT NOT NULL REFERENCES statuses(key),
+    position INTEGER NOT NULL,
+    created_at TEXT NOT NULL
+);
+INSERT INTO tasks_new (id, project_id, title, description, status, position, created_at)
+    SELECT id, project_id, title, description, status, position, created_at FROM tasks;
+DROP TABLE tasks;
+ALTER TABLE tasks_new RENAME TO tasks;
+";
+
 pub(crate) fn current_version(conn: &Connection) -> rusqlite::Result<i64> {
     conn.execute_batch("CREATE TABLE IF NOT EXISTS schema_version (version INTEGER NOT NULL);")?;
     let mut stmt = conn.prepare("SELECT version FROM schema_version")?;
@@ -192,6 +230,17 @@ pub fn migrate(conn: &Connection) -> Result<(), String> {
             .map_err(|e| e.to_string())?;
         conn.execute("INSERT INTO schema_version (version) VALUES (2)", [])
             .map_err(|e| e.to_string())?;
+    }
+    if version < 3 {
+        // One transaction: the statuses seed, the capacity trigger and the
+        // tasks rebuild commit together. A failure part-way rolls the whole
+        // step back and the database stays at version 2.
+        let tx = conn.unchecked_transaction().map_err(|e| e.to_string())?;
+        tx.execute_batch(SCHEMA_V2_TO_V3)
+            .map_err(|e| e.to_string())?;
+        tx.execute("INSERT INTO schema_version (version) VALUES (3)", [])
+            .map_err(|e| e.to_string())?;
+        tx.commit().map_err(|e| e.to_string())?;
     }
     Ok(())
 }
@@ -294,6 +343,44 @@ mod tests {
         conn.execute("INSERT INTO schema_version (version) VALUES (1)", [])
             .unwrap();
     }
+
+    fn write_v2_database_at(path: &Path) {
+        fs::create_dir_all(path.parent().unwrap()).unwrap();
+        let conn = Connection::open(path).unwrap();
+        conn.execute_batch(SCHEMA_V1).unwrap();
+        conn.execute_batch("CREATE TABLE schema_version (version INTEGER NOT NULL);")
+            .unwrap();
+        conn.execute_batch("ALTER TABLE projects ADD COLUMN icon_image TEXT NULL;")
+            .unwrap();
+        conn.execute("INSERT INTO schema_version (version) VALUES (1)", [])
+            .unwrap();
+        conn.execute("INSERT INTO schema_version (version) VALUES (2)", [])
+            .unwrap();
+    }
+
+    fn seed_v2_board(conn: &Connection) {
+        conn.execute_batch(
+            "INSERT INTO projects (id, name, color_index, created_at)
+             VALUES (1, 'Keep', 2, '2026-01-01T00:00:00+00:00');
+             INSERT INTO tasks (id, project_id, title, description, status, position, created_at) VALUES
+                 (10, 1, 'First', 'desc one', 'backlog', 0, '2026-01-02T00:00:00+00:00'),
+                 (11, 1, 'Second', NULL, 'todo', 0, '2026-01-03T00:00:00+00:00'),
+                 (12, 1, 'Third', 'desc three', 'in_progress', 1, '2026-01-04T00:00:00+00:00'),
+                 (13, 1, 'Fourth', '', 'done', 0, '2026-01-05T00:00:00+00:00');",
+        )
+        .unwrap();
+    }
+
+    fn schema_snapshot(conn: &Connection) -> Vec<(String, String, String)> {
+        conn.prepare("SELECT type, name, COALESCE(sql, '') FROM sqlite_master ORDER BY type, name")
+            .unwrap()
+            .query_map([], |row| Ok((row.get(0)?, row.get(1)?, row.get(2)?)))
+            .unwrap()
+            .collect::<Result<Vec<_>, _>>()
+            .unwrap()
+    }
+
+    type TaskRow = (i64, i64, String, Option<String>, String, i64, String);
 
     #[test]
     fn open_existing_migrates_an_older_valid_database() {
@@ -439,5 +526,367 @@ mod tests {
         fs::create_dir_all(&garbage).unwrap();
         fs::write(garbage.join(DB_FILE_NAME), b"not sqlite").unwrap();
         assert!(!validate_database(&garbage.join(DB_FILE_NAME)));
+    }
+
+    #[test]
+    fn status_capacity_trigger_rejects_inserts_past_the_limit() {
+        let root = temp_dir("status-capacity");
+        let handle = open_database(&root.join("data"), &root.join("appdata")).unwrap();
+        let conn = &handle.conn;
+        let seeded: i64 = conn
+            .query_row("SELECT COUNT(*) FROM statuses", [], |row| row.get(0))
+            .unwrap();
+
+        // Insert until the database rejects: the cap lives only in the
+        // migration, so the test never hardcodes the limit number.
+        let mut inserted = 0;
+        let mut rejection = None;
+        for index in 0..64 {
+            match conn.execute(
+                "INSERT INTO statuses (key, position, label_key) VALUES (?1, ?2, 'column.extra')",
+                rusqlite::params![format!("extra-{index}"), 100 + index],
+            ) {
+                Ok(_) => inserted += 1,
+                Err(err) => {
+                    rejection = Some(err);
+                    break;
+                }
+            }
+        }
+        let err = rejection.expect("the capacity trigger must reject an insert past the limit");
+        assert_eq!(
+            err.sqlite_extended_error_code(),
+            Some(rusqlite::ffi::SQLITE_CONSTRAINT_TRIGGER),
+            "unexpected error: {err}"
+        );
+        assert!(
+            err.to_string().contains("status limit reached"),
+            "unexpected message: {err}"
+        );
+        assert!(
+            inserted >= 1,
+            "the seeded rows plus the cap must allow at least one insert"
+        );
+
+        // The rejected insert left the table unchanged: the row count is the
+        // seed plus the accepted inserts, and the next insert is rejected too.
+        let count: i64 = conn
+            .query_row("SELECT COUNT(*) FROM statuses", [], |row| row.get(0))
+            .unwrap();
+        assert_eq!(count, seeded + inserted as i64);
+        assert!(conn
+            .execute(
+                "INSERT INTO statuses (key, position, label_key) VALUES ('extra-again', 200, 'column.extra')",
+                [],
+            )
+            .is_err());
+        let count_after: i64 = conn
+            .query_row("SELECT COUNT(*) FROM statuses", [], |row| row.get(0))
+            .unwrap();
+        assert_eq!(count_after, count);
+    }
+
+    #[test]
+    fn v3_migration_preserves_every_task_row_and_value() {
+        let root = temp_dir("v3-upgrade-rows");
+        let path = root.join("data").join(DB_FILE_NAME);
+        write_v2_database_at(&path);
+        {
+            let conn = Connection::open(&path).unwrap();
+            seed_v2_board(&conn);
+        }
+
+        let handle = open_existing(&path).unwrap();
+
+        assert_eq!(
+            current_version(&handle.conn).unwrap(),
+            CURRENT_SCHEMA_VERSION
+        );
+        let rows: Vec<TaskRow> = handle
+            .conn
+            .prepare(
+                "SELECT id, project_id, title, description, status, position, created_at
+                 FROM tasks ORDER BY id",
+            )
+            .unwrap()
+            .query_map([], |row| {
+                Ok((
+                    row.get(0)?,
+                    row.get(1)?,
+                    row.get(2)?,
+                    row.get(3)?,
+                    row.get(4)?,
+                    row.get(5)?,
+                    row.get(6)?,
+                ))
+            })
+            .unwrap()
+            .collect::<Result<Vec<_>, _>>()
+            .unwrap();
+        assert_eq!(
+            rows,
+            vec![
+                (
+                    10,
+                    1,
+                    "First".to_string(),
+                    Some("desc one".to_string()),
+                    "backlog".to_string(),
+                    0,
+                    "2026-01-02T00:00:00+00:00".to_string()
+                ),
+                (
+                    11,
+                    1,
+                    "Second".to_string(),
+                    None,
+                    "todo".to_string(),
+                    0,
+                    "2026-01-03T00:00:00+00:00".to_string()
+                ),
+                (
+                    12,
+                    1,
+                    "Third".to_string(),
+                    Some("desc three".to_string()),
+                    "in_progress".to_string(),
+                    1,
+                    "2026-01-04T00:00:00+00:00".to_string()
+                ),
+                (
+                    13,
+                    1,
+                    "Fourth".to_string(),
+                    Some(String::new()),
+                    "done".to_string(),
+                    0,
+                    "2026-01-05T00:00:00+00:00".to_string()
+                ),
+            ]
+        );
+        let project: (String, i64, String, Option<String>) = handle
+            .conn
+            .query_row(
+                "SELECT name, color_index, created_at, icon_image FROM projects",
+                [],
+                |row| Ok((row.get(0)?, row.get(1)?, row.get(2)?, row.get(3)?)),
+            )
+            .unwrap();
+        assert_eq!(
+            project,
+            (
+                "Keep".to_string(),
+                2,
+                "2026-01-01T00:00:00+00:00".to_string(),
+                None
+            )
+        );
+    }
+
+    #[test]
+    fn fresh_install_ends_with_the_identical_schema() {
+        let root = temp_dir("v3-fresh-schema");
+        let fresh = open_database(&root.join("data"), &root.join("appdata")).unwrap();
+
+        let upgraded_path = root.join("upgrade").join(DB_FILE_NAME);
+        write_v2_database_at(&upgraded_path);
+        {
+            let conn = Connection::open(&upgraded_path).unwrap();
+            seed_v2_board(&conn);
+        }
+        let upgraded = open_existing(&upgraded_path).unwrap();
+
+        assert_eq!(
+            current_version(&fresh.conn).unwrap(),
+            CURRENT_SCHEMA_VERSION
+        );
+        let seeded: Vec<(String, i64, String)> = fresh
+            .conn
+            .prepare("SELECT key, position, label_key FROM statuses ORDER BY position, key")
+            .unwrap()
+            .query_map([], |row| Ok((row.get(0)?, row.get(1)?, row.get(2)?)))
+            .unwrap()
+            .collect::<Result<Vec<_>, _>>()
+            .unwrap();
+        assert_eq!(
+            seeded,
+            vec![
+                ("backlog".to_string(), 0, "column.backlog".to_string()),
+                ("todo".to_string(), 1, "column.todo".to_string()),
+                (
+                    "in_progress".to_string(),
+                    2,
+                    "column.inProgress".to_string()
+                ),
+                ("done".to_string(), 3, "column.done".to_string()),
+            ]
+        );
+        assert_eq!(
+            schema_snapshot(&fresh.conn),
+            schema_snapshot(&upgraded.conn)
+        );
+    }
+
+    #[test]
+    fn a_failing_v3_step_leaves_the_database_at_version_two() {
+        let root = temp_dir("v3-failed-step");
+        let path = root.join("data").join(DB_FILE_NAME);
+        write_v2_database_at(&path);
+        {
+            let conn = Connection::open(&path).unwrap();
+            seed_v2_board(&conn);
+            // A conflicting object makes the rebuild fail part-way through the
+            // step, after the statuses seed and the trigger already ran.
+            conn.execute_batch("CREATE TABLE tasks_new (blocker INTEGER);")
+                .unwrap();
+        }
+
+        let error = open_existing(&path).unwrap_err();
+        assert!(error.contains("tasks_new"), "unexpected error: {error}");
+
+        let conn = Connection::open(&path).unwrap();
+        assert_eq!(current_version(&conn).unwrap(), 2);
+        // The transaction rolled the whole step back: no statuses table, no
+        // capacity trigger, and the original tasks table is untouched.
+        let statuses_exists: i64 = conn
+            .query_row(
+                "SELECT COUNT(*) FROM sqlite_master WHERE name = 'statuses'",
+                [],
+                |row| row.get(0),
+            )
+            .unwrap();
+        assert_eq!(statuses_exists, 0);
+        let trigger_exists: i64 = conn
+            .query_row(
+                "SELECT COUNT(*) FROM sqlite_master WHERE type = 'trigger'",
+                [],
+                |row| row.get(0),
+            )
+            .unwrap();
+        assert_eq!(trigger_exists, 0);
+        let tasks: Vec<(i64, String)> = conn
+            .prepare("SELECT id, status FROM tasks ORDER BY id")
+            .unwrap()
+            .query_map([], |row| Ok((row.get(0)?, row.get(1)?)))
+            .unwrap()
+            .collect::<Result<Vec<_>, _>>()
+            .unwrap();
+        assert_eq!(
+            tasks,
+            vec![
+                (10, "backlog".to_string()),
+                (11, "todo".to_string()),
+                (12, "in_progress".to_string()),
+                (13, "done".to_string()),
+            ]
+        );
+        // The conflicting placeholder survived untouched.
+        let blocker: i64 = conn
+            .query_row(
+                "SELECT COUNT(*) FROM pragma_table_info('tasks_new') WHERE name = 'blocker'",
+                [],
+                |row| row.get(0),
+            )
+            .unwrap();
+        assert_eq!(blocker, 1);
+    }
+
+    #[test]
+    fn rebuilt_schema_enforces_the_status_foreign_key() {
+        let root = temp_dir("v3-schema-e2e");
+        let handle = open_database(&root.join("data"), &root.join("appdata")).unwrap();
+        let conn = &handle.conn;
+
+        // The foreign-key check reports no violations.
+        let violations: Vec<(String, i64)> = conn
+            .prepare("PRAGMA foreign_key_check")
+            .unwrap()
+            .query_map([], |row| Ok((row.get(0)?, row.get(1)?)))
+            .unwrap()
+            .collect::<Result<Vec<_>, _>>()
+            .unwrap();
+        assert!(
+            violations.is_empty(),
+            "unexpected foreign-key violations: {violations:?}"
+        );
+
+        // The rebuilt table keeps its columns and carries no status CHECK.
+        let columns: Vec<String> = conn
+            .prepare("SELECT name FROM pragma_table_info('tasks') ORDER BY cid")
+            .unwrap()
+            .query_map([], |row| row.get::<_, String>(0))
+            .unwrap()
+            .collect::<Result<Vec<_>, _>>()
+            .unwrap();
+        assert_eq!(
+            columns,
+            vec![
+                "id",
+                "project_id",
+                "title",
+                "description",
+                "status",
+                "position",
+                "created_at"
+            ]
+        );
+        let tasks_sql: String = conn
+            .query_row(
+                "SELECT sql FROM sqlite_master WHERE type = 'table' AND name = 'tasks'",
+                [],
+                |row| row.get(0),
+            )
+            .unwrap();
+        assert!(
+            !tasks_sql.to_ascii_lowercase().contains("check"),
+            "unexpected CHECK in the tasks schema: {tasks_sql}"
+        );
+
+        // A task write with a status absent from the table fails.
+        conn.execute(
+            "INSERT INTO projects (id, name, color_index, created_at)
+             VALUES (1, 'P', 0, '2026-01-01T00:00:00+00:00')",
+            [],
+        )
+        .unwrap();
+        let err = conn
+            .execute(
+                "INSERT INTO tasks (project_id, title, description, status, position, created_at)
+                 VALUES (1, 'Ghost', NULL, 'ghost', 0, '2026-01-02T00:00:00+00:00')",
+                [],
+            )
+            .unwrap_err();
+        assert!(
+            err.to_string().contains("FOREIGN KEY constraint failed"),
+            "unexpected error: {err}"
+        );
+        let task_count: i64 = conn
+            .query_row("SELECT COUNT(*) FROM tasks", [], |row| row.get(0))
+            .unwrap();
+        assert_eq!(task_count, 0);
+
+        // Deleting a status that tasks still reference fails, and both tables
+        // remain unchanged.
+        conn.execute(
+            "INSERT INTO tasks (project_id, title, description, status, position, created_at)
+             VALUES (1, 'Real', NULL, 'todo', 0, '2026-01-03T00:00:00+00:00')",
+            [],
+        )
+        .unwrap();
+        let err = conn
+            .execute("DELETE FROM statuses WHERE key = 'todo'", [])
+            .unwrap_err();
+        assert!(
+            err.to_string().contains("FOREIGN KEY constraint failed"),
+            "unexpected error: {err}"
+        );
+        let status_count: i64 = conn
+            .query_row("SELECT COUNT(*) FROM statuses", [], |row| row.get(0))
+            .unwrap();
+        assert_eq!(status_count, 4);
+        let task_count: i64 = conn
+            .query_row("SELECT COUNT(*) FROM tasks", [], |row| row.get(0))
+            .unwrap();
+        assert_eq!(task_count, 1);
     }
 }
