@@ -7,12 +7,14 @@
 
 use std::sync::Arc;
 
-use serde_json::{json, Value};
+use serde_json::{Value, json};
 use tauri::{AppHandle, Emitter, Manager};
 
 use crate::dto::McpStatusDto;
-use crate::mcp::{McpRuntime, RequestContext, ToolDefinition, ToolFailure, ToolHandler, ToolOutput};
-use crate::{mcp_tools, settings, AppState};
+use crate::mcp::{
+    McpRuntime, RequestContext, ToolDefinition, ToolFailure, ToolHandler, ToolOutput,
+};
+use crate::{AppState, mcp_tools, settings};
 
 /// Event name the frontend listens on; the payload invalidates caches, it
 /// never mutates frontend state directly.
@@ -46,10 +48,9 @@ impl ToolHandler for JustPlanHandler {
         let state = self.app.state::<AppState>();
         // The mutex is released when `with_conn` returns; serialization and
         // the event happen after that, never under the lock.
-        let (value, change) =
-            state
-                .with_conn(|conn| mcp_tools::dispatch(conn, name, arguments))
-                .map_err(|message| ToolFailure { message })?;
+        let (value, change) = state
+            .with_conn(|conn| mcp_tools::dispatch(conn, name, arguments))
+            .map_err(|message| ToolFailure { message })?;
         if let Some(change) = change {
             let payload = json!({
                 "kind": change.kind.as_str(),
@@ -202,9 +203,6 @@ mod tests {
                 "the instructions never mention {needle}"
             );
         }
-        assert_eq!(
-            server_config(1).instructions.as_deref(),
-            Some(INSTRUCTIONS)
-        );
+        assert_eq!(server_config(1).instructions.as_deref(), Some(INSTRUCTIONS));
     }
 }

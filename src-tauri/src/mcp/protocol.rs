@@ -6,7 +6,7 @@
 //! about HTTP framing or the application; the future stdio transport could
 //! reuse it unchanged. Imports `serde_json` only.
 
-use serde_json::{json, Map, Value};
+use serde_json::{Map, Value, json};
 
 use crate::mcp::http::HttpRequest;
 use crate::mcp::{RequestContext, ServerConfig, ToolHandler};
@@ -55,7 +55,7 @@ pub(crate) fn handle_request(
                 PARSE_ERROR,
                 "request body is not valid JSON",
                 None,
-            )
+            );
         }
     };
     if parsed.is_array() {
@@ -76,7 +76,7 @@ pub(crate) fn handle_request(
                 INVALID_REQUEST,
                 "request must be a JSON object",
                 None,
-            )
+            );
         }
     };
     if body.get("jsonrpc").and_then(Value::as_str) != Some("2.0") {
@@ -97,7 +97,7 @@ pub(crate) fn handle_request(
                 INVALID_REQUEST,
                 "method must be a string",
                 None,
-            )
+            );
         }
     };
     // This revision defines no client-to-server notifications: a request
@@ -110,7 +110,7 @@ pub(crate) fn handle_request(
                 INVALID_REQUEST,
                 "this revision defines no notifications; every request needs an id",
                 None,
-            )
+            );
         }
         Some(id) if id.is_string() || id.is_number() => {}
         Some(_) => {
@@ -120,7 +120,7 @@ pub(crate) fn handle_request(
                 INVALID_REQUEST,
                 "id must be a string or a number",
                 None,
-            )
+            );
         }
     }
     let id = echo_id(body);
@@ -171,7 +171,7 @@ pub(crate) fn handle_request(
                      {META_CLIENT_CAPABILITIES}"
                 ),
                 None,
-            )
+            );
         }
     };
     let meta_version = match meta.get(META_PROTOCOL_VERSION).and_then(Value::as_str) {
@@ -183,7 +183,7 @@ pub(crate) fn handle_request(
                 INVALID_PARAMS,
                 &format!("missing {META_PROTOCOL_VERSION} in _meta"),
                 None,
-            )
+            );
         }
     };
     let client_capabilities = match meta.get(META_CLIENT_CAPABILITIES) {
@@ -195,7 +195,7 @@ pub(crate) fn handle_request(
                 INVALID_PARAMS,
                 &format!("missing or invalid {META_CLIENT_CAPABILITIES} in _meta"),
                 None,
-            )
+            );
         }
     };
     let client_info = meta.get(META_CLIENT_INFO).cloned();
@@ -211,7 +211,7 @@ pub(crate) fn handle_request(
                 HEADER_MISMATCH,
                 "missing MCP-Protocol-Version header",
                 None,
-            )
+            );
         }
     };
     if header_version != meta_version {
@@ -246,7 +246,7 @@ pub(crate) fn handle_request(
                 HEADER_MISMATCH,
                 "Mcp-Method header does not match the request method",
                 None,
-            )
+            );
         }
         None => {
             return rpc_error(
@@ -255,7 +255,7 @@ pub(crate) fn handle_request(
                 HEADER_MISMATCH,
                 "missing Mcp-Method header",
                 None,
-            )
+            );
         }
     }
 
@@ -271,7 +271,7 @@ pub(crate) fn handle_request(
                     HEADER_MISMATCH,
                     "Mcp-Name header is not valid",
                     None,
-                )
+                );
             }
             None => {
                 return rpc_error(
@@ -280,7 +280,7 @@ pub(crate) fn handle_request(
                     HEADER_MISMATCH,
                     "missing Mcp-Name header for tools/call",
                     None,
-                )
+                );
             }
         };
         let param_name = body
@@ -358,7 +358,10 @@ fn rpc_error(
         Some(data) => json!({ "code": code, "message": message, "data": data }),
         None => json!({ "code": code, "message": message }),
     };
-    (status, json!({ "jsonrpc": "2.0", "id": id, "error": error }))
+    (
+        status,
+        json!({ "jsonrpc": "2.0", "id": id, "error": error }),
+    )
 }
 
 /// The `_meta` object carrying server identity in every result.
@@ -374,10 +377,7 @@ fn server_info_meta(config: &ServerConfig) -> Value {
 fn discover_result(config: &ServerConfig) -> Value {
     let mut result = Map::new();
     result.insert("resultType".to_string(), json!("complete"));
-    result.insert(
-        "supportedVersions".to_string(),
-        json!([PROTOCOL_VERSION]),
-    );
+    result.insert("supportedVersions".to_string(), json!([PROTOCOL_VERSION]));
     result.insert(
         "capabilities".to_string(),
         json!({
@@ -447,10 +447,13 @@ fn call_tool(
                 INVALID_PARAMS,
                 "tools/call requires a params object",
                 None,
-            )
+            );
         }
     };
-    let name = params.get("name").and_then(Value::as_str).unwrap_or_default();
+    let name = params
+        .get("name")
+        .and_then(Value::as_str)
+        .unwrap_or_default();
     // Unknown tool: a protocol error, not a tool failure. The catalog scan
     // lives here so an adapter cannot forget it.
     if !handler.list_tools(ctx).iter().any(|tool| tool.name == name) {
@@ -465,15 +468,7 @@ fn call_tool(
     let arguments = match params.get("arguments") {
         None => json!({}),
         Some(value) if value.is_object() => value.clone(),
-        Some(_) => {
-            return rpc_error(
-                400,
-                id,
-                INVALID_PARAMS,
-                "arguments must be an object",
-                None,
-            )
-        }
+        Some(_) => return rpc_error(400, id, INVALID_PARAMS, "arguments must be an object", None),
     };
 
     match handler.call_tool(name, &arguments, ctx) {
@@ -504,7 +499,6 @@ fn call_tool(
         ),
     }
 }
-
 
 #[cfg(test)]
 mod tests {
@@ -561,12 +555,12 @@ mod tests {
             _arguments: &Value,
             _ctx: &RequestContext,
         ) -> Result<ToolOutput, ToolFailure> {
-            if let Some((tool, message)) = &self.failure_for {
-                if *tool == name {
-                    return Err(ToolFailure {
-                        message: (*message).to_string(),
-                    });
-                }
+            if let Some((tool, message)) = &self.failure_for
+                && *tool == name
+            {
+                return Err(ToolFailure {
+                    message: (*message).to_string(),
+                });
             }
             Ok(ToolOutput {
                 value: json!({ "echo": name }),
@@ -599,7 +593,10 @@ mod tests {
     /// The mirrored headers of a fully valid request; `tool` adds `Mcp-Name`.
     fn headers(method: &str, tool: Option<&str>) -> Vec<(String, String)> {
         let mut headers = vec![
-            ("MCP-Protocol-Version".to_string(), PROTOCOL_VERSION.to_string()),
+            (
+                "MCP-Protocol-Version".to_string(),
+                PROTOCOL_VERSION.to_string(),
+            ),
             ("Mcp-Method".to_string(), method.to_string()),
         ];
         if let Some(tool) = tool {
@@ -608,11 +605,7 @@ mod tests {
         headers
     }
 
-    fn call(
-        handler: &FakeHandler,
-        body: &Value,
-        headers: &[(String, String)],
-    ) -> (u16, Value) {
+    fn call(handler: &FakeHandler, body: &Value, headers: &[(String, String)]) -> (u16, Value) {
         call_with(&config(), handler, body, headers)
     }
 
@@ -641,9 +634,9 @@ mod tests {
 
     #[test]
     fn invalid_json_is_a_parse_error_with_a_null_id() {
-        let mut reader = BufReader::new(
-            Cursor::new(b"POST /mcp HTTP/1.1\r\nContent-Length: 5\r\n\r\n{bad}".to_vec()),
-        );
+        let mut reader = BufReader::new(Cursor::new(
+            b"POST /mcp HTTP/1.1\r\nContent-Length: 5\r\n\r\n{bad}".to_vec(),
+        ));
         let req = crate::mcp::http::read_request(&mut reader).unwrap();
         let (status, body) = handle_request(&FakeHandler::new(), &config(), &req);
         assert_eq!(status, 400);
@@ -784,7 +777,10 @@ mod tests {
         let (status, resp) = call(&FakeHandler::new(), &probe, &headers(method, None));
         assert_eq!(status, 200);
         assert_eq!(resp["id"], json!("server-discover-probe-1"));
-        assert_eq!(resp["result"]["supportedVersions"], json!([PROTOCOL_VERSION]));
+        assert_eq!(
+            resp["result"]["supportedVersions"],
+            json!([PROTOCOL_VERSION])
+        );
 
         // `params._meta` wins when both locations are present.
         let mut both = body_for(method, json!(1));
@@ -828,20 +824,27 @@ mod tests {
         both["_meta"]["io.modelcontextprotocol/protocolVersion"] = json!("2025-03-26");
         let (status, body) = call(&FakeHandler::new(), &both, &mismatch);
         assert_eq!((status, error_code(&body)), (400, VERSION_NOT_SUPPORTED));
-        assert_eq!(body["error"]["data"]["supported"], json!([PROTOCOL_VERSION]));
+        assert_eq!(
+            body["error"]["data"]["supported"],
+            json!([PROTOCOL_VERSION])
+        );
         assert_eq!(body["error"]["data"]["requested"], json!("2025-03-26"));
     }
 
     #[test]
     fn the_method_header_must_be_present_and_match() {
         let body = body_for("tools/list", json!(1));
-        let only_version = [
-            ("MCP-Protocol-Version".to_string(), PROTOCOL_VERSION.to_string()),
-        ];
+        let only_version = [(
+            "MCP-Protocol-Version".to_string(),
+            PROTOCOL_VERSION.to_string(),
+        )];
         let (status, resp) = call(&FakeHandler::new(), &body, &only_version);
         assert_eq!((status, error_code(&resp)), (400, HEADER_MISMATCH));
         let mismatch = [
-            ("MCP-Protocol-Version".to_string(), PROTOCOL_VERSION.to_string()),
+            (
+                "MCP-Protocol-Version".to_string(),
+                PROTOCOL_VERSION.to_string(),
+            ),
             ("Mcp-Method".to_string(), "server/discover".to_string()),
         ];
         let (status, resp) = call(&FakeHandler::new(), &body, &mismatch);
@@ -862,7 +865,10 @@ mod tests {
             },
         });
         let base = [
-            ("MCP-Protocol-Version".to_string(), PROTOCOL_VERSION.to_string()),
+            (
+                "MCP-Protocol-Version".to_string(),
+                PROTOCOL_VERSION.to_string(),
+            ),
             ("Mcp-Method".to_string(), method.to_string()),
         ];
         // Missing header.
@@ -870,7 +876,10 @@ mod tests {
         assert_eq!((status, error_code(&resp)), (400, HEADER_MISMATCH));
         // Mismatched name.
         let mismatch = [
-            ("MCP-Protocol-Version".to_string(), PROTOCOL_VERSION.to_string()),
+            (
+                "MCP-Protocol-Version".to_string(),
+                PROTOCOL_VERSION.to_string(),
+            ),
             ("Mcp-Method".to_string(), method.to_string()),
             ("Mcp-Name".to_string(), "task_create".to_string()),
         ];
@@ -878,9 +887,15 @@ mod tests {
         assert_eq!((status, error_code(&resp)), (400, HEADER_MISMATCH));
         // The Base64-sentinel form decodes before comparison.
         let sentinel = [
-            ("MCP-Protocol-Version".to_string(), PROTOCOL_VERSION.to_string()),
+            (
+                "MCP-Protocol-Version".to_string(),
+                PROTOCOL_VERSION.to_string(),
+            ),
             ("Mcp-Method".to_string(), method.to_string()),
-            ("Mcp-Name".to_string(), "=?base64?cHJvamVjdF9saXN0?=".to_string()),
+            (
+                "Mcp-Name".to_string(),
+                "=?base64?cHJvamVjdF9saXN0?=".to_string(),
+            ),
         ];
         let (status, body) = call(&FakeHandler::new(), &body, &sentinel);
         assert_eq!(status, 200);
@@ -909,10 +924,12 @@ mod tests {
             let (status, body) = call(&FakeHandler::new(), &body, &headers);
             assert_eq!(status, 400, "cursor {cursor} was accepted");
             assert_eq!(error_code(&body), INVALID_PARAMS);
-            assert!(body["error"]["message"]
-                .as_str()
-                .unwrap()
-                .contains("does not paginate"));
+            assert!(
+                body["error"]["message"]
+                    .as_str()
+                    .unwrap()
+                    .contains("does not paginate")
+            );
         }
         // No params at all, and params without a cursor, list unchanged.
         for params in [None, Some(json!({ "limit": 5 }))] {
@@ -962,19 +979,11 @@ mod tests {
         let method = "server/discover";
         let body = body_for(method, json!(1));
         let (_, with) = call(&FakeHandler::new(), &body, &headers(method, None));
-        assert_eq!(
-            with["result"]["instructions"],
-            json!("Lists the projects.")
-        );
+        assert_eq!(with["result"]["instructions"], json!("Lists the projects."));
 
         let mut silent = config();
         silent.instructions = None;
-        let (_, without) = call_with(
-            &silent,
-            &FakeHandler::new(),
-            &body,
-            &headers(method, None),
-        );
+        let (_, without) = call_with(&silent, &FakeHandler::new(), &body, &headers(method, None));
         assert!(without["result"].get("instructions").is_none());
     }
 
@@ -991,7 +1000,7 @@ mod tests {
         assert_eq!(tools[0]["name"], json!("project_list"));
         assert_eq!(tools[1]["name"], json!("task_create"));
         for tool in tools {
-            assert!(tool["description"].as_str().unwrap().len() > 0);
+            assert!(!tool["description"].as_str().unwrap().is_empty());
             assert_eq!(tool["inputSchema"]["type"], json!("object"));
         }
         assert_eq!(first["result"]["resultType"], json!("complete"));
@@ -1039,7 +1048,11 @@ mod tests {
         let tool = "project_list";
         let mut body = body_for("tools/call", json!(1));
         body["params"] = json!({ "name": tool, "arguments": {} });
-        let (status, body) = call(&FakeHandler::new(), &body, &headers("tools/call", Some(tool)));
+        let (status, body) = call(
+            &FakeHandler::new(),
+            &body,
+            &headers("tools/call", Some(tool)),
+        );
         assert_eq!(status, 200);
         let result = &body["result"];
         assert_eq!(result["resultType"], json!("complete"));
@@ -1085,18 +1098,23 @@ mod tests {
         let tool = "project_list";
         let mut body = body_for("tools/call", json!(1));
         body["params"] = json!({ "name": tool, "arguments": "none" });
-        let (status, body) = call(&FakeHandler::new(), &body, &headers("tools/call", Some(tool)));
+        let (status, body) = call(
+            &FakeHandler::new(),
+            &body,
+            &headers("tools/call", Some(tool)),
+        );
         assert_eq!(status, 400);
         assert_eq!(error_code(&body), INVALID_PARAMS);
 
         // Absent arguments behave like an empty object.
         let mut body = body_for("tools/call", json!(1));
         body["params"] = json!({ "name": tool });
-        let (status, body) = call(&FakeHandler::new(), &body, &headers("tools/call", Some(tool)));
-        assert_eq!(status, 200);
-        assert_eq!(
-            body["result"]["structuredContent"],
-            json!({ "echo": tool })
+        let (status, body) = call(
+            &FakeHandler::new(),
+            &body,
+            &headers("tools/call", Some(tool)),
         );
+        assert_eq!(status, 200);
+        assert_eq!(body["result"]["structuredContent"], json!({ "echo": tool }));
     }
 }

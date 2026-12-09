@@ -10,7 +10,7 @@
 use std::path::Path;
 
 use rusqlite::Connection;
-use serde_json::{json, Map, Value};
+use serde_json::{Map, Value, json};
 
 use crate::dto::{ProjectDto, TaskDto};
 use crate::mcp::ToolDefinition;
@@ -483,9 +483,7 @@ fn project_set_avatar(
     // three fields together.
     let current = projects::get_project(conn, id)?;
     let data_url = match (args.get("data_url"), args.get("path")) {
-        (Some(_), Some(_)) => {
-            return Err("provide exactly one of data_url or path".to_string())
-        }
+        (Some(_), Some(_)) => return Err("provide exactly one of data_url or path".to_string()),
         (Some(url), None) => url
             .as_str()
             .ok_or_else(|| "argument `data_url` must be a string".to_string())?
@@ -501,7 +499,13 @@ fn project_set_avatar(
         }
         (None, None) => return Err("provide one of data_url or path".to_string()),
     };
-    projects::update_project(conn, id, &current.name, current.color_index, Some(&data_url))?;
+    projects::update_project(
+        conn,
+        id,
+        &current.name,
+        current.color_index,
+        Some(&data_url),
+    )?;
     Ok((
         json!({ "id": id, "has_image": true }),
         Some(Change {
@@ -629,9 +633,9 @@ fn arg_opt_str<'a>(args: &'a Map<String, Value>, key: &str) -> Result<Option<&'a
 /// A required integer argument; fractional and string values are rejected.
 fn arg_id(args: &Map<String, Value>, key: &str) -> Result<i64, String> {
     match args.get(key) {
-        Some(Value::Number(number)) => number.as_i64().ok_or_else(|| {
-            format!("argument `{key}` must be an integer")
-        }),
+        Some(Value::Number(number)) => number
+            .as_i64()
+            .ok_or_else(|| format!("argument `{key}` must be an integer")),
         _ => Err(format!("argument `{key}` must be an integer")),
     }
 }
@@ -704,17 +708,25 @@ mod tests {
                 "{} has no title",
                 tool.name
             );
-            let output = tool.output_schema.as_ref().unwrap_or_else(|| {
-                panic!("{} declares no output schema", tool.name)
-            });
-            assert_eq!(output["type"], json!("object"), "{} output schema", tool.name);
+            let output = tool
+                .output_schema
+                .as_ref()
+                .unwrap_or_else(|| panic!("{} declares no output schema", tool.name));
+            assert_eq!(
+                output["type"],
+                json!("object"),
+                "{} output schema",
+                tool.name
+            );
             // Every schema is closed: either undeclared keys are refused, or
             // the keys are restricted to an enum (the status-keyed board).
             let closed = output["additionalProperties"] == json!(false)
                 || output["propertyNames"]["enum"].as_array().is_some();
             assert!(closed, "{} output schema is not closed", tool.name);
             assert!(
-                output["required"].as_array().is_some_and(|required| !required.is_empty()),
+                output["required"]
+                    .as_array()
+                    .is_some_and(|required| !required.is_empty()),
                 "{} output schema requires nothing",
                 tool.name
             );
@@ -831,7 +843,10 @@ mod tests {
     fn project_create_enforces_the_name_rule_and_reports_a_change() {
         let (conn, _) = seeded_db("tools-create-name");
         let error = call(&conn, "project_create", json!({ "name": "A" })).unwrap_err();
-        assert!(error.contains("two characters"), "unexpected error: {error}");
+        assert!(
+            error.contains("two characters"),
+            "unexpected error: {error}"
+        );
 
         let (value, change) = call(&conn, "project_create", json!({ "name": "Kitchen" })).unwrap();
         assert_eq!(value["name"], json!("Kitchen"));
@@ -879,9 +894,7 @@ mod tests {
         // Color only: the name survives.
         let (value, _) = project_update(
             &conn,
-            json!({ "id": id, "color_index": 3 })
-                .as_object()
-                .unwrap(),
+            json!({ "id": id, "color_index": 3 }).as_object().unwrap(),
         )
         .unwrap();
         assert_eq!(value["name"], json!("Home Office"));
@@ -911,19 +924,19 @@ mod tests {
         let (conn, id) = seeded_db("tools-project-update-invalid");
 
         // Id only: no field to change.
-        let error = project_update(&conn, json!({ "id": id }).as_object().unwrap())
-            .unwrap_err();
+        let error = project_update(&conn, json!({ "id": id }).as_object().unwrap()).unwrap_err();
         assert!(
             error.contains("name") && error.contains("color_index"),
             "unexpected error: {error}"
         );
 
         // A name below two characters fails the existing rule.
-        let short = project_update(&conn, json!({ "id": id, "name": "A" })
-            .as_object()
-            .unwrap())
-        .unwrap_err();
-        assert!(short.contains("two characters"), "unexpected error: {short}");
+        let short = project_update(&conn, json!({ "id": id, "name": "A" }).as_object().unwrap())
+            .unwrap_err();
+        assert!(
+            short.contains("two characters"),
+            "unexpected error: {short}"
+        );
 
         // A palette entry outside the range fails the existing rule.
         let color = project_update(
@@ -936,9 +949,10 @@ mod tests {
         assert!(color.contains("out of range"), "unexpected error: {color}");
 
         // A missing project fails the existence pre-check.
-        let missing = project_update(&conn, json!({ "id": 999, "name": "Loft" })
-            .as_object()
-            .unwrap())
+        let missing = project_update(
+            &conn,
+            json!({ "id": 999, "name": "Loft" }).as_object().unwrap(),
+        )
         .unwrap_err();
         assert!(missing.contains("not found"), "unexpected error: {missing}");
 
@@ -1022,12 +1036,14 @@ mod tests {
         assert_eq!(value, json!({ "id": id, "has_image": true }));
 
         // Both or neither source is rejected.
-        assert!(call(
-            &conn,
-            "project_set_avatar",
-            json!({ "id": id, "data_url": VALID_IMAGE, "path": "x" })
-        )
-        .is_err());
+        assert!(
+            call(
+                &conn,
+                "project_set_avatar",
+                json!({ "id": id, "data_url": VALID_IMAGE, "path": "x" })
+            )
+            .is_err()
+        );
         assert!(call(&conn, "project_set_avatar", json!({ "id": id })).is_err());
     }
 
@@ -1161,8 +1177,8 @@ mod tests {
         let task_id = created["id"].as_i64().unwrap();
 
         // Id only: no field to change, and the row stays untouched.
-        let error = task_update(&conn, json!({ "task_id": task_id }).as_object().unwrap())
-            .unwrap_err();
+        let error =
+            task_update(&conn, json!({ "task_id": task_id }).as_object().unwrap()).unwrap_err();
         assert!(
             error.contains("title") && error.contains("description"),
             "unexpected error: {error}"
@@ -1193,9 +1209,12 @@ mod tests {
         );
 
         // A wrong-typed field is refused by the argument helper.
-        let wrong_type = task_update(&conn, json!({ "task_id": task_id, "title": 5 })
-            .as_object()
-            .unwrap())
+        let wrong_type = task_update(
+            &conn,
+            json!({ "task_id": task_id, "title": 5 })
+                .as_object()
+                .unwrap(),
+        )
         .unwrap_err();
         assert!(
             wrong_type.contains("must be a string"),
@@ -1203,9 +1222,10 @@ mod tests {
         );
 
         // A missing task fails the existence pre-check.
-        let missing = task_update(&conn, json!({ "task_id": 999, "title": "x" })
-            .as_object()
-            .unwrap())
+        let missing = task_update(
+            &conn,
+            json!({ "task_id": 999, "title": "x" }).as_object().unwrap(),
+        )
         .unwrap_err();
         assert!(missing.contains("not found"), "unexpected error: {missing}");
 
@@ -1235,9 +1255,11 @@ mod tests {
             .unwrap();
             assert_eq!(change.unwrap().kind, ChangeKind::Task);
             let (board, _) = call(&conn, "task_list", json!({ "project_id": id })).unwrap();
-            ids.push(board["todo"].as_array().unwrap().last().unwrap()["id"]
-                .as_i64()
-                .unwrap());
+            ids.push(
+                board["todo"].as_array().unwrap().last().unwrap()["id"]
+                    .as_i64()
+                    .unwrap(),
+            );
         }
 
         // Same column: C to the front.
@@ -1288,9 +1310,11 @@ mod tests {
             )
             .unwrap();
             let (board, _) = call(&conn, "task_list", json!({ "project_id": id })).unwrap();
-            ids.push(board["backlog"].as_array().unwrap().last().unwrap()["id"]
-                .as_i64()
-                .unwrap());
+            ids.push(
+                board["backlog"].as_array().unwrap().last().unwrap()["id"]
+                    .as_i64()
+                    .unwrap(),
+            );
         }
 
         let missing = call(&conn, "task_delete", json!({ "id": 999 })).unwrap_err();
@@ -1323,7 +1347,9 @@ mod tests {
         // Reads.
         assert_eq!(call(&conn, "project_list", json!({})).unwrap().1, None);
         assert_eq!(
-            call(&conn, "task_list", json!({ "project_id": id })).unwrap().1,
+            call(&conn, "task_list", json!({ "project_id": id }))
+                .unwrap()
+                .1,
             None
         );
         // Mutations.
@@ -1349,8 +1375,14 @@ mod tests {
         // as Err with no partial result.
         assert!(call(&conn, "project_delete", json!({ "id": 999 })).is_err());
         assert!(call(&conn, "task_delete", json!({ "id": 999 })).is_err());
-        assert!(call(&conn, "task_move", json!({ "task_id": 1, "status": "todo", "index": "x" }))
-            .is_err());
+        assert!(
+            call(
+                &conn,
+                "task_move",
+                json!({ "task_id": 1, "status": "todo", "index": "x" })
+            )
+            .is_err()
+        );
         assert!(call(&conn, "project_set_avatar", json!({ "id": id })).is_err());
         assert!(call(&conn, "no_such_tool", json!({})).is_err());
         // The database is untouched.
@@ -1382,12 +1414,12 @@ mod tests {
                 "{key} is not one of its enum values: {value}"
             );
         }
-        if let Some(items) = schema["items"].as_object() {
-            if let Some(array) = value.as_array() {
-                let items = Value::Object(items.clone());
-                for entry in array {
-                    assert_type(entry, &items, key);
-                }
+        if let Some(items) = schema["items"].as_object()
+            && let Some(array) = value.as_array()
+        {
+            let items = Value::Object(items.clone());
+            for entry in array {
+                assert_type(entry, &items, key);
             }
         }
     }
@@ -1427,14 +1459,9 @@ mod tests {
                 .unwrap_or_else(|| panic!("missing required key {key}: {value}"));
             assert_type(entry, properties.get(key).unwrap(), key);
         }
-        let value_keys: std::collections::BTreeSet<String> = value
-            .as_object()
-            .unwrap()
-            .keys()
-            .cloned()
-            .collect();
-        let schema_keys: std::collections::BTreeSet<String> =
-            properties.keys().cloned().collect();
+        let value_keys: std::collections::BTreeSet<String> =
+            value.as_object().unwrap().keys().cloned().collect();
+        let schema_keys: std::collections::BTreeSet<String> = properties.keys().cloned().collect();
         assert_eq!(
             value_keys, schema_keys,
             "payload keys and declared schema keys differ: {value}"

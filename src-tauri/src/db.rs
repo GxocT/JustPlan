@@ -109,7 +109,9 @@ fn inspect_schema(conn: &Connection) -> Result<i64, String> {
         return Err("not a JustPlan database: missing schema_version".to_string());
     }
     let version: Option<i64> = conn
-        .query_row("SELECT MAX(version) FROM schema_version", [], |row| row.get(0))
+        .query_row("SELECT MAX(version) FROM schema_version", [], |row| {
+            row.get(0)
+        })
         .map_err(|e| format!("not a JustPlan database: {e}"))?;
     let version = version
         .filter(|version| *version >= 1)
@@ -130,7 +132,11 @@ fn log_chosen_path(handle: &DbHandle) {
     );
     eprint!("{line}");
     let log_path = handle.path.with_file_name(LOG_FILE_NAME);
-    if let Ok(mut file) = fs::OpenOptions::new().create(true).append(true).open(log_path) {
+    if let Ok(mut file) = fs::OpenOptions::new()
+        .create(true)
+        .append(true)
+        .open(log_path)
+    {
         use std::io::Write;
         let _ = file.write_all(line.as_bytes());
     }
@@ -298,7 +304,10 @@ mod tests {
         let handle = open_existing(&path).unwrap();
 
         assert_eq!(handle.path, path);
-        assert_eq!(current_version(&handle.conn).unwrap(), CURRENT_SCHEMA_VERSION);
+        assert_eq!(
+            current_version(&handle.conn).unwrap(),
+            CURRENT_SCHEMA_VERSION
+        );
         let columns: Vec<String> = handle
             .conn
             .prepare("SELECT name FROM pragma_table_info('projects') ORDER BY cid")
@@ -319,14 +328,20 @@ mod tests {
         let handle = open_existing(&path).unwrap();
 
         assert_eq!(handle.path, path);
-        assert_eq!(current_version(&handle.conn).unwrap(), CURRENT_SCHEMA_VERSION);
+        assert_eq!(
+            current_version(&handle.conn).unwrap(),
+            CURRENT_SCHEMA_VERSION
+        );
     }
 
     #[test]
     fn open_existing_rejects_a_missing_file() {
         let dir = temp_dir("open-existing-missing");
         let error = open_existing(&dir.join(DB_FILE_NAME)).unwrap_err();
-        assert!(error.contains("no database file"), "unexpected error: {error}");
+        assert!(
+            error.contains("no database file"),
+            "unexpected error: {error}"
+        );
     }
 
     #[test]

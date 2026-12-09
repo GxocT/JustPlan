@@ -201,10 +201,7 @@ fn load_database(state: State<AppState>, path: String) -> Result<DatabaseInfoDto
 }
 
 #[tauri::command]
-fn mcp_status(
-    state: State<AppState>,
-    runtime: State<McpRuntime>,
-) -> Result<McpStatusDto, String> {
+fn mcp_status(state: State<AppState>, runtime: State<McpRuntime>) -> Result<McpStatusDto, String> {
     mcp_justplan::mcp_status(&state, &runtime, None)
 }
 
@@ -366,11 +363,7 @@ mod tests {
         let mut current = opened_state(&first);
         let moved = root.join("archive").join("my plan.sqlite");
         drop(open_database(&root.join("archive"), &root.join("archive")).unwrap());
-        fs::rename(
-            root.join("archive").join(db::DB_FILE_NAME),
-            &moved,
-        )
-        .unwrap();
+        fs::rename(root.join("archive").join(db::DB_FILE_NAME), &moved).unwrap();
         let config = ConfigPaths::new(&root.join("config"), &root.join("config-app"));
         let moved_text = moved.to_string_lossy().to_string();
 
@@ -415,7 +408,10 @@ mod tests {
         assert_eq!(info.directory, root.join("data").display().to_string());
         assert_eq!(
             info.path,
-            root.join("data").join(db::DB_FILE_NAME).display().to_string()
+            root.join("data")
+                .join(db::DB_FILE_NAME)
+                .display()
+                .to_string()
         );
     }
 
@@ -468,10 +464,7 @@ mod tests {
                 .join("config-app")
                 .join(crate::config::CONFIG_FILE_NAME),
         };
-        let second_file_text = second
-            .join(db::DB_FILE_NAME)
-            .to_string_lossy()
-            .to_string();
+        let second_file_text = second.join(db::DB_FILE_NAME).to_string_lossy().to_string();
 
         let error = swap_database(&mut current, &config, &second_file_text).unwrap_err();
 
@@ -503,10 +496,7 @@ mod tests {
     struct AcceptAll;
 
     impl crate::mcp::ToolHandler for AcceptAll {
-        fn list_tools(
-            &self,
-            _ctx: &crate::mcp::RequestContext,
-        ) -> Vec<crate::mcp::ToolDefinition> {
+        fn list_tools(&self, _ctx: &crate::mcp::RequestContext) -> Vec<crate::mcp::ToolDefinition> {
             vec![]
         }
 
@@ -660,10 +650,7 @@ mod tests {
     }
 
     impl crate::mcp::ToolHandler for RecordingHandler {
-        fn list_tools(
-            &self,
-            _ctx: &crate::mcp::RequestContext,
-        ) -> Vec<crate::mcp::ToolDefinition> {
+        fn list_tools(&self, _ctx: &crate::mcp::RequestContext) -> Vec<crate::mcp::ToolDefinition> {
             crate::mcp_tools::catalog()
         }
 
@@ -673,12 +660,9 @@ mod tests {
             arguments: &serde_json::Value,
             _ctx: &crate::mcp::RequestContext,
         ) -> Result<crate::mcp::ToolOutput, crate::mcp::ToolFailure> {
-            let conn = self
-                .conn
-                .lock()
-                .map_err(|e| crate::mcp::ToolFailure {
-                    message: e.to_string(),
-                })?;
+            let conn = self.conn.lock().map_err(|e| crate::mcp::ToolFailure {
+                message: e.to_string(),
+            })?;
             let (value, change) = crate::mcp_tools::dispatch(&conn, name, arguments)
                 .map_err(|message| crate::mcp::ToolFailure { message })?;
             drop(conn);
@@ -782,7 +766,10 @@ mod tests {
         assert!(status.starts_with("HTTP/1.1 200"), "{status}");
         let result = &body["result"];
         assert_eq!(result["resultType"], serde_json::json!("complete"));
-        assert_eq!(result["supportedVersions"][0], serde_json::json!("2026-07-28"));
+        assert_eq!(
+            result["supportedVersions"][0],
+            serde_json::json!("2026-07-28")
+        );
         // Identity is `_meta`-only; no top-level `serverInfo` field.
         assert!(result.get("serverInfo").is_none());
         assert_eq!(
@@ -808,7 +795,9 @@ mod tests {
         for tool in tools {
             let name = tool["name"].as_str().unwrap();
             assert!(
-                tool["title"].as_str().is_some_and(|title| !title.is_empty()),
+                tool["title"]
+                    .as_str()
+                    .is_some_and(|title| !title.is_empty()),
                 "{name} has no title"
             );
             assert_eq!(
@@ -858,9 +847,7 @@ mod tests {
         );
         assert!(status.starts_with("HTTP/1.1 200"), "{status}");
         assert_eq!(body["result"]["isError"], serde_json::json!(false));
-        let project_id = body["result"]["structuredContent"]["id"]
-            .as_i64()
-            .unwrap();
+        let project_id = body["result"]["structuredContent"]["id"].as_i64().unwrap();
         assert_eq!(
             body["result"]["structuredContent"]["has_image"],
             serde_json::json!(false)
@@ -883,7 +870,10 @@ mod tests {
         );
         assert!(status.starts_with("HTTP/1.1 200"), "{status}");
         let task_id = body["result"]["structuredContent"]["id"].as_i64().unwrap();
-        assert_eq!(body["result"]["structuredContent"]["status"], serde_json::json!("todo"));
+        assert_eq!(
+            body["result"]["structuredContent"]["status"],
+            serde_json::json!("todo")
+        );
 
         // task_move into Backlog
         let (status, body) = mcp_round_trip(
@@ -896,7 +886,10 @@ mod tests {
             None,
         );
         assert!(status.starts_with("HTTP/1.1 200"), "{status}");
-        assert_eq!(body["result"]["structuredContent"]["status"], serde_json::json!("backlog"));
+        assert_eq!(
+            body["result"]["structuredContent"]["status"],
+            serde_json::json!("backlog")
+        );
 
         // task_list shows the board: the task sits in Backlog, To-Do is empty.
         let (status, body) = mcp_round_trip(
@@ -918,7 +911,10 @@ mod tests {
             None,
         );
         assert!(status.starts_with("HTTP/1.1 200"), "{status}");
-        assert_eq!(body["result"]["structuredContent"]["deleted"], serde_json::json!(true));
+        assert_eq!(
+            body["result"]["structuredContent"]["deleted"],
+            serde_json::json!(true)
+        );
 
         // project_delete cascades
         let (status, body) = mcp_round_trip(
@@ -928,7 +924,10 @@ mod tests {
             None,
         );
         assert!(status.starts_with("HTTP/1.1 200"), "{status}");
-        assert_eq!(body["result"]["structuredContent"]["deleted"], serde_json::json!(true));
+        assert_eq!(
+            body["result"]["structuredContent"]["deleted"],
+            serde_json::json!(true)
+        );
 
         // A desynchronized Mcp-Method header is refused before routing.
         let (status, body) = mcp_round_trip(addr, "tools/list", None, Some("tools/call"));

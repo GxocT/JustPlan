@@ -1,9 +1,13 @@
-use rusqlite::{params, Connection, OptionalExtension};
+use rusqlite::{Connection, OptionalExtension, params};
 
 pub fn get_setting(conn: &Connection, key: &str) -> Result<Option<String>, String> {
-    conn.query_row("SELECT value FROM settings WHERE key = ?1", params![key], |row| row.get(0))
-        .optional()
-        .map_err(|e| e.to_string())
+    conn.query_row(
+        "SELECT value FROM settings WHERE key = ?1",
+        params![key],
+        |row| row.get(0),
+    )
+    .optional()
+    .map_err(|e| e.to_string())
 }
 
 pub fn set_setting(conn: &Connection, key: &str, value: &str) -> Result<(), String> {
@@ -39,8 +43,19 @@ mod tests {
         drop(conn);
 
         let conn = Connection::open(&db_path).unwrap();
-        assert_eq!(get_setting(&conn, "week_collapsed").unwrap().as_deref(), Some("1"));
-        assert_eq!(get_setting(&conn, "last_active_project").unwrap().as_deref(), Some("7"));
-        assert_eq!(get_setting(&conn, "theme").unwrap().as_deref(), Some("light"));
+        assert_eq!(
+            get_setting(&conn, "week_collapsed").unwrap().as_deref(),
+            Some("1")
+        );
+        assert_eq!(
+            get_setting(&conn, "last_active_project")
+                .unwrap()
+                .as_deref(),
+            Some("7")
+        );
+        assert_eq!(
+            get_setting(&conn, "theme").unwrap().as_deref(),
+            Some("light")
+        );
     }
 }

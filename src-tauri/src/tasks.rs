@@ -1,4 +1,4 @@
-use rusqlite::{params, Connection, OptionalExtension};
+use rusqlite::{Connection, OptionalExtension, params};
 
 use crate::db::now_iso;
 use crate::dto::{BoardDto, TaskDto};
@@ -65,7 +65,8 @@ fn tasks_in(conn: &Connection, project_id: i64, status: &str) -> Result<Vec<Task
             })
         })
         .map_err(|e| e.to_string())?;
-    rows.collect::<Result<Vec<_>, _>>().map_err(|e| e.to_string())
+    rows.collect::<Result<Vec<_>, _>>()
+        .map_err(|e| e.to_string())
 }
 
 /// Creates a task appended at the end of its column. Both title and
@@ -192,9 +193,7 @@ pub fn move_task(
 
 fn column_ids(conn: &Connection, project_id: i64, status: &str) -> Result<Vec<i64>, String> {
     let mut stmt = conn
-        .prepare(
-            "SELECT id FROM tasks WHERE project_id = ?1 AND status = ?2 ORDER BY position, id",
-        )
+        .prepare("SELECT id FROM tasks WHERE project_id = ?1 AND status = ?2 ORDER BY position, id")
         .map_err(|e| e.to_string())?;
     stmt.query_map(params![project_id, status], |row| row.get::<_, i64>(0))
         .map_err(|e| e.to_string())?
