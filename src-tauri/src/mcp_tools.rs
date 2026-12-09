@@ -403,6 +403,38 @@ fn project_create(
     ))
 }
 
+fn project_update(
+    conn: &Connection,
+    args: &Map<String, Value>,
+) -> Result<(Value, Option<Change>), String> {
+    let id = arg_id(args, "id")?;
+    // Existence pre-check; the current row supplies the field the call omits
+    // and the avatar that `update_project` rewrites alongside it.
+    let current = projects::get_project(conn, id)?;
+    let name = arg_opt_str(args, "name")?;
+    let color_index = match args.get("color_index") {
+        Some(_) => Some(arg_id(args, "color_index")?),
+        None => None,
+    };
+    if name.is_none() && color_index.is_none() {
+        return Err("provide at least one of name or color_index".to_string());
+    }
+    let updated = projects::update_project(
+        conn,
+        id,
+        name.unwrap_or(&current.name),
+        color_index.unwrap_or(current.color_index),
+        current.icon_image.as_deref(),
+    )?;
+    Ok((
+        project_json(&updated),
+        Some(Change {
+            kind: ChangeKind::Project,
+            project_id: updated.id,
+        }),
+    ))
+}
+
 fn project_delete(
     conn: &Connection,
     args: &Map<String, Value>,
@@ -788,6 +820,108 @@ mod tests {
                 project_id: value["id"].as_i64().unwrap(),
             })
         );
+    }
+
+    #[test]
+    fn project_update_replaces_only_the_provided_fields() {
+        let (conn, id) = seeded_db("tools-project-update");
+        call(
+            &conn,
+            "project_set_avatar",
+            json!({ "id": id, "data_url": VALID_IMAGE }),
+        )
+        .unwrap();
+        let original_color = projects::get_project(&conn, id).unwrap().color_index;
+
+        // Name only: the color and the avatar survive, the label follows.
+        let (value, change) = project_update(
+            &conn,
+            json!({ "id": id, "name": "Home Office" })
+                .as_object()
+                .unwrap(),
+        )
+        .unwrap();
+        assert_eq!(value["name"], json!("Home Office"));
+        assert_eq!(value["label"], json!("HO"));
+        assert_eq!(value["color_index"], json!(original_color));
+        assert_eq!(value["has_image"], json!(true));
+        assert_eq!(
+            change,
+            Some(Change {
+                kind: ChangeKind::Project,
+                project_id: id,
+            })
+        );
+
+        // Color only: the name survives.
+        let (value, _) = project_update(
+            &conn,
+            json!({ "id": id, "color_index": 3 })
+                .as_object()
+                .unwrap(),
+        )
+        .unwrap();
+        assert_eq!(value["name"], json!("Home Office"));
+        assert_eq!(value["color_index"], json!(3));
+        assert_eq!(value["has_image"], json!(true));
+
+        // Both at once: both are replaced.
+        let (value, _) = project_update(
+            &conn,
+            json!({ "id": id, "name": "Garden Party", "color_index": 7 })
+                .as_object()
+                .unwrap(),
+        )
+        .unwrap();
+        assert_eq!(value["name"], json!("Garden Party"));
+        assert_eq!(value["label"], json!("GP"));
+        assert_eq!(value["color_index"], json!(7));
+        assert_eq!(value["has_image"], json!(true));
+
+        // The stored avatar itself is untouched.
+        let stored = projects::get_project(&conn, id).unwrap();
+        assert_eq!(stored.icon_image.as_deref(), Some(VALID_IMAGE));
+    }
+
+    #[test]
+    fn project_update_rejects_an_id_only_call_and_invalid_values() {
+        let (conn, id) = seeded_db("tools-project-update-invalid");
+
+        // Id only: no field to change.
+        let error = project_update(&conn, json!({ "id": id }).as_object().unwrap())
+            .unwrap_err();
+        assert!(
+            error.contains("name") && error.contains("color_index"),
+            "unexpected error: {error}"
+        );
+
+        // A name below two characters fails the existing rule.
+        let short = project_update(&conn, json!({ "id": id, "name": "A" })
+            .as_object()
+            .unwrap())
+        .unwrap_err();
+        assert!(short.contains("two characters"), "unexpected error: {short}");
+
+        // A palette entry outside the range fails the existing rule.
+        let color = project_update(
+            &conn,
+            json!({ "id": id, "color_index": projects::PALETTE_LEN })
+                .as_object()
+                .unwrap(),
+        )
+        .unwrap_err();
+        assert!(color.contains("out of range"), "unexpected error: {color}");
+
+        // A missing project fails the existence pre-check.
+        let missing = project_update(&conn, json!({ "id": 999, "name": "Loft" })
+            .as_object()
+            .unwrap())
+        .unwrap_err();
+        assert!(missing.contains("not found"), "unexpected error: {missing}");
+
+        // The row stayed untouched throughout.
+        let stored = projects::get_project(&conn, id).unwrap();
+        assert_eq!(stored.name, "Garden");
     }
 
     #[test]
