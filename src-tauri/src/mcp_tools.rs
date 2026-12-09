@@ -1,7 +1,7 @@
 //! JustPlan tool catalog and pure dispatch.
 //!
 //! Sits between the generic `mcp/` module and the app layer: it knows the
-//! eight tools, extracts and validates their arguments by hand, calls the
+//! ten tools, extracts and validates their arguments by hand, calls the
 //! same `projects::*` / `tasks::*` functions the UI uses, and reports every
 //! mutation as a [`Change`] the adapter turns into an `mcp:changed` event.
 //! It never sees the socket or Tauri, and `dispatch` is a pure function over
@@ -10,7 +10,7 @@
 use std::path::Path;
 
 use rusqlite::Connection;
-use serde_json::{json, Map, Value};
+use serde_json::{Map, Value, json};
 
 use crate::dto::{ProjectDto, TaskDto};
 use crate::mcp::ToolDefinition;
@@ -42,7 +42,7 @@ pub(crate) struct Change {
     pub project_id: i64,
 }
 
-/// The eight-tool catalog, in the order `tools/list` reports it. The order
+/// The ten-tool catalog, in the order `tools/list` reports it. The order
 /// is stable for a given build; the argument schemas describe the snake_case
 /// inputs and the output schemas the snake_case payloads `dispatch` returns.
 pub(crate) fn catalog() -> Vec<ToolDefinition> {
@@ -87,6 +87,26 @@ pub(crate) fn catalog() -> Vec<ToolDefinition> {
             title: Some("Create a JustPlan project".to_string()),
             output_schema: Some(project_output_schema()),
             annotations: Some(write_annotations(false)),
+        },
+        ToolDefinition {
+            name: "project_update".to_string(),
+            description: "Updates the name and/or palette color index of a JustPlan \
+                project. Omitted fields keep their current values; the avatar is \
+                unchanged."
+                .to_string(),
+            input_schema: json!({
+                "type": "object",
+                "properties": {
+                    "id": { "type": "integer", "description": "The project id." },
+                    "name": { "type": "string", "description": "The new project name." },
+                    "color_index": { "type": "integer", "description": "The new palette color index." }
+                },
+                "required": ["id"],
+                "additionalProperties": false,
+            }),
+            title: Some("Update a JustPlan project".to_string()),
+            output_schema: Some(project_output_schema()),
+            annotations: Some(write_annotations(true)),
         },
         ToolDefinition {
             name: "project_delete".to_string(),
@@ -163,6 +183,26 @@ pub(crate) fn catalog() -> Vec<ToolDefinition> {
             title: Some("Create a JustPlan task".to_string()),
             output_schema: Some(task.clone()),
             annotations: Some(write_annotations(false)),
+        },
+        ToolDefinition {
+            name: "task_update".to_string(),
+            description: "Updates the title and/or description of a JustPlan task. \
+                Omitted fields keep their current values; status and position stay \
+                owned by task_move."
+                .to_string(),
+            input_schema: json!({
+                "type": "object",
+                "properties": {
+                    "task_id": { "type": "integer", "description": "The task id." },
+                    "title": { "type": "string", "description": "The new task title." },
+                    "description": { "type": "string", "description": "The new task description." }
+                },
+                "required": ["task_id"],
+                "additionalProperties": false,
+            }),
+            title: Some("Update a JustPlan task".to_string()),
+            output_schema: Some(task.clone()),
+            annotations: Some(write_annotations(true)),
         },
         ToolDefinition {
             name: "task_move".to_string(),
@@ -321,10 +361,12 @@ pub(crate) fn dispatch(
     match tool {
         "project_list" => project_list(conn, args),
         "project_create" => project_create(conn, args),
+        "project_update" => project_update(conn, args),
         "project_delete" => project_delete(conn, args),
         "project_set_avatar" => project_set_avatar(conn, args),
         "task_list" => task_list(conn, args),
         "task_create" => task_create(conn, args),
+        "task_update" => task_update(conn, args),
         "task_move" => task_move(conn, args),
         "task_delete" => task_delete(conn, args),
         other => Err(format!("unknown tool {other}")),
@@ -382,6 +424,38 @@ fn project_create(
     ))
 }
 
+fn project_update(
+    conn: &Connection,
+    args: &Map<String, Value>,
+) -> Result<(Value, Option<Change>), String> {
+    let id = arg_id(args, "id")?;
+    // Existence pre-check; the current row supplies the field the call omits
+    // and the avatar that `update_project` rewrites alongside it.
+    let current = projects::get_project(conn, id)?;
+    let name = arg_opt_str(args, "name")?;
+    let color_index = match args.get("color_index") {
+        Some(_) => Some(arg_id(args, "color_index")?),
+        None => None,
+    };
+    if name.is_none() && color_index.is_none() {
+        return Err("provide at least one of name or color_index".to_string());
+    }
+    let updated = projects::update_project(
+        conn,
+        id,
+        name.unwrap_or(&current.name),
+        color_index.unwrap_or(current.color_index),
+        current.icon_image.as_deref(),
+    )?;
+    Ok((
+        project_json(&updated),
+        Some(Change {
+            kind: ChangeKind::Project,
+            project_id: updated.id,
+        }),
+    ))
+}
+
 fn project_delete(
     conn: &Connection,
     args: &Map<String, Value>,
@@ -409,9 +483,7 @@ fn project_set_avatar(
     // three fields together.
     let current = projects::get_project(conn, id)?;
     let data_url = match (args.get("data_url"), args.get("path")) {
-        (Some(_), Some(_)) => {
-            return Err("provide exactly one of data_url or path".to_string())
-        }
+        (Some(_), Some(_)) => return Err("provide exactly one of data_url or path".to_string()),
         (Some(url), None) => url
             .as_str()
             .ok_or_else(|| "argument `data_url` must be a string".to_string())?
@@ -427,7 +499,13 @@ fn project_set_avatar(
         }
         (None, None) => return Err("provide one of data_url or path".to_string()),
     };
-    projects::update_project(conn, id, &current.name, current.color_index, Some(&data_url))?;
+    projects::update_project(
+        conn,
+        id,
+        &current.name,
+        current.color_index,
+        Some(&data_url),
+    )?;
     Ok((
         json!({ "id": id, "has_image": true }),
         Some(Change {
@@ -469,6 +547,31 @@ fn task_create(
         Some(Change {
             kind: ChangeKind::Task,
             project_id: created.project_id,
+        }),
+    ))
+}
+
+fn task_update(
+    conn: &Connection,
+    args: &Map<String, Value>,
+) -> Result<(Value, Option<Change>), String> {
+    let task_id = arg_id(args, "task_id")?;
+    // Existence pre-check; the current row supplies whatever the call omits.
+    let current = tasks::get_task(conn, task_id)?;
+    let title = arg_opt_str(args, "title")?;
+    let description = arg_opt_str(args, "description")?;
+    if title.is_none() && description.is_none() {
+        return Err("provide at least one of title or description".to_string());
+    }
+    // A legacy NULL description has no value to carry over; the empty
+    // fallback is rejected by the non-empty rule inside `update_task`.
+    let description = description.unwrap_or(current.description.as_deref().unwrap_or(""));
+    let updated = tasks::update_task(conn, task_id, title.unwrap_or(&current.title), description)?;
+    Ok((
+        task_json(&updated),
+        Some(Change {
+            kind: ChangeKind::Task,
+            project_id: updated.project_id,
         }),
     ))
 }
@@ -515,12 +618,24 @@ fn arg_str<'a>(args: &'a Map<String, Value>, key: &str) -> Result<&'a str, Strin
         .ok_or_else(|| format!("argument `{key}` must be a string"))
 }
 
+/// An optional string argument: a missing key is `None`, a present key must
+/// still be a string.
+fn arg_opt_str<'a>(args: &'a Map<String, Value>, key: &str) -> Result<Option<&'a str>, String> {
+    match args.get(key) {
+        None => Ok(None),
+        Some(value) => value
+            .as_str()
+            .map(Some)
+            .ok_or_else(|| format!("argument `{key}` must be a string")),
+    }
+}
+
 /// A required integer argument; fractional and string values are rejected.
 fn arg_id(args: &Map<String, Value>, key: &str) -> Result<i64, String> {
     match args.get(key) {
-        Some(Value::Number(number)) => number.as_i64().ok_or_else(|| {
-            format!("argument `{key}` must be an integer")
-        }),
+        Some(Value::Number(number)) => number
+            .as_i64()
+            .ok_or_else(|| format!("argument `{key}` must be an integer")),
         _ => Err(format!("argument `{key}` must be an integer")),
     }
 }
@@ -559,7 +674,7 @@ mod tests {
     // 4.1 — catalog shape.
 
     #[test]
-    fn the_catalog_lists_eight_unique_object_schemas() {
+    fn the_catalog_lists_the_expected_tools() {
         let tools = catalog();
         let names: Vec<&str> = tools.iter().map(|t| t.name.as_str()).collect();
         assert_eq!(
@@ -567,10 +682,12 @@ mod tests {
             [
                 "project_list",
                 "project_create",
+                "project_update",
                 "project_delete",
                 "project_set_avatar",
                 "task_list",
                 "task_create",
+                "task_update",
                 "task_move",
                 "task_delete",
             ]
@@ -591,17 +708,25 @@ mod tests {
                 "{} has no title",
                 tool.name
             );
-            let output = tool.output_schema.as_ref().unwrap_or_else(|| {
-                panic!("{} declares no output schema", tool.name)
-            });
-            assert_eq!(output["type"], json!("object"), "{} output schema", tool.name);
+            let output = tool
+                .output_schema
+                .as_ref()
+                .unwrap_or_else(|| panic!("{} declares no output schema", tool.name));
+            assert_eq!(
+                output["type"],
+                json!("object"),
+                "{} output schema",
+                tool.name
+            );
             // Every schema is closed: either undeclared keys are refused, or
             // the keys are restricted to an enum (the status-keyed board).
             let closed = output["additionalProperties"] == json!(false)
                 || output["propertyNames"]["enum"].as_array().is_some();
             assert!(closed, "{} output schema is not closed", tool.name);
             assert!(
-                output["required"].as_array().is_some_and(|required| !required.is_empty()),
+                output["required"]
+                    .as_array()
+                    .is_some_and(|required| !required.is_empty()),
                 "{} output schema requires nothing",
                 tool.name
             );
@@ -668,7 +793,10 @@ mod tests {
             let idempotent = annotations["idempotentHint"].as_bool().unwrap_or(false);
             assert_eq!(
                 idempotent,
-                matches!(tool.name.as_str(), "task_move" | "project_set_avatar"),
+                matches!(
+                    tool.name.as_str(),
+                    "task_move" | "project_set_avatar" | "task_update" | "project_update"
+                ),
                 "{}: idempotent hint",
                 tool.name
             );
@@ -690,6 +818,7 @@ mod tests {
         };
         assert_eq!(required("project_list"), Value::Null);
         assert_eq!(required("project_create"), json!(["name"]));
+        assert_eq!(required("project_update"), json!(["id"]));
         assert_eq!(required("project_delete"), json!(["id"]));
         assert_eq!(required("project_set_avatar"), json!(["id"]));
         assert_eq!(required("task_list"), json!(["project_id"]));
@@ -697,6 +826,7 @@ mod tests {
             required("task_create"),
             json!(["project_id", "status", "title", "description"])
         );
+        assert_eq!(required("task_update"), json!(["task_id"]));
         assert_eq!(required("task_move"), json!(["task_id", "status", "index"]));
         assert_eq!(required("task_delete"), json!(["id"]));
         // The status enum mirrors the board columns.
@@ -713,7 +843,10 @@ mod tests {
     fn project_create_enforces_the_name_rule_and_reports_a_change() {
         let (conn, _) = seeded_db("tools-create-name");
         let error = call(&conn, "project_create", json!({ "name": "A" })).unwrap_err();
-        assert!(error.contains("two characters"), "unexpected error: {error}");
+        assert!(
+            error.contains("two characters"),
+            "unexpected error: {error}"
+        );
 
         let (value, change) = call(&conn, "project_create", json!({ "name": "Kitchen" })).unwrap();
         assert_eq!(value["name"], json!("Kitchen"));
@@ -725,6 +858,107 @@ mod tests {
                 project_id: value["id"].as_i64().unwrap(),
             })
         );
+    }
+
+    #[test]
+    fn project_update_replaces_only_the_provided_fields() {
+        let (conn, id) = seeded_db("tools-project-update");
+        call(
+            &conn,
+            "project_set_avatar",
+            json!({ "id": id, "data_url": VALID_IMAGE }),
+        )
+        .unwrap();
+        let original_color = projects::get_project(&conn, id).unwrap().color_index;
+
+        // Name only: the color and the avatar survive, the label follows.
+        let (value, change) = project_update(
+            &conn,
+            json!({ "id": id, "name": "Home Office" })
+                .as_object()
+                .unwrap(),
+        )
+        .unwrap();
+        assert_eq!(value["name"], json!("Home Office"));
+        assert_eq!(value["label"], json!("HO"));
+        assert_eq!(value["color_index"], json!(original_color));
+        assert_eq!(value["has_image"], json!(true));
+        assert_eq!(
+            change,
+            Some(Change {
+                kind: ChangeKind::Project,
+                project_id: id,
+            })
+        );
+
+        // Color only: the name survives.
+        let (value, _) = project_update(
+            &conn,
+            json!({ "id": id, "color_index": 3 }).as_object().unwrap(),
+        )
+        .unwrap();
+        assert_eq!(value["name"], json!("Home Office"));
+        assert_eq!(value["color_index"], json!(3));
+        assert_eq!(value["has_image"], json!(true));
+
+        // Both at once: both are replaced.
+        let (value, _) = project_update(
+            &conn,
+            json!({ "id": id, "name": "Garden Party", "color_index": 7 })
+                .as_object()
+                .unwrap(),
+        )
+        .unwrap();
+        assert_eq!(value["name"], json!("Garden Party"));
+        assert_eq!(value["label"], json!("GP"));
+        assert_eq!(value["color_index"], json!(7));
+        assert_eq!(value["has_image"], json!(true));
+
+        // The stored avatar itself is untouched.
+        let stored = projects::get_project(&conn, id).unwrap();
+        assert_eq!(stored.icon_image.as_deref(), Some(VALID_IMAGE));
+    }
+
+    #[test]
+    fn project_update_rejects_an_id_only_call_and_invalid_values() {
+        let (conn, id) = seeded_db("tools-project-update-invalid");
+
+        // Id only: no field to change.
+        let error = project_update(&conn, json!({ "id": id }).as_object().unwrap()).unwrap_err();
+        assert!(
+            error.contains("name") && error.contains("color_index"),
+            "unexpected error: {error}"
+        );
+
+        // A name below two characters fails the existing rule.
+        let short = project_update(&conn, json!({ "id": id, "name": "A" }).as_object().unwrap())
+            .unwrap_err();
+        assert!(
+            short.contains("two characters"),
+            "unexpected error: {short}"
+        );
+
+        // A palette entry outside the range fails the existing rule.
+        let color = project_update(
+            &conn,
+            json!({ "id": id, "color_index": projects::PALETTE_LEN })
+                .as_object()
+                .unwrap(),
+        )
+        .unwrap_err();
+        assert!(color.contains("out of range"), "unexpected error: {color}");
+
+        // A missing project fails the existence pre-check.
+        let missing = project_update(
+            &conn,
+            json!({ "id": 999, "name": "Loft" }).as_object().unwrap(),
+        )
+        .unwrap_err();
+        assert!(missing.contains("not found"), "unexpected error: {missing}");
+
+        // The row stayed untouched throughout.
+        let stored = projects::get_project(&conn, id).unwrap();
+        assert_eq!(stored.name, "Garden");
     }
 
     #[test]
@@ -802,12 +1036,14 @@ mod tests {
         assert_eq!(value, json!({ "id": id, "has_image": true }));
 
         // Both or neither source is rejected.
-        assert!(call(
-            &conn,
-            "project_set_avatar",
-            json!({ "id": id, "data_url": VALID_IMAGE, "path": "x" })
-        )
-        .is_err());
+        assert!(
+            call(
+                &conn,
+                "project_set_avatar",
+                json!({ "id": id, "data_url": VALID_IMAGE, "path": "x" })
+            )
+            .is_err()
+        );
         assert!(call(&conn, "project_set_avatar", json!({ "id": id })).is_err());
     }
 
@@ -876,6 +1112,130 @@ mod tests {
     }
 
     #[test]
+    fn task_update_replaces_only_the_provided_fields() {
+        let (conn, project_id) = seeded_db("tools-task-update");
+        let (created, _) = call(
+            &conn,
+            "task_create",
+            json!({ "project_id": project_id, "status": "todo", "title": "Old", "description": "Old desc" }),
+        )
+        .unwrap();
+        let task_id = created["id"].as_i64().unwrap();
+
+        // Title only: the description, status and position survive.
+        let (value, change) = task_update(
+            &conn,
+            json!({ "task_id": task_id, "title": "New" })
+                .as_object()
+                .unwrap(),
+        )
+        .unwrap();
+        assert_eq!(value["title"], json!("New"));
+        assert_eq!(value["description"], json!("Old desc"));
+        assert_eq!(value["status"], json!("todo"));
+        assert_eq!(value["position"], created["position"]);
+        assert_eq!(
+            change,
+            Some(Change {
+                kind: ChangeKind::Task,
+                project_id,
+            })
+        );
+
+        // Description only: the title survives.
+        let (value, _) = task_update(
+            &conn,
+            json!({ "task_id": task_id, "description": "New desc" })
+                .as_object()
+                .unwrap(),
+        )
+        .unwrap();
+        assert_eq!(value["title"], json!("New"));
+        assert_eq!(value["description"], json!("New desc"));
+
+        // Both at once: both are replaced.
+        let (value, _) = task_update(
+            &conn,
+            json!({ "task_id": task_id, "title": "Latest", "description": "Latest desc" })
+                .as_object()
+                .unwrap(),
+        )
+        .unwrap();
+        assert_eq!(value["title"], json!("Latest"));
+        assert_eq!(value["description"], json!("Latest desc"));
+    }
+
+    #[test]
+    fn task_update_rejects_an_id_only_call_and_empty_fields() {
+        let (conn, project_id) = seeded_db("tools-task-update-invalid");
+        let (created, _) = call(
+            &conn,
+            "task_create",
+            json!({ "project_id": project_id, "status": "todo", "title": "Keep", "description": "Kept" }),
+        )
+        .unwrap();
+        let task_id = created["id"].as_i64().unwrap();
+
+        // Id only: no field to change, and the row stays untouched.
+        let error =
+            task_update(&conn, json!({ "task_id": task_id }).as_object().unwrap()).unwrap_err();
+        assert!(
+            error.contains("title") && error.contains("description"),
+            "unexpected error: {error}"
+        );
+
+        // Empty-after-trim fields fail the existing non-empty rule.
+        let blank_title = task_update(
+            &conn,
+            json!({ "task_id": task_id, "title": "  " })
+                .as_object()
+                .unwrap(),
+        )
+        .unwrap_err();
+        assert!(
+            blank_title.contains("must not be empty"),
+            "unexpected error: {blank_title}"
+        );
+        let blank_desc = task_update(
+            &conn,
+            json!({ "task_id": task_id, "description": " " })
+                .as_object()
+                .unwrap(),
+        )
+        .unwrap_err();
+        assert!(
+            blank_desc.contains("must not be empty"),
+            "unexpected error: {blank_desc}"
+        );
+
+        // A wrong-typed field is refused by the argument helper.
+        let wrong_type = task_update(
+            &conn,
+            json!({ "task_id": task_id, "title": 5 })
+                .as_object()
+                .unwrap(),
+        )
+        .unwrap_err();
+        assert!(
+            wrong_type.contains("must be a string"),
+            "unexpected error: {wrong_type}"
+        );
+
+        // A missing task fails the existence pre-check.
+        let missing = task_update(
+            &conn,
+            json!({ "task_id": 999, "title": "x" }).as_object().unwrap(),
+        )
+        .unwrap_err();
+        assert!(missing.contains("not found"), "unexpected error: {missing}");
+
+        // None of the failures touched the row.
+        let stored = tasks::get_task(&conn, task_id).unwrap();
+        assert_eq!(stored.title, "Keep");
+        assert_eq!(stored.description.as_deref(), Some("Kept"));
+    }
+
+    #[test]
     fn task_list_requires_an_existing_project() {
         let (conn, _) = seeded_db("tools-task-list-missing");
         let error = call(&conn, "task_list", json!({ "project_id": 999 })).unwrap_err();
@@ -895,9 +1255,11 @@ mod tests {
             .unwrap();
             assert_eq!(change.unwrap().kind, ChangeKind::Task);
             let (board, _) = call(&conn, "task_list", json!({ "project_id": id })).unwrap();
-            ids.push(board["todo"].as_array().unwrap().last().unwrap()["id"]
-                .as_i64()
-                .unwrap());
+            ids.push(
+                board["todo"].as_array().unwrap().last().unwrap()["id"]
+                    .as_i64()
+                    .unwrap(),
+            );
         }
 
         // Same column: C to the front.
@@ -948,9 +1310,11 @@ mod tests {
             )
             .unwrap();
             let (board, _) = call(&conn, "task_list", json!({ "project_id": id })).unwrap();
-            ids.push(board["backlog"].as_array().unwrap().last().unwrap()["id"]
-                .as_i64()
-                .unwrap());
+            ids.push(
+                board["backlog"].as_array().unwrap().last().unwrap()["id"]
+                    .as_i64()
+                    .unwrap(),
+            );
         }
 
         let missing = call(&conn, "task_delete", json!({ "id": 999 })).unwrap_err();
@@ -983,7 +1347,9 @@ mod tests {
         // Reads.
         assert_eq!(call(&conn, "project_list", json!({})).unwrap().1, None);
         assert_eq!(
-            call(&conn, "task_list", json!({ "project_id": id })).unwrap().1,
+            call(&conn, "task_list", json!({ "project_id": id }))
+                .unwrap()
+                .1,
             None
         );
         // Mutations.
@@ -1009,8 +1375,14 @@ mod tests {
         // as Err with no partial result.
         assert!(call(&conn, "project_delete", json!({ "id": 999 })).is_err());
         assert!(call(&conn, "task_delete", json!({ "id": 999 })).is_err());
-        assert!(call(&conn, "task_move", json!({ "task_id": 1, "status": "todo", "index": "x" }))
-            .is_err());
+        assert!(
+            call(
+                &conn,
+                "task_move",
+                json!({ "task_id": 1, "status": "todo", "index": "x" })
+            )
+            .is_err()
+        );
         assert!(call(&conn, "project_set_avatar", json!({ "id": id })).is_err());
         assert!(call(&conn, "no_such_tool", json!({})).is_err());
         // The database is untouched.
@@ -1042,12 +1414,12 @@ mod tests {
                 "{key} is not one of its enum values: {value}"
             );
         }
-        if let Some(items) = schema["items"].as_object() {
-            if let Some(array) = value.as_array() {
-                let items = Value::Object(items.clone());
-                for entry in array {
-                    assert_type(entry, &items, key);
-                }
+        if let Some(items) = schema["items"].as_object()
+            && let Some(array) = value.as_array()
+        {
+            let items = Value::Object(items.clone());
+            for entry in array {
+                assert_type(entry, &items, key);
             }
         }
     }
@@ -1087,14 +1459,9 @@ mod tests {
                 .unwrap_or_else(|| panic!("missing required key {key}: {value}"));
             assert_type(entry, properties.get(key).unwrap(), key);
         }
-        let value_keys: std::collections::BTreeSet<String> = value
-            .as_object()
-            .unwrap()
-            .keys()
-            .cloned()
-            .collect();
-        let schema_keys: std::collections::BTreeSet<String> =
-            properties.keys().cloned().collect();
+        let value_keys: std::collections::BTreeSet<String> =
+            value.as_object().unwrap().keys().cloned().collect();
+        let schema_keys: std::collections::BTreeSet<String> = properties.keys().cloned().collect();
         assert_eq!(
             value_keys, schema_keys,
             "payload keys and declared schema keys differ: {value}"
@@ -1128,6 +1495,14 @@ mod tests {
 
         let (value, _) = call(
             &conn,
+            "project_update",
+            json!({ "id": project_id, "name": "Kitchen Sink" }),
+        )
+        .unwrap();
+        assert_conforms(&value, &schema_of("project_update"));
+
+        let (value, _) = call(
+            &conn,
             "project_set_avatar",
             json!({ "id": project_id, "data_url": VALID_IMAGE }),
         )
@@ -1147,6 +1522,14 @@ mod tests {
         .unwrap();
         assert_conforms(&value, &schema_of("task_create"));
         let task_id = value["id"].as_i64().unwrap();
+
+        let (value, _) = call(
+            &conn,
+            "task_update",
+            json!({ "task_id": task_id, "title": "Watered" }),
+        )
+        .unwrap();
+        assert_conforms(&value, &schema_of("task_update"));
 
         let (value, _) = call(
             &conn,

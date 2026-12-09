@@ -98,11 +98,11 @@ const SENTINEL_SUFFIX: &str = "?=";
 /// everything else — including values that merely start with `base64:` or
 /// an unterminated `=?base64?` prefix — is taken literally.
 pub(crate) fn decode_tool_name(value: &str) -> Result<String, ()> {
-    if let Some(rest) = value.strip_prefix(SENTINEL_PREFIX) {
-        if let Some(payload) = rest.strip_suffix(SENTINEL_SUFFIX) {
-            let bytes = base64_decode(payload).ok_or(())?;
-            return String::from_utf8(bytes).map_err(|_| ());
-        }
+    if let Some(rest) = value.strip_prefix(SENTINEL_PREFIX)
+        && let Some(payload) = rest.strip_suffix(SENTINEL_SUFFIX)
+    {
+        let bytes = base64_decode(payload).ok_or(())?;
+        return String::from_utf8(bytes).map_err(|_| ());
     }
     Ok(value.to_string())
 }
@@ -121,7 +121,7 @@ fn base64_decode(input: &str) -> Option<Vec<u8>> {
         }
     }
     let bytes = input.as_bytes();
-    if bytes.is_empty() || bytes.len() % 4 != 0 {
+    if bytes.is_empty() || !bytes.len().is_multiple_of(4) {
         return None;
     }
     let mut padding = 0;
@@ -176,9 +176,7 @@ pub(crate) enum ReadError {
 
 /// Reads one request from `reader` under the header and body caps. Only
 /// `Content-Length` framing is accepted; `Transfer-Encoding` is rejected.
-pub(crate) fn read_request<R: Read>(
-    reader: &mut BufReader<R>,
-) -> Result<HttpRequest, ReadError> {
+pub(crate) fn read_request<R: Read>(reader: &mut BufReader<R>) -> Result<HttpRequest, ReadError> {
     let mut head_bytes = 0usize;
     let request_line = read_line(reader, &mut head_bytes)?;
     let mut parts = request_line.split(' ');
@@ -287,13 +285,13 @@ pub(crate) enum PreDispatch {
 /// non-POST is always 405 (with `Allow: POST`); a POST to another path is
 /// 404.
 pub(crate) fn classify(req: &HttpRequest) -> PreDispatch {
-    if let Some(origin) = req.origin() {
-        if !is_allowed_origin(origin) {
-            return PreDispatch::Reject {
-                status: 403,
-                allow_post: false,
-            };
-        }
+    if let Some(origin) = req.origin()
+        && !is_allowed_origin(origin)
+    {
+        return PreDispatch::Reject {
+            status: 403,
+            allow_post: false,
+        };
     }
     if req.method != "POST" {
         return PreDispatch::Reject {
@@ -380,27 +378,16 @@ pub(crate) fn write_response<W: Write>(
 /// Serves exactly one request on `stream`: read it, classify it, hand the
 /// body to the protocol layer, write the response and close. Read and write
 /// failures degrade to the HTTP rejections the design fixes for them.
-pub(crate) fn serve(
-    stream: &mut TcpStream,
-    handler: &Arc<dyn ToolHandler>,
-    config: &ServerConfig,
-) {
+pub(crate) fn serve(stream: &mut TcpStream, handler: &Arc<dyn ToolHandler>, config: &ServerConfig) {
     let _ = stream.set_read_timeout(Some(SOCKET_TIMEOUT));
     let _ = stream.set_write_timeout(Some(SOCKET_TIMEOUT));
     let mut reader = BufReader::with_capacity(MAX_HEADER_BYTES, &mut *stream);
     match read_request(&mut reader) {
         Ok(req) => match classify(&req) {
             PreDispatch::Accept => {
-                let (status, body) =
-                    crate::mcp::protocol::handle_request(&**handler, config, &req);
+                let (status, body) = crate::mcp::protocol::handle_request(&**handler, config, &req);
                 let payload = serde_json::to_vec(&body).unwrap_or_default();
-                let _ = write_response(
-                    stream,
-                    status,
-                    Some("application/json"),
-                    &[],
-                    &payload,
-                );
+                let _ = write_response(stream, status, Some("application/json"), &[], &payload);
             }
             PreDispatch::Reject { status, allow_post } => {
                 let extra = if allow_post {
@@ -455,7 +442,8 @@ mod tests {
 
     #[test]
     fn a_missing_content_length_on_post_is_malformed() {
-        let error = read_request(&mut reader(b"POST /mcp HTTP/1.1\r\nHost: x\r\n\r\n")).unwrap_err();
+        let error =
+            read_request(&mut reader(b"POST /mcp HTTP/1.1\r\nHost: x\r\n\r\n")).unwrap_err();
         assert_eq!(error, ReadError::Malformed);
     }
 
@@ -530,9 +518,8 @@ mod tests {
 
     #[test]
     fn header_lookup_is_case_insensitive() {
-        let req = request(
-            "POST /mcp HTTP/1.1\r\nmcp-method: tools/list\r\nContent-Length: 2\r\n\r\n{}",
-        );
+        let req =
+            request("POST /mcp HTTP/1.1\r\nmcp-method: tools/list\r\nContent-Length: 2\r\n\r\n{}");
         assert_eq!(req.method_name(), Some("tools/list"));
         assert!(!req.duplicate_header("Mcp-Method"));
     }
@@ -548,9 +535,8 @@ mod tests {
 
     #[test]
     fn a_plain_mcp_name_is_taken_literally() {
-        let req = request(
-            "POST /mcp HTTP/1.1\r\nMcp-Name: project_list\r\nContent-Length: 2\r\n\r\n{}",
-        );
+        let req =
+            request("POST /mcp HTTP/1.1\r\nMcp-Name: project_list\r\nContent-Length: 2\r\n\r\n{}");
         assert_eq!(req.tool_name(), Some(Ok("project_list".to_string())));
     }
 
@@ -588,14 +574,23 @@ mod tests {
         assert!(base64_decode("aGVsbG8").is_none());
         assert!(base64_decode("").is_none());
         assert!(base64_decode("a===").is_none());
-        assert_eq!(base64_decode("YWJjZA==").as_deref(), Some(b"abcd".as_slice()));
+        assert_eq!(
+            base64_decode("YWJjZA==").as_deref(),
+            Some(b"abcd".as_slice())
+        );
         assert_eq!(base64_decode("YWJj").as_deref(), Some(b"abc".as_slice()));
-        assert_eq!(base64_decode("YWJjZGVm").as_deref(), Some(b"abcdef".as_slice()));
+        assert_eq!(
+            base64_decode("YWJjZGVm").as_deref(),
+            Some(b"abcdef".as_slice())
+        );
     }
 
     #[test]
     fn decode_tool_name_accepts_plain_and_sentinel_forms() {
-        assert_eq!(decode_tool_name("task_delete"), Ok("task_delete".to_string()));
+        assert_eq!(
+            decode_tool_name("task_delete"),
+            Ok("task_delete".to_string())
+        );
         assert_eq!(
             decode_tool_name("=?base64?dGFza19kZWxldGU=?="),
             Ok("task_delete".to_string())
@@ -648,9 +643,7 @@ mod tests {
 
     #[test]
     fn classify_rejects_foreign_origin_before_anything_else() {
-        let req = request(
-            "GET /elsewhere HTTP/1.1\r\nOrigin: https://evil.com\r\n\r\n",
-        );
+        let req = request("GET /elsewhere HTTP/1.1\r\nOrigin: https://evil.com\r\n\r\n");
         assert_eq!(
             classify(&req),
             PreDispatch::Reject {

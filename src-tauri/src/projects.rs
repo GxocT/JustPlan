@@ -2,7 +2,7 @@ use std::fs;
 use std::path::Path;
 
 use rand::Rng;
-use rusqlite::{params, Connection};
+use rusqlite::{Connection, params};
 use unicode_segmentation::UnicodeSegmentation;
 
 use crate::db::now_iso;
@@ -24,7 +24,6 @@ const IMAGE_MIME_TYPES: [&str; 5] = [
     "image/gif",
     "image/bmp",
 ];
-
 
 /// Validates a project name: after trimming, at least two grapheme clusters
 /// of any kind are required (so combined emoji count as one character each).
@@ -53,7 +52,11 @@ pub fn chip_label(name: &str) -> String {
         }
     }
     if letters.len() < 2 {
-        letters = trimmed.chars().filter(|c| c.is_alphabetic()).take(2).collect();
+        letters = trimmed
+            .chars()
+            .filter(|c| c.is_alphabetic())
+            .take(2)
+            .collect();
     }
     if letters.len() >= 2 {
         return letters.iter().flat_map(|c| c.to_uppercase()).collect();
@@ -116,8 +119,7 @@ fn sniff_image_mime(data: &[u8]) -> Option<&'static str> {
 }
 
 fn base64_encode(data: &[u8]) -> String {
-    const ALPHABET: &[u8; 64] =
-        b"ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789+/";
+    const ALPHABET: &[u8; 64] = b"ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789+/";
     let mut out = String::with_capacity(data.len().div_ceil(3) * 4);
     for chunk in data.chunks(3) {
         let b0 = chunk[0] as u32;
@@ -239,7 +241,8 @@ pub fn list_projects(conn: &Connection) -> Result<Vec<ProjectDto>, String> {
             })
         })
         .map_err(|e| e.to_string())?;
-    rows.collect::<Result<Vec<_>, _>>().map_err(|e| e.to_string())
+    rows.collect::<Result<Vec<_>, _>>()
+        .map_err(|e| e.to_string())
 }
 
 /// Plain delete: the FK `ON DELETE CASCADE` plus `PRAGMA foreign_keys=ON`
@@ -271,8 +274,14 @@ mod tests {
         assert_eq!(created.label, "GA");
         assert!((0..PALETTE_LEN).contains(&created.color_index));
 
-        let renamed =
-            update_project(&conn, created.id, "Home Renovation", created.color_index, None).unwrap();
+        let renamed = update_project(
+            &conn,
+            created.id,
+            "Home Renovation",
+            created.color_index,
+            None,
+        )
+        .unwrap();
         assert_eq!(renamed.name, "Home Renovation");
         assert_eq!(renamed.label, "HR");
         assert_eq!(renamed.color_index, created.color_index);
@@ -320,8 +329,14 @@ mod tests {
     fn update_changes_the_label_but_not_the_color_index() {
         let conn = seeded_db("projects-color-stable");
         let created = add_project(&conn, "Garden").unwrap();
-        let renamed =
-            update_project(&conn, created.id, "Home Renovation", created.color_index, None).unwrap();
+        let renamed = update_project(
+            &conn,
+            created.id,
+            "Home Renovation",
+            created.color_index,
+            None,
+        )
+        .unwrap();
         assert_eq!(renamed.label, "HR");
         assert_eq!(renamed.color_index, created.color_index);
     }
@@ -330,7 +345,8 @@ mod tests {
     fn deleting_a_project_cascades_to_its_tasks() {
         let conn = seeded_db("projects-cascade");
         let project = add_project(&conn, "Garden").unwrap();
-        crate::tasks::add_task(&conn, project.id, "todo", "Water plants", "Morning routine").unwrap();
+        crate::tasks::add_task(&conn, project.id, "todo", "Water plants", "Morning routine")
+            .unwrap();
         crate::tasks::add_task(&conn, project.id, "done", "Buy soil", "Garden store").unwrap();
 
         delete_project(&conn, project.id).unwrap();
@@ -385,8 +401,7 @@ mod tests {
         let image = "data:image/png;base64,iVBORw0KGgo=";
 
         for index in [0, 15] {
-            let updated =
-                update_project(&conn, project.id, "Garden", index, Some(image)).unwrap();
+            let updated = update_project(&conn, project.id, "Garden", index, Some(image)).unwrap();
             assert_eq!(updated.color_index, index);
             assert_eq!(updated.icon_image.as_deref(), Some(image));
         }

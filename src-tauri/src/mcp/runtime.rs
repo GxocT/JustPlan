@@ -321,9 +321,12 @@ mod tests {
     fn two_connections_are_served_at_the_same_time() {
         let runtime = McpRuntime::new();
         let addr = runtime
-            .start(&config(0), Arc::new(SlowCounting {
-                calls: Arc::new(AtomicUsize::new(0)),
-            }))
+            .start(
+                &config(0),
+                Arc::new(SlowCounting {
+                    calls: Arc::new(AtomicUsize::new(0)),
+                }),
+            )
             .expect("ephemeral bind must succeed");
         let started = std::time::Instant::now();
         let first = std::thread::spawn(move || round_trip(addr, &tools_list_request()));
@@ -348,7 +351,9 @@ mod tests {
         let addr = runtime
             .start(
                 &config(0),
-                Arc::new(SlowCounting { calls: Arc::clone(&calls) }),
+                Arc::new(SlowCounting {
+                    calls: Arc::clone(&calls),
+                }),
             )
             .expect("ephemeral bind must succeed");
         let client = std::thread::spawn(move || round_trip(addr, &tools_list_request()));
@@ -365,15 +370,17 @@ mod tests {
 
     #[test]
     fn a_busy_port_is_reported_to_the_caller_immediately() {
-        let blocker =
-            TcpListener::bind(SocketAddrV4::new(Ipv4Addr::LOCALHOST, 0)).unwrap();
+        let blocker = TcpListener::bind(SocketAddrV4::new(Ipv4Addr::LOCALHOST, 0)).unwrap();
         let port = blocker.local_addr().unwrap().port();
 
         let runtime = McpRuntime::new();
         let error = runtime
             .start(&config(port), Arc::new(Echo))
             .expect_err("a taken port must fail the synchronous bind");
-        assert!(error.contains("could not bind"), "unexpected error: {error}");
+        assert!(
+            error.contains("could not bind"),
+            "unexpected error: {error}"
+        );
         assert!(!runtime.is_running());
     }
 

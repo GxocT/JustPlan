@@ -9,7 +9,9 @@ pub fn get_week_view(conn: &Connection) -> Result<WeekViewDto, String> {
     let today = Local::now().date_naive();
     let mut days: Vec<DayColumnDto> = (0..7)
         .map(|offset| DayColumnDto {
-            date: (today + Duration::days(offset)).format("%Y-%m-%d").to_string(),
+            date: (today + Duration::days(offset))
+                .format("%Y-%m-%d")
+                .to_string(),
             tasks: Vec::new(),
         })
         .collect();
@@ -57,7 +59,11 @@ mod tests {
         assert_eq!(view.days.len(), 7);
         let today = Local::now().date_naive();
         let expected: Vec<String> = (0..7)
-            .map(|offset| (today + Duration::days(offset)).format("%Y-%m-%d").to_string())
+            .map(|offset| {
+                (today + Duration::days(offset))
+                    .format("%Y-%m-%d")
+                    .to_string()
+            })
             .collect();
         let actual: Vec<String> = view.days.iter().map(|d| d.date.clone()).collect();
         assert_eq!(actual, expected);
@@ -79,7 +85,11 @@ mod tests {
         add_task(&conn, b.id, "todo", "Paint walls", "Living room").unwrap();
 
         let view = get_week_view(&conn).unwrap();
-        let titles: Vec<&str> = view.days[0].tasks.iter().map(|t| t.title.as_str()).collect();
+        let titles: Vec<&str> = view.days[0]
+            .tasks
+            .iter()
+            .map(|t| t.title.as_str())
+            .collect();
         assert_eq!(titles, ["Water plants", "Paint walls"]);
         assert!(view.days[1..].iter().all(|d| d.tasks.is_empty()));
     }
