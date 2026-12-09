@@ -4,13 +4,13 @@ mod tests {
     use rusqlite::Connection;
 
     #[test]
-    fn first_open_creates_all_tables_at_version_two() {
+    fn first_open_creates_all_tables_at_the_current_version() {
         let dir = temp_dir("migrations");
         let conn = Connection::open(dir.join("planner.db")).unwrap();
         crate::db::migrate(&conn).unwrap();
 
         let version = current_version(&conn).unwrap();
-        assert_eq!(version, 2);
+        assert_eq!(version, 3);
 
         let names: Vec<String> = conn
             .prepare("SELECT name FROM sqlite_master WHERE type='table' ORDER BY name")
@@ -21,7 +21,13 @@ mod tests {
             .unwrap();
         assert_eq!(
             names,
-            vec!["projects", "schema_version", "settings", "tasks"]
+            vec![
+                "projects",
+                "schema_version",
+                "settings",
+                "statuses",
+                "tasks"
+            ]
         );
 
         let columns: Vec<String> = conn
@@ -47,7 +53,7 @@ mod tests {
 
         migrate(&conn).unwrap();
 
-        assert_eq!(current_version(&conn).unwrap(), 2);
+        assert_eq!(current_version(&conn).unwrap(), 3);
         let columns: Vec<String> = conn
             .prepare("SELECT name FROM pragma_table_info('projects') ORDER BY cid")
             .unwrap()
@@ -64,6 +70,6 @@ mod tests {
         let conn = Connection::open(dir.join("planner.db")).unwrap();
         migrate(&conn).unwrap();
         migrate(&conn).unwrap();
-        assert_eq!(current_version(&conn).unwrap(), 2);
+        assert_eq!(current_version(&conn).unwrap(), 3);
     }
 }

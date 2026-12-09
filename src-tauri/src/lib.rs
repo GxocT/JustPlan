@@ -17,7 +17,9 @@ use rusqlite::Connection;
 use tauri::{AppHandle, Manager, State};
 
 use crate::config::{AppConfig, ConfigPaths};
-use crate::dto::{BoardDto, DatabaseInfoDto, McpStatusDto, ProjectDto, TaskDto, WeekViewDto};
+use crate::dto::{
+    BoardDto, DatabaseInfoDto, McpStatusDto, ProjectDto, StatusDto, TaskDto, WeekViewDto,
+};
 use crate::mcp::McpRuntime;
 
 /// The live database connection and the file it belongs to. Swapped as a unit
@@ -166,6 +168,18 @@ fn move_task(
     state.with_conn(|conn| tasks::move_task(conn, task_id, &target_status, target_index))
 }
 
+// Status creation has no screen yet; the command exists so a future one
+// receives the database rejection unchanged. No caller in the app today.
+#[tauri::command]
+fn status_create(
+    state: State<AppState>,
+    key: String,
+    position: i64,
+    label_key: String,
+) -> Result<StatusDto, String> {
+    state.with_conn(|conn| tasks::add_status(conn, &key, position, &label_key))
+}
+
 #[tauri::command]
 fn get_week_view(state: State<AppState>) -> Result<WeekViewDto, String> {
     state.with_conn(week::get_week_view)
@@ -301,6 +315,7 @@ pub fn run() {
             delete_task,
             get_board,
             move_task,
+            status_create,
             get_week_view,
             get_setting,
             set_setting,
@@ -415,6 +430,47 @@ mod tests {
         );
     }
 
+    /// The `status_create` command body: the same `with_conn` composition
+    /// the registered command runs. `State` cannot be built outside the
+    /// Tauri runtime, so the composition is what the test covers.
+    #[test]
+    fn status_create_stores_the_row_and_surfaces_the_database_rejection() {
+        let state = mcp_test_state("status-create");
+        let created = state
+            .with_conn(|conn| tasks::add_status(conn, "review", 4, "column.review"))
+            .unwrap();
+        assert_eq!(created.key, "review");
+        assert_eq!(created.position, 4);
+        assert_eq!(created.label_key, "column.review");
+
+        // The capacity trigger is the only authority: insert until it
+        // rejects, and the rejection is the database message, unchanged.
+        let seeded = state.with_conn(tasks::list_statuses).unwrap().len();
+        let mut inserted = 0;
+        let mut rejection = None;
+        let mut rejected_key = String::new();
+        for index in 0..64 {
+            rejected_key = format!("extra-{index}");
+            match state
+                .with_conn(|conn| tasks::add_status(conn, &rejected_key, index, "column.extra"))
+            {
+                Ok(_) => inserted += 1,
+                Err(error) => {
+                    rejection = Some(error);
+                    break;
+                }
+            }
+        }
+        let error = rejection.expect("the capacity trigger must reject an insert past the limit");
+        assert!(
+            error.contains("status limit reached"),
+            "unexpected error: {error}"
+        );
+        let statuses = state.with_conn(tasks::list_statuses).unwrap();
+        assert_eq!(statuses.len(), seeded + inserted);
+        assert!(statuses.iter().all(|status| status.key != rejected_key));
+    }
+
     #[test]
     fn the_generic_mcp_module_stays_free_of_application_and_host_dependencies() {
         // Match import paths and the host handle type, not bare words, so
@@ -496,8 +552,11 @@ mod tests {
     struct AcceptAll;
 
     impl crate::mcp::ToolHandler for AcceptAll {
-        fn list_tools(&self, _ctx: &crate::mcp::RequestContext) -> Vec<crate::mcp::ToolDefinition> {
-            vec![]
+        fn list_tools(
+            &self,
+            _ctx: &crate::mcp::RequestContext,
+        ) -> Result<Vec<crate::mcp::ToolDefinition>, crate::mcp::ToolFailure> {
+            Ok(vec![])
         }
 
         fn call_tool(
@@ -650,8 +709,16 @@ mod tests {
     }
 
     impl crate::mcp::ToolHandler for RecordingHandler {
-        fn list_tools(&self, _ctx: &crate::mcp::RequestContext) -> Vec<crate::mcp::ToolDefinition> {
-            crate::mcp_tools::catalog()
+        fn list_tools(
+            &self,
+            _ctx: &crate::mcp::RequestContext,
+        ) -> Result<Vec<crate::mcp::ToolDefinition>, crate::mcp::ToolFailure> {
+            let conn = self.conn.lock().map_err(|e| crate::mcp::ToolFailure {
+                message: e.to_string(),
+            })?;
+            let statuses = crate::tasks::list_statuses(&conn)
+                .map_err(|message| crate::mcp::ToolFailure { message })?;
+            Ok(crate::mcp_tools::catalog(&statuses))
         }
 
         fn call_tool(
@@ -891,7 +958,8 @@ mod tests {
             serde_json::json!("backlog")
         );
 
-        // task_list shows the board: the task sits in Backlog, To-Do is empty.
+        // task_list shows the board: the project id and the columns in
+        // table order; the task sits in Backlog, To-Do is empty.
         let (status, body) = mcp_round_trip(
             addr,
             "tools/call",
@@ -900,8 +968,15 @@ mod tests {
         );
         assert!(status.starts_with("HTTP/1.1 200"), "{status}");
         let board = &body["result"]["structuredContent"];
-        assert_eq!(board["backlog"].as_array().unwrap().len(), 1);
-        assert_eq!(board["todo"].as_array().unwrap().len(), 0);
+        assert_eq!(board["project_id"], serde_json::json!(project_id));
+        let columns = board["columns"].as_array().unwrap();
+        let keys: Vec<&str> = columns
+            .iter()
+            .map(|column| column["status"].as_str().unwrap())
+            .collect();
+        assert_eq!(keys, ["backlog", "todo", "in_progress", "done"]);
+        assert_eq!(columns[0]["tasks"].as_array().unwrap().len(), 1);
+        assert_eq!(columns[1]["tasks"].as_array().unwrap().len(), 0);
 
         // task_delete
         let (status, body) = mcp_round_trip(

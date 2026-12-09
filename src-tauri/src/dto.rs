@@ -24,13 +24,32 @@ pub struct TaskDto {
     pub position: i64,
 }
 
+/// One row of the `statuses` table: the stored key, the board order and the
+/// language-catalog entry the column header resolves.
+#[derive(Serialize, Deserialize, Clone, Debug, PartialEq)]
+#[serde(rename_all = "camelCase")]
+pub struct StatusDto {
+    pub key: String,
+    pub position: i64,
+    pub label_key: String,
+}
+
+/// One board column: a status row plus the tasks it holds, ordered by
+/// position. The header control is decided by column order in the UI, so no
+/// add-permission field travels with the column.
+#[derive(Serialize, Deserialize, Clone, Debug, PartialEq)]
+#[serde(rename_all = "camelCase")]
+pub struct BoardColumnDto {
+    pub status: String,
+    pub label_key: String,
+    pub tasks: Vec<TaskDto>,
+}
+
+/// The project board: one column per status row, in stored order.
 #[derive(Serialize, Deserialize, Clone, Debug, PartialEq)]
 #[serde(rename_all = "camelCase")]
 pub struct BoardDto {
-    pub backlog: Vec<TaskDto>,
-    pub todo: Vec<TaskDto>,
-    pub in_progress: Vec<TaskDto>,
-    pub done: Vec<TaskDto>,
+    pub columns: Vec<BoardColumnDto>,
 }
 
 #[derive(Serialize, Deserialize, Clone, Debug, PartialEq)]
@@ -79,4 +98,71 @@ pub struct McpStatusDto {
     pub endpoint: String,
     /// The last bind failure message, when there is one.
     pub error: Option<String>,
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn the_board_wire_shape_is_camel_case_columns_with_nested_tasks() {
+        let board = BoardDto {
+            columns: vec![BoardColumnDto {
+                status: "todo".to_string(),
+                label_key: "column.todo".to_string(),
+                tasks: vec![TaskDto {
+                    id: 1,
+                    project_id: 2,
+                    title: "Write".to_string(),
+                    description: None,
+                    status: "todo".to_string(),
+                    position: 0,
+                }],
+            }],
+        };
+        let value = serde_json::to_value(&board).unwrap();
+        assert_eq!(
+            value,
+            serde_json::json!({
+                "columns": [
+                    {
+                        "status": "todo",
+                        "labelKey": "column.todo",
+                        "tasks": [
+                            {
+                                "id": 1,
+                                "projectId": 2,
+                                "title": "Write",
+                                "description": null,
+                                "status": "todo",
+                                "position": 0,
+                            }
+                        ],
+                    }
+                ]
+            })
+        );
+        // No add-permission flag: the header control follows column order.
+        assert!(value["columns"][0].get("canAdd").is_none());
+    }
+
+    #[test]
+    fn status_rows_travel_as_camel_case_and_round_trip() {
+        let status = StatusDto {
+            key: "in_progress".to_string(),
+            position: 2,
+            label_key: "column.inProgress".to_string(),
+        };
+        let value = serde_json::to_value(&status).unwrap();
+        assert_eq!(
+            value,
+            serde_json::json!({
+                "key": "in_progress",
+                "position": 2,
+                "labelKey": "column.inProgress",
+            })
+        );
+        let back: StatusDto = serde_json::from_value(value).unwrap();
+        assert_eq!(back, status);
+    }
 }

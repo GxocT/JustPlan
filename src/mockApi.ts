@@ -1,18 +1,20 @@
 // Browser stand-in for the Rust command layer (test harness only; never active
 // under Tauri - see api.ts). Mirrors src-tauri/src/{projects,tasks,week}.rs
 // rules: name/title/description validation, chip_label, append-at-end,
-// move-with-renumbering, and the week view that attaches every `todo` task to
-// today. State persists in localStorage["tp.mock.v1"] so a reload restores the
-// same projects, tasks, column order and settings; `?mockreset` on the URL or
-// window.__tpMock.reset() drops it back to the fresh-install empty state.
+// move-with-renumbering, the status rows seeded like the V3 migration and the
+// week view that attaches every `todo` task to today. State persists in
+// localStorage["tp.mock.v1"] so a reload restores the same projects, tasks,
+// status rows, column order and settings; `?mockreset` on the URL or
+// window.__tpMock.reset() drops it back to the fresh-install empty state, and
+// window.__tpMock.addStatus()/removeStatus() insert and remove status rows.
 
 import type {
   BoardDto,
   DatabaseInfoDto,
   McpStatusDto,
   ProjectDto,
+  StatusDto,
   TaskDto,
-  TaskStatus,
   WeekViewDto,
 } from "./types";
 import { chipLabel, graphemeCount } from "./utils";
@@ -34,15 +36,26 @@ interface TaskRow {
   projectId: number;
   title: string;
   description: string | null;
-  status: TaskStatus;
+  status: string;
   position: number;
 }
 
-const STATUSES: TaskStatus[] = ["backlog", "todo", "in_progress", "done"];
+// The status rows seeded like the V3 migration: the four starter columns and
+// their language-catalog entries. The harness never defines a set of its own;
+// window.__tpMock.addStatus()/removeStatus() edit these rows.
+function seedStatuses(): StatusDto[] {
+  return [
+    { key: "backlog", position: 0, labelKey: "column.backlog" },
+    { key: "todo", position: 1, labelKey: "column.todo" },
+    { key: "in_progress", position: 2, labelKey: "column.inProgress" },
+    { key: "done", position: 3, labelKey: "column.done" },
+  ];
+}
 
 interface MockState {
   projects: ProjectRow[];
   tasks: TaskRow[];
+  statuses: StatusDto[];
   nextProjectId: number;
   nextTaskId: number;
   colorCursor: number;
@@ -53,6 +66,7 @@ function emptyState(): MockState {
   return {
     projects: [],
     tasks: [],
+    statuses: seedStatuses(),
     nextProjectId: 1,
     nextTaskId: 1,
     colorCursor: 0,
@@ -71,7 +85,11 @@ function hydrate(): MockState {
   const raw = localStorage.getItem(STORAGE_KEY);
   if (raw !== null) {
     try {
-      return JSON.parse(raw) as MockState;
+      const parsed = JSON.parse(raw) as MockState;
+      // Harness state written before the status rows existed: seed them like
+      // the migration does instead of breaking the board.
+      if (!Array.isArray(parsed.statuses)) parsed.statuses = seedStatuses();
+      return parsed;
     } catch {
       // A corrupt entry is treated like no stored state.
     }
@@ -94,10 +112,14 @@ function reset(): void {
 
 declare global {
   interface Window {
-    __tpMock?: { reset(): void };
+    __tpMock?: {
+      reset(): void;
+      addStatus(key: string, labelKey?: string): StatusDto;
+      removeStatus(key: string): void;
+    };
   }
 }
-window.__tpMock = { reset };
+window.__tpMock = { reset, addStatus, removeStatus };
 
 // Port of projects.rs::validate_name.
 function validateName(raw: string): string {
@@ -143,10 +165,49 @@ function validateDescription(description: string): string {
   return trimmed;
 }
 
-function validateStatus(status: TaskStatus): void {
-  if (!STATUSES.includes(status)) {
+function validateStatus(status: string): void {
+  if (!state.statuses.some((s) => s.key === status)) {
     throw new Error(`unknown status ${JSON.stringify(status)}`);
   }
+}
+
+// Mirrors tasks.rs::list_statuses: position, then key.
+function orderedStatuses(): StatusDto[] {
+  return [...state.statuses].toSorted(
+    (a, b) => a.position - b.position || (a.key < b.key ? -1 : a.key > b.key ? 1 : 0),
+  );
+}
+
+// Harness hooks for the status rows (see the module header): the browser
+// scenarios insert an extra status and remove it again, which no screen does.
+// A row tasks still reference stays, mirroring the foreign key.
+export function addStatus(key: string, labelKey?: string): StatusDto {
+  const trimmed = key.trim();
+  if (trimmed === "") {
+    throw new Error("status key must not be empty");
+  }
+  if (state.statuses.some((s) => s.key === trimmed)) {
+    throw new Error(`status ${JSON.stringify(trimmed)} already exists`);
+  }
+  const status: StatusDto = {
+    key: trimmed,
+    position: state.statuses.reduce((max, s) => Math.max(max, s.position), -1) + 1,
+    labelKey: labelKey ?? `column.${trimmed}`,
+  };
+  state.statuses.push(status);
+  persist();
+  return { ...status };
+}
+
+export function removeStatus(key: string): void {
+  if (!state.statuses.some((s) => s.key === key)) {
+    throw new Error(`status ${JSON.stringify(key)} not found`);
+  }
+  if (state.tasks.some((t) => t.status === key)) {
+    throw new Error("FOREIGN KEY constraint failed");
+  }
+  state.statuses = state.statuses.filter((s) => s.key !== key);
+  persist();
 }
 
 function projectRow(p: ProjectRow): ProjectDto {
@@ -163,7 +224,7 @@ function taskRowCopy(t: TaskRow): TaskDto {
   return structuredClone(t);
 }
 
-function orderedColumn(projectId: number, status: TaskStatus): TaskRow[] {
+function orderedColumn(projectId: number, status: string): TaskRow[] {
   return state.tasks
     .filter((t) => t.projectId === projectId && t.status === status)
     .toSorted((a, b) => a.position - b.position || a.id - b.id);
@@ -225,7 +286,7 @@ export function readProjectImage(_path: string): string {
 
 export function addTask(
   projectId: number,
-  status: TaskStatus,
+  status: string,
   title: string,
   description: string,
 ): TaskDto {
@@ -265,17 +326,18 @@ export function deleteTask(id: number): void {
 
 export function getBoard(projectId: number): BoardDto {
   return {
-    backlog: orderedColumn(projectId, "backlog").map(taskRowCopy),
-    todo: orderedColumn(projectId, "todo").map(taskRowCopy),
-    inProgress: orderedColumn(projectId, "in_progress").map(taskRowCopy),
-    done: orderedColumn(projectId, "done").map(taskRowCopy),
+    columns: orderedStatuses().map((status) => ({
+      status: status.key,
+      labelKey: status.labelKey,
+      tasks: orderedColumn(projectId, status.key).map(taskRowCopy),
+    })),
   };
 }
 
 // Port of tasks.rs::move_task: drop the task from its source column (when the
 // status changes), then re-insert into the target column at the clamped index
 // excluding itself, renumbering the affected columns 0..n.
-export function moveTask(taskId: number, targetStatus: TaskStatus, targetIndex: number): TaskDto {
+export function moveTask(taskId: number, targetStatus: string, targetIndex: number): TaskDto {
   validateStatus(targetStatus);
   const task = state.tasks.find((t) => t.id === taskId);
   if (!task) throw new Error(`task ${taskId} not found`);

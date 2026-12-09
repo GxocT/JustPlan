@@ -88,9 +88,12 @@ pub(crate) struct ToolFailure {
 
 /// The application's surface: which tools exist and how they run. The
 /// protocol layer scans [`ToolHandler::list_tools`] before every `tools/call`
-/// so unknown-tool detection cannot be forgotten by an adapter.
+/// so unknown-tool detection cannot be forgotten by an adapter. Building the
+/// catalog can fail — reading the status rows is part of it — and the
+/// protocol layer renders that failure as a JSON-RPC error instead of
+/// answering with a partial, empty or degraded catalog.
 pub(crate) trait ToolHandler: Send + Sync + 'static {
-    fn list_tools(&self, ctx: &RequestContext) -> Vec<ToolDefinition>;
+    fn list_tools(&self, ctx: &RequestContext) -> Result<Vec<ToolDefinition>, ToolFailure>;
 
     fn call_tool(
         &self,

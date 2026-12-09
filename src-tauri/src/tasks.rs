@@ -1,15 +1,21 @@
 use rusqlite::{Connection, OptionalExtension, params};
 
 use crate::db::now_iso;
-use crate::dto::{BoardDto, TaskDto};
+use crate::dto::{BoardColumnDto, BoardDto, StatusDto, TaskDto};
 
-pub const STATUSES: [&str; 4] = ["backlog", "todo", "in_progress", "done"];
-
-fn validate_status(status: &str) -> Result<&str, String> {
-    STATUSES
-        .into_iter()
-        .find(|s| *s == status)
-        .ok_or_else(|| format!("unknown status {status:?}"))
+/// Checks a status against the `statuses` table before any write; the
+/// friendly error comes first, and the foreign key is the backstop.
+fn validate_status(conn: &Connection, status: &str) -> Result<(), String> {
+    let known = conn
+        .prepare("SELECT 1 FROM statuses WHERE key = ?1")
+        .map_err(|e| e.to_string())?
+        .exists(params![status])
+        .map_err(|e| e.to_string())?;
+    if known {
+        Ok(())
+    } else {
+        Err(format!("unknown status {status:?}"))
+    }
 }
 
 fn validate_title(title: &str) -> Result<String, String> {
@@ -78,7 +84,7 @@ pub fn add_task(
     title: &str,
     description: &str,
 ) -> Result<TaskDto, String> {
-    let status = validate_status(status)?;
+    validate_status(conn, status)?;
     let title = validate_title(title)?;
     let description = validate_description(description)?;
     conn.execute(
@@ -123,25 +129,79 @@ pub fn delete_task(conn: &Connection, id: i64) -> Result<(), String> {
     Ok(())
 }
 
-pub fn get_board(conn: &Connection, project_id: i64) -> Result<BoardDto, String> {
-    Ok(BoardDto {
-        backlog: tasks_in(conn, project_id, "backlog")?,
-        todo: tasks_in(conn, project_id, "todo")?,
-        in_progress: tasks_in(conn, project_id, "in_progress")?,
-        done: tasks_in(conn, project_id, "done")?,
+/// The status rows in board order: `position` first, `key` as the
+/// deterministic tie-break for a hand-edited table.
+pub fn list_statuses(conn: &Connection) -> Result<Vec<StatusDto>, String> {
+    let mut stmt = conn
+        .prepare("SELECT key, position, label_key FROM statuses ORDER BY position, key")
+        .map_err(|e| e.to_string())?;
+    stmt.query_map([], |row| {
+        Ok(StatusDto {
+            key: row.get(0)?,
+            position: row.get(1)?,
+            label_key: row.get(2)?,
+        })
     })
+    .map_err(|e| e.to_string())?
+    .collect::<Result<Vec<_>, rusqlite::Error>>()
+    .map_err(|e| e.to_string())
 }
 
-/// The board as ordered `(status, tasks)` pairs, derived from `STATUSES` so
-/// a consumer that keys results by status never maintains its own column
-/// list. The UI keeps using `get_board` and the fixed-field `BoardDto`.
+/// Inserts one status row and returns it as stored. The capacity limit lives
+/// only in the database trigger; a rejection travels back unchanged, so no
+/// application constant restates it.
+pub fn add_status(
+    conn: &Connection,
+    key: &str,
+    position: i64,
+    label_key: &str,
+) -> Result<StatusDto, String> {
+    conn.execute(
+        "INSERT INTO statuses (key, position, label_key) VALUES (?1, ?2, ?3)",
+        params![key, position, label_key],
+    )
+    .map_err(|e| e.to_string())?;
+    conn.query_row(
+        "SELECT key, position, label_key FROM statuses WHERE key = ?1",
+        params![key],
+        |row| {
+            Ok(StatusDto {
+                key: row.get(0)?,
+                position: row.get(1)?,
+                label_key: row.get(2)?,
+            })
+        },
+    )
+    .map_err(|e| e.to_string())
+}
+
+pub fn get_board(conn: &Connection, project_id: i64) -> Result<BoardDto, String> {
+    let columns = list_statuses(conn)?
+        .into_iter()
+        .map(|status| {
+            Ok(BoardColumnDto {
+                tasks: tasks_in(conn, project_id, &status.key)?,
+                status: status.key,
+                label_key: status.label_key,
+            })
+        })
+        .collect::<Result<Vec<_>, String>>()?;
+    Ok(BoardDto { columns })
+}
+
+/// The board as ordered `(status, tasks)` pairs, read from the `statuses`
+/// table so no consumer maintains its own column list.
 pub fn board_columns(
     conn: &Connection,
     project_id: i64,
-) -> Result<Vec<(&'static str, Vec<TaskDto>)>, String> {
-    STATUSES
-        .iter()
-        .map(|status| Ok((*status, tasks_in(conn, project_id, status)?)))
+) -> Result<Vec<(String, Vec<TaskDto>)>, String> {
+    list_statuses(conn)?
+        .into_iter()
+        .map(|status| {
+            let key = status.key;
+            let tasks = tasks_in(conn, project_id, &key)?;
+            Ok((key, tasks))
+        })
         .collect()
 }
 
@@ -154,7 +214,7 @@ pub fn move_task(
     target_status: &str,
     target_index: i64,
 ) -> Result<TaskDto, String> {
-    let target_status = validate_status(target_status)?;
+    validate_status(conn, target_status)?;
     let tx = conn.unchecked_transaction().map_err(|e| e.to_string())?;
 
     let current: Option<(i64, String)> = tx
@@ -247,6 +307,18 @@ mod tests {
         conn
     }
 
+    /// The tasks of one board column, by status key; a missing column is a
+    /// bug the tests want to surface, not a silent empty result.
+    fn column_tasks<'a>(board: &'a BoardDto, status: &str) -> &'a [TaskDto] {
+        board
+            .columns
+            .iter()
+            .find(|column| column.status == status)
+            .unwrap_or_else(|| panic!("board has no column {status:?}"))
+            .tasks
+            .as_slice()
+    }
+
     #[test]
     fn create_update_delete_round_trip() {
         let (conn, project_id) = seeded_db("tasks-roundtrip");
@@ -261,7 +333,8 @@ mod tests {
         assert_eq!(updated.description.as_deref(), Some("more notes"));
 
         delete_task(&conn, created.id).unwrap();
-        assert!(get_board(&conn, project_id).unwrap().todo.is_empty());
+        let board = get_board(&conn, project_id).unwrap();
+        assert!(column_tasks(&board, "todo").is_empty());
     }
 
     #[test]
@@ -271,7 +344,7 @@ mod tests {
         let task = add_task(&conn, project_id, "todo", "Keep me", "Notes").unwrap();
         assert!(update_task(&conn, task.id, "  ", "Notes").is_err());
         let board = get_board(&conn, project_id).unwrap();
-        assert_eq!(board.todo[0].title, "Keep me");
+        assert_eq!(column_tasks(&board, "todo")[0].title, "Keep me");
     }
 
     #[test]
@@ -282,7 +355,10 @@ mod tests {
         assert_eq!(task.description.as_deref(), Some("Notes"));
         assert!(update_task(&conn, task.id, "Title", " \n ").is_err());
         let board = get_board(&conn, project_id).unwrap();
-        assert_eq!(board.todo[0].description.as_deref(), Some("Notes"));
+        assert_eq!(
+            column_tasks(&board, "todo")[0].description.as_deref(),
+            Some("Notes")
+        );
     }
 
     #[test]
@@ -296,14 +372,14 @@ mod tests {
         .unwrap();
 
         let board = get_board(&conn, project_id).unwrap();
-        assert_eq!(board.todo[0].description, None);
+        let id = column_tasks(&board, "todo")[0].id;
+        assert_eq!(column_tasks(&board, "todo")[0].description, None);
 
         // A move does not touch the description.
-        let moved = move_task(&conn, board.todo[0].id, "in_progress", 0).unwrap();
+        let moved = move_task(&conn, id, "in_progress", 0).unwrap();
         assert_eq!(moved.description, None);
 
         // Saving without a description is rejected; the row stays NULL.
-        let id = board.todo[0].id;
         assert!(update_task(&conn, id, "Old task", "").is_err());
         assert_eq!(task_row(&conn, id).unwrap().description, None);
 
@@ -324,7 +400,10 @@ mod tests {
         let fourth = add_task(&conn, project_id, "backlog", "Fourth", "D").unwrap();
         assert_eq!(fourth.position, 3);
         let board = get_board(&conn, project_id).unwrap();
-        let titles: Vec<&str> = board.backlog.iter().map(|t| t.title.as_str()).collect();
+        let titles: Vec<&str> = column_tasks(&board, "backlog")
+            .iter()
+            .map(|t| t.title.as_str())
+            .collect();
         assert_eq!(titles, ["First", "Second", "Third", "Fourth"]);
     }
 
@@ -338,15 +417,15 @@ mod tests {
         assert_eq!(moved.status, "in_progress");
         assert_eq!(moved.position, 0);
         let board = get_board(&conn, project_id).unwrap();
-        assert!(board.todo.is_empty());
-        assert_eq!(board.in_progress[0].title, "Task A");
-        assert_eq!(board.in_progress[1].title, "Task B");
+        assert!(column_tasks(&board, "todo").is_empty());
+        assert_eq!(column_tasks(&board, "in_progress")[0].title, "Task A");
+        assert_eq!(column_tasks(&board, "in_progress")[1].title, "Task B");
 
         let back = move_task(&conn, task.id, "todo", 0).unwrap();
         assert_eq!(back.status, "todo");
         let board = get_board(&conn, project_id).unwrap();
-        assert_eq!(board.todo[0].title, "Task A");
-        assert_eq!(board.in_progress[0].title, "Task B");
+        assert_eq!(column_tasks(&board, "todo")[0].title, "Task A");
+        assert_eq!(column_tasks(&board, "in_progress")[0].title, "Task B");
     }
 
     #[test]
@@ -358,9 +437,15 @@ mod tests {
 
         move_task(&conn, a.id, "backlog", 2).unwrap();
         let board = get_board(&conn, project_id).unwrap();
-        let titles: Vec<&str> = board.backlog.iter().map(|t| t.title.as_str()).collect();
+        let titles: Vec<&str> = column_tasks(&board, "backlog")
+            .iter()
+            .map(|t| t.title.as_str())
+            .collect();
         assert_eq!(titles, ["B", "C", "A"]);
-        let positions: Vec<i64> = board.backlog.iter().map(|t| t.position).collect();
+        let positions: Vec<i64> = column_tasks(&board, "backlog")
+            .iter()
+            .map(|t| t.position)
+            .collect();
         assert_eq!(positions, [0, 1, 2]);
     }
 
@@ -375,17 +460,89 @@ mod tests {
 
         let conn = reopen(std::path::Path::new(&db_path));
         let board = get_board(&conn, project_id).unwrap();
-        let titles: Vec<&str> = board.todo.iter().map(|t| t.title.as_str()).collect();
+        let titles: Vec<&str> = column_tasks(&board, "todo")
+            .iter()
+            .map(|t| t.title.as_str())
+            .collect();
         assert_eq!(titles, ["B", "A"]);
     }
 
     #[test]
     fn invalid_status_and_missing_task_are_rejected() {
         let (conn, project_id) = seeded_db("tasks-invalid");
-        assert!(add_task(&conn, project_id, "planned", "X", "D").is_err());
+        // The table lookup keeps the friendly message in front of the write;
+        // the foreign key is only the backstop.
+        let error = add_task(&conn, project_id, "planned", "X", "D").unwrap_err();
+        assert_eq!(error, "unknown status \"planned\"");
         let task = add_task(&conn, project_id, "todo", "X", "D").unwrap();
-        assert!(move_task(&conn, task.id, "someday", 0).is_err());
+        let error = move_task(&conn, task.id, "someday", 0).unwrap_err();
+        assert_eq!(error, "unknown status \"someday\"");
         assert!(move_task(&conn, 9999, "todo", 0).is_err());
+    }
+
+    #[test]
+    fn the_status_rows_seed_the_board_in_order() {
+        let (conn, _) = seeded_db("tasks-status-rows");
+        let statuses = list_statuses(&conn).unwrap();
+        let keys: Vec<&str> = statuses.iter().map(|s| s.key.as_str()).collect();
+        assert_eq!(keys, ["backlog", "todo", "in_progress", "done"]);
+        let positions: Vec<i64> = statuses.iter().map(|s| s.position).collect();
+        assert_eq!(positions, [0, 1, 2, 3]);
+        assert_eq!(statuses[0].label_key, "column.backlog");
+        assert_eq!(statuses[2].label_key, "column.inProgress");
+        assert_eq!(statuses[3].label_key, "column.done");
+    }
+
+    #[test]
+    fn an_extra_status_row_appears_as_a_board_column() {
+        let (conn, project_id) = seeded_db("tasks-extra-status");
+        let added = add_status(&conn, "review", 4, "column.review").unwrap();
+        assert_eq!(added.key, "review");
+        assert_eq!(added.position, 4);
+        add_task(&conn, project_id, "review", "Needs eyes", "D").unwrap();
+
+        let board = get_board(&conn, project_id).unwrap();
+        let keys: Vec<&str> = board
+            .columns
+            .iter()
+            .map(|column| column.status.as_str())
+            .collect();
+        assert_eq!(keys, ["backlog", "todo", "in_progress", "done", "review"]);
+        assert_eq!(column_tasks(&board, "review")[0].title, "Needs eyes");
+
+        let columns = board_columns(&conn, project_id).unwrap();
+        let keys: Vec<&str> = columns.iter().map(|(status, _)| status.as_str()).collect();
+        assert_eq!(keys.last(), Some(&"review"));
+    }
+
+    #[test]
+    fn a_rejected_add_status_returns_the_database_message_without_a_row() {
+        let (conn, _) = seeded_db("tasks-status-cap");
+        let seeded = list_statuses(&conn).unwrap().len();
+        // Insert until the database rejects: the cap lives only in the
+        // trigger, so the test never restates the limit number.
+        let mut inserted = 0;
+        let mut rejection = None;
+        let mut rejected_key = String::new();
+        for index in 0..64 {
+            rejected_key = format!("extra-{index}");
+            match add_status(&conn, &rejected_key, index, "column.extra") {
+                Ok(_) => inserted += 1,
+                Err(error) => {
+                    rejection = Some(error);
+                    break;
+                }
+            }
+        }
+        let error = rejection.expect("the capacity trigger must reject an insert past the limit");
+        assert!(
+            error.contains("status limit reached"),
+            "unexpected error: {error}"
+        );
+        assert!(inserted >= 1, "the seed plus the cap must allow an insert");
+        let statuses = list_statuses(&conn).unwrap();
+        assert_eq!(statuses.len(), seeded + inserted);
+        assert!(statuses.iter().all(|status| status.key != rejected_key));
     }
 
     #[test]
@@ -396,13 +553,15 @@ mod tests {
         add_task(&conn, project_id, "todo", "Todo task", "D").unwrap();
 
         let columns = board_columns(&conn, project_id).unwrap();
-        let keys: Vec<&str> = columns.iter().map(|(status, _)| *status).collect();
-        assert_eq!(keys, STATUSES.to_vec());
+        let keys: Vec<&str> = columns.iter().map(|(status, _)| status.as_str()).collect();
+        let rows = list_statuses(&conn).unwrap();
+        let row_keys: Vec<&str> = rows.iter().map(|row| row.key.as_str()).collect();
+        assert_eq!(keys, row_keys);
 
         let column = |status: &str| {
             columns
                 .iter()
-                .find(|(name, _)| *name == status)
+                .find(|(name, _)| name == status)
                 .map(|(_, tasks)| tasks)
                 .unwrap()
         };

@@ -1,7 +1,7 @@
 //! JustPlan tool catalog and pure dispatch.
 //!
-//! Sits between the generic `mcp/` module and the app layer: it knows the
-//! ten tools, extracts and validates their arguments by hand, calls the
+//! Sits between the generic `mcp/` module and the app layer: it owns the
+//! tool catalog, extracts and validates arguments by hand, calls the
 //! same `projects::*` / `tasks::*` functions the UI uses, and reports every
 //! mutation as a [`Change`] the adapter turns into an `mcp:changed` event.
 //! It never sees the socket or Tauri, and `dispatch` is a pure function over
@@ -12,7 +12,7 @@ use std::path::Path;
 use rusqlite::Connection;
 use serde_json::{Map, Value, json};
 
-use crate::dto::{ProjectDto, TaskDto};
+use crate::dto::{ProjectDto, StatusDto, TaskDto};
 use crate::mcp::ToolDefinition;
 use crate::{projects, tasks};
 
@@ -42,11 +42,22 @@ pub(crate) struct Change {
     pub project_id: i64,
 }
 
-/// The ten-tool catalog, in the order `tools/list` reports it. The order
-/// is stable for a given build; the argument schemas describe the snake_case
-/// inputs and the output schemas the snake_case payloads `dispatch` returns.
-pub(crate) fn catalog() -> Vec<ToolDefinition> {
-    let statuses = serde_json::to_value(tasks::STATUSES).unwrap();
+/// The status keys as the JSON array every `status` enum takes, in the
+/// order the rows were read.
+fn status_keys(statuses: &[StatusDto]) -> Value {
+    statuses
+        .iter()
+        .map(|status| Value::String(status.key.clone()))
+        .collect()
+}
+
+/// The tool catalog, in the order `tools/list` reports it. The order is
+/// stable for a given build; every `status` enum is the keys of the given
+/// status rows, so the schemas follow the `statuses` table instead of
+/// restating it. The argument schemas describe the snake_case inputs and
+/// the output schemas the snake_case payloads `dispatch` returns.
+pub(crate) fn catalog(statuses: &[StatusDto]) -> Vec<ToolDefinition> {
+    let statuses = status_keys(statuses);
     let task = task_output_schema(&statuses);
     vec![
         ToolDefinition {
@@ -148,8 +159,8 @@ pub(crate) fn catalog() -> Vec<ToolDefinition> {
         },
         ToolDefinition {
             name: "task_list".to_string(),
-            description: "Lists every task of one JustPlan project as an object keyed by \
-                the task status values in board order. Call this before moving or \
+            description: "Lists every task of one JustPlan project as a board carrying \
+                one column per status in board order. Call this before moving or \
                 deleting a task to resolve a task id."
                 .to_string(),
             input_schema: json!({
@@ -161,12 +172,12 @@ pub(crate) fn catalog() -> Vec<ToolDefinition> {
                 "additionalProperties": false,
             }),
             title: Some("List JustPlan tasks".to_string()),
-            output_schema: Some(board_output_schema(&statuses, &task)),
+            output_schema: Some(board_output_schema(&task)),
             annotations: Some(read_annotations()),
         },
         ToolDefinition {
             name: "task_create".to_string(),
-            description: "Creates a JustPlan task in one of the four columns, appended \
+            description: "Creates a JustPlan task in a board column, appended \
                 at the end of that column. The title and description must not be empty."
                 .to_string(),
             input_schema: json!({
@@ -308,15 +319,30 @@ fn task_output_schema(statuses: &Value) -> Value {
     })
 }
 
-/// JSON Schema 2020-12 for the board payload: an object keyed by the status
-/// values themselves, each holding that column's task array. The status list
-/// is the only source of the key names.
-fn board_output_schema(statuses: &Value, task: &Value) -> Value {
+/// JSON Schema 2020-12 for the board payload: the project id plus one
+/// column object per status row in table order. The status values travel
+/// as data inside the columns, so the schema never restates the status
+/// set and the board shape is independent of it.
+fn board_output_schema(task: &Value) -> Value {
     json!({
         "type": "object",
-        "propertyNames": { "enum": statuses },
-        "additionalProperties": { "type": "array", "items": task },
-        "required": statuses,
+        "properties": {
+            "project_id": { "type": "integer" },
+            "columns": {
+                "type": "array",
+                "items": {
+                    "type": "object",
+                    "properties": {
+                        "status": { "type": "string" },
+                        "tasks": { "type": "array", "items": task },
+                    },
+                    "required": ["status", "tasks"],
+                    "additionalProperties": false,
+                },
+            },
+        },
+        "required": ["project_id", "columns"],
+        "additionalProperties": false,
     })
 }
 
@@ -521,16 +547,22 @@ fn task_list(
 ) -> Result<(Value, Option<Change>), String> {
     let project_id = arg_id(args, "project_id")?;
     projects::get_project(conn, project_id)?;
-    // Status-keyed board: the keys are the status values themselves, so the
-    // payload never carries a column name that is not a status.
-    let board: Map<String, Value> = tasks::board_columns(conn, project_id)?
+    // The columns payload: one object per status row in table order, the
+    // status traveling as data inside the column, so the board shape never
+    // restates the status set. `label_key` is UI-only and stays off the wire.
+    let columns: Vec<Value> = tasks::board_columns(conn, project_id)?
         .into_iter()
         .map(|(status, tasks)| {
-            let entries: Vec<Value> = tasks.iter().map(task_json).collect();
-            (status.to_string(), Value::Array(entries))
+            json!({
+                "status": status,
+                "tasks": tasks.iter().map(task_json).collect::<Vec<_>>(),
+            })
         })
         .collect();
-    Ok((Value::Object(board), None))
+    Ok((
+        json!({ "project_id": project_id, "columns": columns }),
+        None,
+    ))
 }
 
 fn task_create(
@@ -671,27 +703,37 @@ mod tests {
     /// The valid small PNG data URL the stored-image rules accept.
     const VALID_IMAGE: &str = "data:image/png;base64,iVBORw0KGgo=";
 
+    /// The catalog built from the status rows of a migrated database: what
+    /// the adapter feeds it in production and what these tests assert the
+    /// enums against.
+    fn catalogued(tag: &str) -> Vec<ToolDefinition> {
+        let conn = empty_db(tag);
+        let statuses = tasks::list_statuses(&conn).unwrap();
+        catalog(&statuses)
+    }
+
+    /// The task array of one column of a `task_list` payload.
+    fn tasks_of<'a>(board: &'a Value, status: &str) -> &'a Vec<Value> {
+        board["columns"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .find(|column| column["status"] == json!(status))
+            .unwrap_or_else(|| panic!("board has no column {status:?}"))["tasks"]
+            .as_array()
+            .unwrap()
+    }
+
     // 4.1 — catalog shape.
 
     #[test]
-    fn the_catalog_lists_the_expected_tools() {
-        let tools = catalog();
-        let names: Vec<&str> = tools.iter().map(|t| t.name.as_str()).collect();
-        assert_eq!(
-            names,
-            [
-                "project_list",
-                "project_create",
-                "project_update",
-                "project_delete",
-                "project_set_avatar",
-                "task_list",
-                "task_create",
-                "task_update",
-                "task_move",
-                "task_delete",
-            ]
-        );
+    fn the_catalog_is_a_derived_unique_set_dispatch_knows() {
+        let conn = empty_db("tools-catalog-list");
+        let tools = catalog(&tasks::list_statuses(&conn).unwrap());
+        assert!(!tools.is_empty(), "the catalog is empty");
+        // The set is derived, not restated: every entry is unique and
+        // dispatch knows it (an argument error at worst, never "unknown
+        // tool"), and no description names a fixed count or status values.
         let mut seen = std::collections::HashSet::new();
         for tool in &tools {
             assert!(seen.insert(tool.name.clone()), "duplicate {}", tool.name);
@@ -718,11 +760,13 @@ mod tests {
                 "{} output schema",
                 tool.name
             );
-            // Every schema is closed: either undeclared keys are refused, or
-            // the keys are restricted to an enum (the status-keyed board).
-            let closed = output["additionalProperties"] == json!(false)
-                || output["propertyNames"]["enum"].as_array().is_some();
-            assert!(closed, "{} output schema is not closed", tool.name);
+            // Every schema is closed: undeclared keys are refused.
+            assert_eq!(
+                output["additionalProperties"],
+                json!(false),
+                "{} output schema is not closed",
+                tool.name
+            );
             assert!(
                 output["required"]
                     .as_array()
@@ -730,6 +774,14 @@ mod tests {
                 "{} output schema requires nothing",
                 tool.name
             );
+            match dispatch(&conn, &tool.name, &json!({})) {
+                Ok(_) => {}
+                Err(error) => assert!(
+                    !error.starts_with("unknown tool"),
+                    "{} is in the catalog but dispatch does not know it: {error}",
+                    tool.name
+                ),
+            }
         }
     }
 
@@ -737,7 +789,7 @@ mod tests {
     fn the_list_descriptions_state_their_id_resolution_role() {
         // The one hint the schemas cannot express: ids come from these tools,
         // so a model that guesses them has a stale-id failure waiting.
-        let tools = catalog();
+        let tools = catalogued("tools-catalog-descriptions");
         for (name, needle) in [("project_list", "project id"), ("task_list", "task id")] {
             let tool = tools.iter().find(|tool| tool.name == name).unwrap();
             assert!(
@@ -749,19 +801,25 @@ mod tests {
     }
 
     #[test]
-    fn the_board_schema_is_derived_from_the_status_list() {
-        let tools = catalog();
+    fn the_board_schema_carries_the_status_values_as_column_data() {
+        let tools = catalogued("tools-board-schema");
         let tool = tools.iter().find(|tool| tool.name == "task_list").unwrap();
         let output = tool.output_schema.as_ref().unwrap();
-        let statuses = serde_json::to_value(tasks::STATUSES).unwrap();
-        assert_eq!(output["propertyNames"]["enum"], statuses);
-        assert_eq!(output["required"], statuses);
-        assert_eq!(output["additionalProperties"]["type"], json!("array"));
+        // The board shape: the project id plus a columns array; the status
+        // travels as data inside each column, so the schema is independent
+        // of the status set and never restates it.
+        assert_eq!(output["required"], json!(["project_id", "columns"]));
+        let column = &output["properties"]["columns"]["items"];
+        assert_eq!(column["type"], json!("object"));
+        assert_eq!(column["required"], json!(["status", "tasks"]));
+        assert_eq!(column["properties"]["status"]["type"], json!("string"));
+        assert!(column["properties"]["status"].get("enum").is_none());
+        assert_eq!(column["properties"]["tasks"]["type"], json!("array"));
     }
 
     #[test]
     fn the_annotations_agree_with_each_tools_behavior() {
-        let tools = catalog();
+        let tools = catalogued("tools-catalog-annotations");
         for tool in &tools {
             let annotations = tool
                 .annotations
@@ -805,7 +863,9 @@ mod tests {
 
     #[test]
     fn the_catalog_declares_the_documented_required_arguments() {
-        let tools = catalog();
+        let conn = empty_db("tools-required-args");
+        let rows = tasks::list_statuses(&conn).unwrap();
+        let tools = catalog(&rows);
         let required = |name: &str| -> Value {
             tools
                 .iter()
@@ -829,11 +889,39 @@ mod tests {
         assert_eq!(required("task_update"), json!(["task_id"]));
         assert_eq!(required("task_move"), json!(["task_id", "status", "index"]));
         assert_eq!(required("task_delete"), json!(["id"]));
-        // The status enum mirrors the board columns.
+        // The status enum mirrors the status rows.
         let create = tools.iter().find(|t| t.name == "task_create").unwrap();
         assert_eq!(
             create.input_schema["properties"]["status"]["enum"],
-            serde_json::to_value(tasks::STATUSES).unwrap()
+            status_keys(&rows)
+        );
+    }
+
+    #[test]
+    fn a_seeded_extra_status_row_extends_every_status_enum() {
+        let conn = empty_db("tools-catalog-extra-status");
+        tasks::add_status(&conn, "review", 4, "column.review").unwrap();
+        let rows = tasks::list_statuses(&conn).unwrap();
+        let tools = catalog(&rows);
+        let keys = status_keys(&rows);
+        assert!(
+            keys.as_array().unwrap().contains(&json!("review")),
+            "the extra row is missing from the derived keys: {keys}"
+        );
+        for name in ["task_create", "task_move"] {
+            let tool = tools.iter().find(|tool| tool.name == name).unwrap();
+            assert_eq!(
+                tool.input_schema["properties"]["status"]["enum"], keys,
+                "{name} enum"
+            );
+        }
+        let create = tools
+            .iter()
+            .find(|tool| tool.name == "task_create")
+            .unwrap();
+        assert_eq!(
+            create.output_schema.as_ref().unwrap()["properties"]["status"]["enum"],
+            keys
         );
     }
 
@@ -1076,7 +1164,7 @@ mod tests {
     // 4.3 — task tools.
 
     #[test]
-    fn task_create_appends_and_task_list_groups_by_column() {
+    fn task_create_appends_and_task_list_carries_columns_in_table_order() {
         let (conn, id) = seeded_db("tools-task-create");
         let first = call(
             &conn,
@@ -1096,19 +1184,21 @@ mod tests {
 
         let (value, change) = call(&conn, "task_list", json!({ "project_id": id })).unwrap();
         assert_eq!(change, None);
-        // The board shape: every status is a key, tasks carry snake_case fields.
-        let mut keys: Vec<&str> = value
-            .as_object()
+        // The columns payload: the project id, then one column object per
+        // status row in table order; the status travels as data and the
+        // tasks carry snake_case fields.
+        assert_eq!(value["project_id"], json!(id));
+        let keys: Vec<&str> = value["columns"]
+            .as_array()
             .unwrap()
-            .keys()
-            .map(String::as_str)
+            .iter()
+            .map(|column| column["status"].as_str().unwrap())
             .collect();
-        keys.sort_unstable();
-        assert_eq!(keys, ["backlog", "done", "in_progress", "todo"]);
-        assert_eq!(value["todo"].as_array().unwrap().len(), 2);
-        assert!(value["in_progress"].as_array().unwrap().is_empty());
-        assert_eq!(value["todo"][0]["project_id"], json!(id));
-        assert_eq!(value["todo"][0]["title"], json!("One"));
+        assert_eq!(keys, ["backlog", "todo", "in_progress", "done"]);
+        assert_eq!(tasks_of(&value, "todo").len(), 2);
+        assert!(tasks_of(&value, "in_progress").is_empty());
+        assert_eq!(tasks_of(&value, "todo")[0]["project_id"], json!(id));
+        assert_eq!(tasks_of(&value, "todo")[0]["title"], json!("One"));
     }
 
     #[test]
@@ -1256,7 +1346,7 @@ mod tests {
             assert_eq!(change.unwrap().kind, ChangeKind::Task);
             let (board, _) = call(&conn, "task_list", json!({ "project_id": id })).unwrap();
             ids.push(
-                board["todo"].as_array().unwrap().last().unwrap()["id"]
+                tasks_of(&board, "todo").last().unwrap()["id"]
                     .as_i64()
                     .unwrap(),
             );
@@ -1272,9 +1362,7 @@ mod tests {
         assert_eq!(moved["position"], json!(0));
         assert_eq!(change.unwrap().kind, ChangeKind::TaskMove);
         let (board, _) = call(&conn, "task_list", json!({ "project_id": id })).unwrap();
-        let titles: Vec<&str> = board["todo"]
-            .as_array()
-            .unwrap()
+        let titles: Vec<&str> = tasks_of(&board, "todo")
             .iter()
             .map(|t| t["title"].as_str().unwrap())
             .collect();
@@ -1288,14 +1376,12 @@ mod tests {
         )
         .unwrap();
         let (board, _) = call(&conn, "task_list", json!({ "project_id": id })).unwrap();
-        let todo_titles: Vec<&str> = board["todo"]
-            .as_array()
-            .unwrap()
+        let todo_titles: Vec<&str> = tasks_of(&board, "todo")
             .iter()
             .map(|t| t["title"].as_str().unwrap())
             .collect();
         assert_eq!(todo_titles, ["C", "B"]);
-        assert_eq!(board["in_progress"][0]["title"], json!("A"));
+        assert_eq!(tasks_of(&board, "in_progress")[0]["title"], json!("A"));
     }
 
     #[test]
@@ -1311,7 +1397,7 @@ mod tests {
             .unwrap();
             let (board, _) = call(&conn, "task_list", json!({ "project_id": id })).unwrap();
             ids.push(
-                board["backlog"].as_array().unwrap().last().unwrap()["id"]
+                tasks_of(&board, "backlog").last().unwrap()["id"]
                     .as_i64()
                     .unwrap(),
             );
@@ -1330,13 +1416,62 @@ mod tests {
             })
         );
         let (board, _) = call(&conn, "task_list", json!({ "project_id": id })).unwrap();
-        let titles: Vec<&str> = board["backlog"]
-            .as_array()
-            .unwrap()
+        let titles: Vec<&str> = tasks_of(&board, "backlog")
             .iter()
             .map(|t| t["title"].as_str().unwrap())
             .collect();
         assert_eq!(titles, ["A", "C"]);
+    }
+
+    #[test]
+    fn the_status_table_drives_the_board_and_the_task_mutations() {
+        let (conn, id) = seeded_db("tools-task-list-table");
+        tasks::add_status(&conn, "review", 4, "column.review").unwrap();
+
+        // task_create accepts the extra status and appends to its column.
+        let created = call(
+            &conn,
+            "task_create",
+            json!({ "project_id": id, "status": "review", "title": "Review", "description": "D" }),
+        )
+        .unwrap();
+        let task_id = created.0["id"].as_i64().unwrap();
+
+        // The board carries it as a column, after the seeded ones.
+        let (board, _) = call(&conn, "task_list", json!({ "project_id": id })).unwrap();
+        let keys: Vec<&str> = board["columns"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .map(|column| column["status"].as_str().unwrap())
+            .collect();
+        assert_eq!(keys, ["backlog", "todo", "in_progress", "done", "review"]);
+        assert_eq!(tasks_of(&board, "review")[0]["title"], json!("Review"));
+
+        // task_move accepts it too.
+        call(
+            &conn,
+            "task_move",
+            json!({ "task_id": task_id, "status": "review", "index": 0 }),
+        )
+        .unwrap();
+
+        // A status absent from the table fails both writes with the
+        // friendly message the protocol layer renders as `isError`.
+        let error = call(
+            &conn,
+            "task_create",
+            json!({ "project_id": id, "status": "someday", "title": "X", "description": "D" }),
+        )
+        .unwrap_err();
+        assert_eq!(error, "unknown status \"someday\"");
+        let error = call(
+            &conn,
+            "task_move",
+            json!({ "task_id": task_id, "status": "someday", "index": 0 }),
+        )
+        .unwrap_err();
+        assert_eq!(error, "unknown status \"someday\"");
     }
 
     // 4.4 — change reporting.
@@ -1414,6 +1549,19 @@ mod tests {
                 "{key} is not one of its enum values: {value}"
             );
         }
+        // Nested objects carry their own required keys (the board columns);
+        // the top-level check below only covers the outermost object.
+        if value.is_object()
+            && let Some(required) = schema["required"].as_array()
+        {
+            for key in required {
+                let key = key.as_str().unwrap();
+                assert!(
+                    value.get(key).is_some(),
+                    "{key} object is missing the required key {key}: {value}"
+                );
+            }
+        }
         if let Some(items) = schema["items"].as_object()
             && let Some(array) = value.as_array()
         {
@@ -1424,33 +1572,9 @@ mod tests {
         }
     }
 
-    /// Asserts `value` conforms to `schema`. Two shapes exist: a flat schema
-    /// with declared properties, and the board schema whose keys are the
-    /// status enum and whose values are task arrays.
+    /// Asserts `value` conforms to `schema`: every declared property, the
+    /// required keys and the closed key set of the payload.
     fn assert_conforms(value: &Value, schema: &Value) {
-        if schema["propertyNames"]["enum"].as_array().is_some() {
-            let value = value.as_object().unwrap();
-            let enum_values = schema["propertyNames"]["enum"].as_array().unwrap();
-            for (key, entry) in value {
-                assert!(
-                    enum_values.contains(&Value::String(key.clone())),
-                    "board key is not a status value: {key}"
-                );
-                assert_type(entry, &schema["additionalProperties"], key);
-            }
-            let required: std::collections::BTreeSet<String> = schema["required"]
-                .as_array()
-                .unwrap()
-                .iter()
-                .map(|key| key.as_str().unwrap().to_string())
-                .collect();
-            let keys: std::collections::BTreeSet<String> = value.keys().cloned().collect();
-            assert_eq!(
-                keys, required,
-                "board keys and the status list differ: {value:?}"
-            );
-            return;
-        }
         let properties = schema["properties"].as_object().unwrap();
         for key in schema["required"].as_array().unwrap() {
             let key = key.as_str().unwrap();
@@ -1475,7 +1599,8 @@ mod tests {
 
     #[test]
     fn every_tool_result_conforms_to_its_declared_output_schema() {
-        let tools = catalog();
+        let (conn, project_id) = seeded_db("tools-output-conformance");
+        let tools = catalog(&tasks::list_statuses(&conn).unwrap());
         let schema_of = |name: &str| -> Value {
             tools
                 .iter()
@@ -1485,7 +1610,6 @@ mod tests {
                 .clone()
                 .unwrap()
         };
-        let (conn, project_id) = seeded_db("tools-output-conformance");
 
         let (value, _) = call(&conn, "project_list", json!({})).unwrap();
         assert_conforms(&value, &schema_of("project_list"));

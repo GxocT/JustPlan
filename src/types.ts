@@ -1,5 +1,3 @@
-export type TaskStatus = "backlog" | "todo" | "in_progress" | "done";
-
 export interface ProjectDto {
   id: number;
   name: string;
@@ -13,15 +11,30 @@ export interface TaskDto {
   projectId: number;
   title: string;
   description: string | null;
-  status: TaskStatus;
+  status: string;
   position: number;
 }
 
+// One row of the `statuses` table: the board order, the stored key and the
+// language-catalog entry the column header resolves.
+export interface StatusDto {
+  key: string;
+  position: number;
+  labelKey: string;
+}
+
+// One board column: the status it belongs to, the language-catalog entry its
+// header resolves and its tasks in board order. The status travels as data
+// inside the column, so the board shape never restates the status set.
+export interface BoardColumnDto {
+  status: string;
+  labelKey: string;
+  tasks: TaskDto[];
+}
+
+// The board payload: one column per status row, in table order.
 export interface BoardDto {
-  backlog: TaskDto[];
-  todo: TaskDto[];
-  inProgress: TaskDto[];
-  done: TaskDto[];
+  columns: BoardColumnDto[];
 }
 
 export interface WeekTaskDto {
