@@ -114,7 +114,7 @@ export function WeekStrip({ view, projects, collapsed, onToggleCollapse, onOpenT
                   {summary.total > 0 && (
                     <span
                       aria-label={t("week.summary.toDoCount", String(summary.total))}
-                      className="rounded-[5px] bg-[#121419] px-1.5 py-px text-xs font-semibold tabular-nums text-[#b4bac5]"
+                      className="rounded-[5px] bg-[#1a1d23] px-1.5 py-px text-xs font-semibold tabular-nums text-[#b4bac5]"
                     >
                       {summary.total}
                     </span>
