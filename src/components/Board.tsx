@@ -14,35 +14,11 @@ import {
 import { SortableContext, useSortable, verticalListSortingStrategy } from "@dnd-kit/sortable";
 import { CSS } from "@dnd-kit/utilities";
 import { DEFAULT_AGENT_PROMPT } from "../api";
+import { renderAgentPrompt } from "../agentPrompt";
 import { hasMessageKey, t } from "../i18n";
 import type { BoardColumnDto, BoardDto, TaskDto } from "../types";
 import { cn } from "../utils";
 import { CheckIcon, PlusIcon, RobotIcon } from "./Icons";
-
-// Known placeholder keys of the agent prompt template; bracketed text outside
-// this set is copied literally.
-const AGENT_PLACEHOLDER = /\[(task_id|project_id|title|description|status|project_name)\]/g;
-
-// Renders the agent command for one task: every known key is replaced with the
-// task's or project's value, a missing description substitutes an empty string,
-// and an empty template falls back to the built-in default. The command is user
-// data, so the interface language never enters it.
-function renderAgentPrompt(
-  template: string,
-  task: TaskDto,
-  projectName: string,
-): string {
-  const values: Record<string, string> = {
-    "[task_id]": String(task.id),
-    "[project_id]": String(task.projectId),
-    "[title]": task.title,
-    "[description]": task.description ?? "",
-    "[status]": task.status,
-    "[project_name]": projectName,
-  };
-  const source = template === "" ? DEFAULT_AGENT_PROMPT : template;
-  return source.replaceAll(AGENT_PLACEHOLDER, (match) => values[match]);
-}
 
 interface BoardProps {
   board: BoardDto;
@@ -113,7 +89,7 @@ export function Board({
   useEffect(() => () => window.clearTimeout(copyTimer.current), []);
 
   function copyAgentPrompt(task: TaskDto) {
-    const command = renderAgentPrompt(agentPrompt, task, projectName);
+    const command = renderAgentPrompt(agentPrompt, DEFAULT_AGENT_PROMPT, task, projectName);
     navigator.clipboard.writeText(command).then(
       () => {
         window.clearTimeout(copyTimer.current);
