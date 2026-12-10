@@ -105,6 +105,49 @@ export function RobotIcon({ className }: IconProps) {
   );
 }
 
+// The dispatch button's robot: the copy robot's head plus a broadcast
+// antenna — ball on a stem with two signal ticks — so the two buttons read
+// as copy versus send.
+export function AntennaRobotIcon({ className }: IconProps) {
+  return (
+    <svg viewBox="0 0 16 16" className={className} aria-hidden="true">
+      <circle
+        cx="8"
+        cy="2.1"
+        r="1.1"
+        fill="none"
+        stroke="currentColor"
+        strokeWidth="1.3"
+      />
+      <path
+        d="M8 3.2v2M4.6 5.2h6.8A1.6 1.6 0 0 1 13 6.8v4.6a1.6 1.6 0 0 1-1.6 1.6H4.6A1.6 1.6 0 0 1 3 11.4V6.8a1.6 1.6 0 0 1 1.6-1.6ZM6.2 8.2v1.4M9.8 8.2v1.4M4.9 3.7 3.7 2.5M11.1 3.7l1.2-1.2"
+        fill="none"
+        stroke="currentColor"
+        strokeWidth="1.4"
+        strokeLinecap="round"
+        strokeLinejoin="round"
+      />
+    </svg>
+  );
+}
+
+export function StopIcon({ className }: IconProps) {
+  return (
+    <svg viewBox="0 0 16 16" className={className} aria-hidden="true">
+      <rect
+        x="3.5"
+        y="3.5"
+        width="9"
+        height="9"
+        rx="1.5"
+        fill="none"
+        stroke="currentColor"
+        strokeWidth="1.6"
+      />
+    </svg>
+  );
+}
+
 export function CheckIcon({ className }: IconProps) {
   return (
     <svg viewBox="0 0 16 16" className={className} aria-hidden="true">

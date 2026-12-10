@@ -1,11 +1,13 @@
-import { useCallback, useEffect, useRef, useState } from "react";
+import { useCallback, useEffect, useMemo, useRef, useState } from "react";
 import {
   api,
   DEFAULT_AGENT_DISPATCH_PROMPT,
   DEFAULT_AGENT_PROMPT,
+  onAgentEvent,
   onMcpChanged,
   SETTINGS_KEYS,
 } from "./api";
+import { AgentApprovalDialog } from "./components/AgentApprovalDialog";
 import { Board } from "./components/Board";
 import { NameDialog } from "./components/Dialogs";
 import { ProjectSettingsDialog } from "./components/ProjectSettingsDialog";
@@ -15,6 +17,8 @@ import { TaskDetail, type DetailState } from "./components/TaskDetail";
 import { WeekStrip } from "./components/WeekStrip";
 import { setLanguage, useI18n, useT, type Language } from "./i18n";
 import type {
+  AgentEventPayload,
+  AgentStatusDto,
   BoardDto,
   DatabaseInfoDto,
   ProjectDto,
@@ -102,6 +106,18 @@ export default function App() {
   const [view, setView] = useState<View>("board");
   const [dbInfo, setDbInfo] = useState<DatabaseInfoDto | null>(null);
   const [dataEpoch, setDataEpoch] = useState(0);
+  // The resolved agent state of every mapped task, keyed by task id: the
+  // board-load fetch is the baseline, the `agent-event` stream keeps it live.
+  const [agentStatuses, setAgentStatuses] = useState<Record<number, AgentStatusDto>>({});
+  // Transient dispatch/interrupt failures of the current attempt; a service
+  // answer for the task replaces them.
+  const [agentErrors, setAgentErrors] = useState<Record<number, string>>({});
+  // Permission requests the user dismissed without answering, by request id;
+  // they stay closed until the request set changes.
+  const [dismissedApprovals, setDismissedApprovals] = useState<Set<string>>(new Set());
+  // The tasks with a dispatch request in flight; a second activation is
+  // ignored until the first settles, mirroring the backend's single-flight.
+  const dispatchInFlight = useRef(new Set<number>());
 
   const selectProject = useCallback((id: number) => {
     setActiveProjectId(id);
@@ -231,6 +247,161 @@ export default function App() {
     };
   }, [activeProjectId, dataEpoch]);
 
+  // The agent statuses ride along with the project selection: the board load
+  // is the resync point after a restart or a database switch — the stream is
+  // live-only, and the startup push may have landed before the listener —
+  // and the event stream keeps the record live afterwards.
+  const refreshAgentStatuses = useCallback(() => {
+    void api.agentStatuses().then(
+      (statuses) => {
+        setAgentStatuses(Object.fromEntries(statuses.map((s) => [s.taskId, s])));
+      },
+      (error: unknown) => {
+        // No registration or the service is away: nothing resolves. The
+        // pipeline's next reconnect resyncs the record.
+        console.error("agent statuses unavailable", error);
+        setAgentStatuses({});
+      },
+    );
+  }, []);
+
+  useEffect(() => {
+    if (activeProjectId === null) return;
+    refreshAgentStatuses();
+  }, [activeProjectId, refreshAgentStatuses]);
+
+  // The event stream: status pushes replace the row and clear its transient
+  // error; execution frames move the derived state directly; permission
+  // frames refetch, because the event data may not carry the full request
+  // and the service is the source of truth.
+  const handleAgentEvent = useCallback(
+    (payload: AgentEventPayload) => {
+      if (payload.kind === "status") {
+        const status = payload.status;
+        setAgentStatuses((prev) => ({ ...prev, [status.taskId]: status }));
+        setAgentErrors((prev) => {
+          if (!(status.taskId in prev)) return prev;
+          const next = { ...prev };
+          delete next[status.taskId];
+          return next;
+        });
+        return;
+      }
+      const { taskId, event, data } = payload;
+      if (event === "permission.asked" || event === "permission.replied") {
+        refreshAgentStatuses();
+        return;
+      }
+      if (
+        event === "session.execution.started" ||
+        event === "session.execution.succeeded" ||
+        event === "session.execution.failed" ||
+        event === "session.execution.interrupted"
+      ) {
+        const outcome =
+          event === "session.execution.started"
+            ? null
+            : event.slice("session.execution.".length);
+        setAgentStatuses((prev) => {
+          const existing = prev[taskId];
+          const sessionId =
+            existing?.sessionId ??
+            (typeof data.sessionID === "string" ? data.sessionID : "");
+          return {
+            ...prev,
+            [taskId]: {
+              taskId,
+              sessionId,
+              outcome,
+              permissions: existing?.permissions ?? [],
+              error: null,
+            },
+          };
+        });
+        setAgentErrors((prev) => {
+          if (!(taskId in prev)) return prev;
+          const next = { ...prev };
+          delete next[taskId];
+          return next;
+        });
+      }
+      // session.text.* and anything else: the card has no display for them.
+    },
+    [refreshAgentStatuses],
+  );
+
+  useEffect(() => onAgentEvent(handleAgentEvent), [handleAgentEvent]);
+
+  // The card's dispatch button: render the dispatch template (Board owns the
+  // template and the project name) and send it; a second activation while
+  // the request is in flight is ignored.
+  const dispatchTask = useCallback(async (taskId: number, promptText: string) => {
+    if (dispatchInFlight.current.has(taskId)) return;
+    dispatchInFlight.current.add(taskId);
+    try {
+      await api.agentDispatch(taskId, promptText);
+      // The started event and the status push follow; a stale error goes.
+      setAgentErrors((prev) => {
+        if (!(taskId in prev)) return prev;
+        const next = { ...prev };
+        delete next[taskId];
+        return next;
+      });
+    } catch (error) {
+      console.error("agent dispatch rejected", error);
+      setAgentErrors((prev) => ({
+        ...prev,
+        [taskId]: error instanceof Error ? error.message : String(error),
+      }));
+    } finally {
+      dispatchInFlight.current.delete(taskId);
+    }
+  }, []);
+
+  const interruptTask = useCallback(async (taskId: number) => {
+    try {
+      await api.agentInterrupt(taskId);
+    } catch (error) {
+      console.error("agent interrupt rejected", error);
+      setAgentErrors((prev) => ({
+        ...prev,
+        [taskId]: error instanceof Error ? error.message : String(error),
+      }));
+    }
+  }, []);
+
+  // The approval overlay's decision. Applied and stale both resolve as
+  // success — the resync closes the overlay and updates the card; a failed
+  // reply keeps the overlay open for a retry.
+  const replyPermission = useCallback(
+    async (taskId: number, requestId: string, allow: boolean): Promise<boolean> => {
+      try {
+        await api.agentReplyPermission(taskId, requestId, allow);
+        refreshAgentStatuses();
+        return true;
+      } catch (error) {
+        console.error("permission reply rejected", error);
+        return false;
+      }
+    },
+    [refreshAgentStatuses],
+  );
+
+  // The approval target: the first waiting task whose first request the user
+  // has not dismissed, in task-id order — one request presented at a time.
+  const approvalStatus = useMemo(() => {
+    const waiting = Object.values(agentStatuses)
+      .filter((s) => s.permissions.length > 0)
+      .toSorted((a, b) => a.taskId - b.taskId);
+    return waiting.find((s) => !dismissedApprovals.has(s.permissions[0].id)) ?? null;
+  }, [agentStatuses, dismissedApprovals]);
+
+  const dismissApproval = useCallback(() => {
+    if (!approvalStatus) return;
+    const requestId = approvalStatus.permissions[0].id;
+    setDismissedApprovals((prev) => new Set(prev).add(requestId));
+  }, [approvalStatus]);
+
   const refreshWeek = useCallback(() => {
     void api.getWeekView().then(setWeekView);
   }, []);
@@ -324,7 +495,13 @@ export default function App() {
     const initial = stored ?? list[0] ?? null;
     setActiveProjectId(initial ? initial.id : null);
     setDataEpoch((epoch) => epoch + 1);
-  }, []);
+    // The agent record belongs to the database just left — task ids could
+    // overlap with the new one — so it clears and re-resolves from the
+    // newly active database.
+    setAgentStatuses({});
+    setAgentErrors({});
+    refreshAgentStatuses();
+  }, [refreshAgentStatuses]);
 
   async function submitNameDialog(name: string) {
     try {
@@ -456,6 +633,14 @@ export default function App() {
   // deleted; a stale id simply renders nothing.
   const settingsProject = projects.find((p) => p.id === settingsProjectId) ?? null;
 
+  // The approval dialog names the task when the visible board holds it; a
+  // task of another project still gets its decision without a title.
+  const approvalTaskTitle = useMemo(() => {
+    if (!approvalStatus || !board) return null;
+    const task = allTasks(board).find((x) => x.id === approvalStatus.taskId);
+    return task ? task.title : null;
+  }, [approvalStatus, board]);
+
   // The active project's name feeds the [project_name] placeholder of the
   // agent command; the board always shows the active project's tasks.
   const activeProjectName = projects.find((p) => p.id === activeProjectId)?.name ?? "";
@@ -511,6 +696,9 @@ export default function App() {
                 board={board}
                 projectName={activeProjectName}
                 agentPrompt={agentPrompt}
+                agentDispatchPrompt={agentDispatchPrompt}
+                agentStatuses={agentStatuses}
+                agentErrors={agentErrors}
                 onAddTask={(status) => setDetail({ mode: "create", targetStatus: status })}
                 onOpenTask={openTaskFromBoard}
                 onMove={moveTask}
@@ -521,6 +709,8 @@ export default function App() {
                   refreshBoard();
                   refreshWeek();
                 }}
+                onAgentDispatch={dispatchTask}
+                onAgentInterrupt={interruptTask}
                 clampEnabled={clampEnabled}
                 clampLines={clampLines}
               />
@@ -555,6 +745,19 @@ export default function App() {
           onClose={() => setDetail(null)}
           onSave={saveDetail}
           onDelete={deleteDetailTask}
+        />
+      )}
+      {approvalStatus && (
+        <AgentApprovalDialog
+          // One request at a time: the key remounts the dialog when the
+          // target moves to the next request, resetting its focus.
+          key={approvalStatus.permissions[0].id}
+          status={approvalStatus}
+          taskTitle={approvalTaskTitle}
+          onReply={(allow) =>
+            replyPermission(approvalStatus.taskId, approvalStatus.permissions[0].id, allow)
+          }
+          onClose={dismissApproval}
         />
       )}
     </div>
