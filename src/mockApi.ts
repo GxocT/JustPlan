@@ -681,6 +681,19 @@ export async function agentTestConnection(): Promise<AgentConnectionDto> {
 
 // ---- the fake service's command mirrors and scripted transitions ----
 
+// The gate the real backend applies FIRST to the four agent commands: off
+// refuses with the exact backend message. The settings reads and the
+// connection test stay ungated — testing is how the integration gets turned
+// on. The frontend skips its status fetch when off, so the gate is the
+// mirror that keeps a direct call honest, not a path the UI relies on.
+const INTEGRATION_DISABLED = "agent integration is disabled";
+
+function requireIntegrationEnabled(): void {
+  if (!agentIntegrationStatus().enabled) {
+    throw new Error(INTEGRATION_DISABLED);
+  }
+}
+
 // Port of agent_dispatch::describe for the unavailable service: the message
 // names starting OpenCode as the fix.
 const SERVICE_DOWN = "OpenCode is not running: start OpenCode and try again";
@@ -704,6 +717,7 @@ const dispatchInFlight = new Set<number>();
 // activation inside the flight window hits the single-flight guard, the same
 // window the backend's registry holds.
 export async function agentDispatch(taskId: number, promptText: string): Promise<void> {
+  requireIntegrationEnabled();
   if (dispatchInFlight.has(taskId)) {
     throw new Error("a dispatch for this task is already in progress");
   }
@@ -761,6 +775,7 @@ export async function agentDispatch(taskId: number, promptText: string): Promise
 // Port of agent_dispatch::interrupt: the mapped run stops, the interrupted
 // outcome arrives through the event stream, and the board column never moves.
 export function agentInterrupt(taskId: number): void {
+  requireIntegrationEnabled();
   requireService();
   const run = state.agent.runs.find((r) => r.taskId === taskId);
   if (!run) {
@@ -780,6 +795,7 @@ export function agentInterrupt(taskId: number): void {
 // state, ordered by task id. Without a service the whole command fails like
 // the backend's registration check; one gone session only colors its own row.
 export function agentStatuses(): AgentStatusDto[] {
+  requireIntegrationEnabled();
   requireService();
   return [...state.agent.runs]
     .toSorted((a, b) => a.taskId - b.taskId)
@@ -836,6 +852,7 @@ export function agentReplyPermission(
   requestId: string,
   decision: "once" | "reject",
 ): "applied" | "stale" {
+  requireIntegrationEnabled();
   requireService();
   for (const session of state.agent.sessions) {
     if (!session.permissions.some((p) => p.id === requestId)) continue;

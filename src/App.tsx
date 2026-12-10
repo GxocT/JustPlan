@@ -267,12 +267,17 @@ export default function App() {
       setAgentPrompt(storedAgentPrompt(agentPromptStored));
       setAgentDispatchPrompt(storedAgentDispatchPrompt(agentDispatchPromptStored));
       setIntegration(integrationStored);
+      // Starting with the integration on runs the connection test once, so
+      // the indicator reflects reality without an extra activation.
+      if (integrationStored.enabled) {
+        runAgentTest();
+      }
       const stored = list.find((p) => p.id === Number(lastActive));
       const initial = stored ?? list[0] ?? null;
       if (initial) setActiveProjectId(initial.id);
       setReady(true);
     })();
-  }, []);
+  }, [runAgentTest]);
 
   useEffect(() => {
     document.documentElement.lang = language;
@@ -321,8 +326,14 @@ export default function App() {
   // The agent statuses ride along with the project selection: the board load
   // is the resync point after a restart or a database switch — the stream is
   // live-only, and the startup push may have landed before the listener —
-  // and the event stream keeps the record live afterwards.
-  const refreshAgentStatuses = useCallback(() => {
+  // and the event stream keeps the record live afterwards. Off sends no
+  // request at all: the backend would refuse it, and the record clears —
+  // sessions already running keep running untracked.
+  const loadAgentStatuses = useCallback((enabled: boolean) => {
+    if (!enabled) {
+      setAgentStatuses({});
+      return;
+    }
     void api.agentStatuses().then(
       (statuses) => {
         setAgentStatuses(Object.fromEntries(statuses.map((s) => [s.taskId, s])));
@@ -335,6 +346,10 @@ export default function App() {
       },
     );
   }, []);
+
+  const refreshAgentStatuses = useCallback(() => {
+    loadAgentStatuses(integration.enabled);
+  }, [integration.enabled, loadAgentStatuses]);
 
   useEffect(() => {
     if (activeProjectId === null) return;
@@ -555,8 +570,14 @@ export default function App() {
     setAgentPrompt(storedAgentPrompt(agentPromptStored));
     setAgentDispatchPrompt(storedAgentDispatchPrompt(agentDispatchPromptStored));
     // The integration choice belongs to the database just loaded: the new
-    // one's stored preference replaces the old, and the indicator follows.
+    // one's stored preference replaces the old, and the indicator follows —
+    // on runs the test once like startup does, off clears the stale claim.
     setIntegration(integrationStored);
+    if (integrationStored.enabled) {
+      runAgentTest();
+    } else {
+      setConnection(null);
+    }
     if (storedLanguage === "en" || storedLanguage === "ru") {
       setLanguage(storedLanguage);
     }
@@ -573,11 +594,11 @@ export default function App() {
     setDataEpoch((epoch) => epoch + 1);
     // The agent record belongs to the database just left — task ids could
     // overlap with the new one — so it clears and re-resolves from the
-    // newly active database.
+    // newly active database, gated by the new database's stored preference.
     setAgentStatuses({});
     setAgentErrors({});
-    refreshAgentStatuses();
-  }, [refreshAgentStatuses]);
+    loadAgentStatuses(integrationStored.enabled);
+  }, [loadAgentStatuses, runAgentTest]);
 
   async function submitNameDialog(name: string) {
     try {
