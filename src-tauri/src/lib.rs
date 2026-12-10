@@ -374,6 +374,11 @@ pub fn run() {
                     let _ = mcp_justplan::persist_mcp_disabled(&state);
                 }
             }
+            // The agent event pipeline: the `/api/event` stream filtered by
+            // mapped sessions, `agent-event` fan-out, resync after gaps and
+            // the initial status push. It runs for the app lifetime; with no
+            // registration it stays idle and the commands keep working.
+            agent_dispatch::spawn_event_pipeline(app.handle().clone());
             Ok(())
         })
         .invoke_handler(tauri::generate_handler![
@@ -598,6 +603,7 @@ mod tests {
             ("opencode/http.rs", include_str!("opencode/http.rs")),
             ("opencode/service.rs", include_str!("opencode/service.rs")),
             ("opencode/client.rs", include_str!("opencode/client.rs")),
+            ("opencode/events.rs", include_str!("opencode/events.rs")),
             ("opencode/testutil.rs", include_str!("opencode/testutil.rs")),
         ];
         for (file, source) in files {

@@ -9,11 +9,16 @@
 use std::collections::HashSet;
 use std::path::Path;
 use std::sync::Mutex;
+use std::sync::mpsc;
 
 use rusqlite::{Connection, OptionalExtension, params};
+use serde_json::{Value, json};
+use tauri::{AppHandle, Emitter, Manager};
 
 use crate::dto::{AgentPermissionDto, AgentStatusDto};
-use crate::opencode::client::{self, ClientError};
+use crate::opencode::client::{self, ClientError, EventFrame};
+use crate::opencode::events::{EventHandle, StreamMessage};
+use crate::AppState;
 
 /// The per-task single-flight registry, as app state: a task with a dispatch
 /// in flight rejects a second activation, so a double click cannot send two
@@ -330,14 +335,147 @@ pub(crate) fn before_project_delete(
     }
 }
 
+// ---- the event pipeline ----
+
+/// The event name the frontend listens on for agent state. The payload
+/// carries a `kind` discriminator: `"event"` for a stream frame of a mapped
+/// session, `"status"` for a resolved status push (startup and resync).
+pub(crate) const AGENT_EVENT: &str = "agent-event";
+
+/// Somewhere agent events can be emitted: the Tauri window event in
+/// production, a recorder in tests. The fan-out needs the host handle, which
+/// stays out of the client module — this is the seam.
+pub(crate) trait EventSink {
+    fn emit(&self, payload: Value);
+}
+
+/// The production sink: emits [`AGENT_EVENT`] on the Tauri event bus. An
+/// emit failure is logged, never returned — the stream keeps running.
+struct AppSink(AppHandle);
+
+impl EventSink for AppSink {
+    fn emit(&self, payload: Value) {
+        if let Err(error) = self.0.emit(AGENT_EVENT, payload) {
+            eprintln!("agent_dispatch: could not emit {AGENT_EVENT}: {error}");
+        }
+    }
+}
+
+/// The task a session is mapped to: the reverse side of `agent_runs`. An
+/// unparseable stored id is a corrupted mapping, read as no task.
+fn task_id_of_session(conn: &Connection, session_id: &str) -> Result<Option<i64>, String> {
+    let stored: Option<String> = conn
+        .query_row(
+            "SELECT task_id FROM agent_runs WHERE session_id = ?1",
+            params![session_id],
+            |row| row.get(0),
+        )
+        .optional()
+        .map_err(|e| e.to_string())?;
+    Ok(stored.and_then(|task_id| task_id.parse().ok()))
+}
+
+/// Forwards one stream frame to the frontend when it belongs to a mapped
+/// session. Events of unmapped sessions are dropped: they belong to the
+/// user's other OpenCode clients, not to a JustPlan card.
+pub(crate) fn forward_event(sink: &dyn EventSink, conn: &Connection, frame: &EventFrame) {
+    let Some(session_id) = frame.data.get("sessionID").and_then(Value::as_str) else {
+        return;
+    };
+    let Ok(Some(task_id)) = task_id_of_session(conn, session_id) else {
+        return;
+    };
+    sink.emit(json!({
+        "kind": "event",
+        "taskId": task_id,
+        "event": frame.event_type,
+        "data": frame.data,
+    }));
+}
+
+/// Resolves every mapped task's state from the service and pushes it to the
+/// frontend: the startup push and the resync after any connection gap or
+/// reconnect. The stream is live-only with no replay, so this is the only
+/// source of state missed during a gap; every mapped session is resynced —
+/// which events were missed is unknown, and the resolve is cheap.
+pub(crate) fn resync_statuses(
+    sink: &dyn EventSink,
+    conn: &Connection,
+    registration_path: &Path,
+) {
+    match agent_statuses(conn, registration_path) {
+        Ok(statuses) => {
+            for status in statuses {
+                sink.emit(json!({ "kind": "status", "status": status }));
+            }
+        }
+        Err(error) => {
+            eprintln!("agent_dispatch: could not resync agent statuses: {error}");
+        }
+    }
+}
+
+/// Starts the event pipeline for the app lifetime: the client's stream
+/// thread plus a consumer thread that filters frames by mapped session,
+/// emits `agent-event` to the frontend, resyncs after every gap and pushes
+/// the initial statuses at startup. A database switch is picked up because
+/// the consumer re-reads the mappings from the live connection per message;
+/// the pipeline never holds a connection or a mapping across messages.
+pub(crate) fn spawn_event_pipeline(app: AppHandle) {
+    let registration_path = match crate::opencode::service::registration_path() {
+        Ok(path) => path,
+        Err(error) => {
+            // Without a registration path the stream can never connect; the
+            // commands keep resolving it per call, so nothing else breaks.
+            eprintln!("agent_dispatch: no OpenCode service registration ({error}); the event pipeline stays idle");
+            return;
+        }
+    };
+    let (sender, receiver) = mpsc::channel();
+    let stream = EventHandle::spawn(registration_path.clone(), sender);
+    std::thread::spawn(move || {
+        let sink = AppSink(app.clone());
+        // The initial push: the frontend also fetches statuses on board
+        // load; this covers windows and late listeners.
+        let startup = app
+            .state::<AppState>()
+            .with_conn(|conn| Ok(resync_statuses(&sink, conn, &registration_path)));
+        if let Err(error) = startup {
+            eprintln!("agent_dispatch: the startup status push failed: {error}");
+        }
+        for message in receiver {
+            let outcome = app.state::<AppState>().with_conn(|conn| match message {
+                StreamMessage::Event(frame) => {
+                    forward_event(&sink, conn, &frame);
+                    Ok(())
+                }
+                StreamMessage::Gap => {
+                    resync_statuses(&sink, conn, &registration_path);
+                    Ok(())
+                }
+            });
+            if let Err(error) = outcome {
+                eprintln!("agent_dispatch: event handling failed: {error}");
+            }
+        }
+        // The receiver is gone: the stream thread ended; signal it too.
+        stream.stop();
+    });
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
     use crate::opencode::testutil::{
-        registration_json, status_response, Stub, TempRegistration,
+        RecordedRequest, read_request, registration_json, status_response, Stub,
+        TempRegistration,
     };
     use rusqlite::Connection;
+    use std::io::Write;
+    use std::net::{SocketAddr, TcpListener, TcpStream};
     use std::sync::Arc;
+    use std::sync::atomic::{AtomicBool, Ordering};
+    use std::sync::mpsc::RecvTimeoutError;
 
     /// A migrated database in a fresh temp directory, foreign keys on.
     fn seeded_db(tag: &str) -> Connection {
@@ -855,5 +993,263 @@ mod tests {
 
         crate::tasks::delete_task(&conn, task_id).unwrap();
         assert!(read_mapping(&conn, task_id).unwrap().is_none());
+    }
+
+    // ---- the event pipeline ----
+
+    /// A stub serving one fake OpenCode service: `/api/event` answers with
+    /// the queued SSE batches — one batch per connection, closed after — and
+    /// every other path answers from the queued REST script, so one service
+    /// drives the stream and the resync together.
+    struct MixedStub {
+        url: String,
+        requests: Arc<Mutex<Vec<RecordedRequest>>>,
+        stop: Arc<AtomicBool>,
+    }
+
+    impl MixedStub {
+        fn start(sse_batches: Vec<Vec<String>>, rest: Vec<Vec<u8>>) -> Self {
+            let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+            let url = format!("http://{}", listener.local_addr().unwrap());
+            let sse = Arc::new(Mutex::new(sse_batches));
+            let rest = Arc::new(Mutex::new(rest));
+            let requests = Arc::new(Mutex::new(Vec::new()));
+            let stop = Arc::new(AtomicBool::new(false));
+            let (sse2, rest2, requests2, stop2) = (
+                sse.clone(),
+                rest.clone(),
+                requests.clone(),
+                stop.clone(),
+            );
+            std::thread::spawn(move || {
+                for stream in listener.incoming() {
+                    if stop2.load(Ordering::SeqCst) {
+                        break;
+                    }
+                    let Ok(mut stream) = stream else { break };
+                    let request = read_request(&mut stream);
+                    requests2.lock().unwrap().push(request.clone());
+                    if request.path == "/api/event" {
+                        let _ = stream.write_all(
+                            b"HTTP/1.1 200 OK\r\ncontent-type: text/event-stream\r\n\r\n",
+                        );
+                        // One queued batch per connection; when the batches
+                        // run out the connection closes at once.
+                        let batch = {
+                            let mut queue = sse2.lock().unwrap();
+                            if queue.is_empty() {
+                                None
+                            } else {
+                                Some(queue.remove(0))
+                            }
+                        };
+                        if let Some(batch) = batch {
+                            for payload in batch {
+                                let _ =
+                                    stream.write_all(format!("data: {payload}\n\n").as_bytes());
+                            }
+                            let _ = stream.flush();
+                        }
+                    } else {
+                        let response = {
+                            let mut queue = rest2.lock().unwrap();
+                            if queue.is_empty() {
+                                status_response(500, "")
+                            } else {
+                                queue.remove(0)
+                            }
+                        };
+                        let _ = stream.write_all(&response);
+                        let _ = stream.flush();
+                    }
+                }
+            });
+            Self {
+                url,
+                requests,
+                stop,
+            }
+        }
+
+        fn requests(&self) -> Vec<RecordedRequest> {
+            self.requests.lock().unwrap().clone()
+        }
+
+        fn stop(self) {
+            self.stop.store(true, Ordering::SeqCst);
+            if let Ok(addr) = self
+                .url
+                .strip_prefix("http://")
+                .unwrap()
+                .parse::<SocketAddr>()
+            {
+                let _ = TcpStream::connect(addr);
+            }
+        }
+    }
+
+    /// The test sink: records every payload instead of emitting it.
+    #[derive(Default)]
+    struct RecorderSink(Arc<Mutex<Vec<Value>>>);
+
+    impl EventSink for RecorderSink {
+        fn emit(&self, payload: Value) {
+            self.0.lock().unwrap().push(payload);
+        }
+    }
+
+    /// Collects stream messages until `count` arrived or the deadline passed.
+    fn collect_stream_messages(
+        receiver: &std::sync::mpsc::Receiver<StreamMessage>,
+        count: usize,
+    ) -> Vec<StreamMessage> {
+        let deadline = std::time::Instant::now() + std::time::Duration::from_secs(10);
+        let mut messages = Vec::new();
+        while messages.len() < count && std::time::Instant::now() < deadline {
+            match receiver.recv_timeout(std::time::Duration::from_millis(100)) {
+                Ok(message) => messages.push(message),
+                Err(RecvTimeoutError::Disconnected) => break,
+                Err(RecvTimeoutError::Timeout) => {}
+            }
+        }
+        messages
+    }
+
+    #[test]
+    fn a_dropped_connection_is_followed_by_a_resync_that_recovers_the_pending_approval() {
+        let conn = seeded_db("events-resync");
+        let task_id = lone_task(&conn, "events-resync-task");
+        write_mapping(&conn, task_id, "ses_x", "C:\\work").unwrap();
+        // One stream batch: the mapped session's frame plus a frame of a
+        // session no card maps to. The REST script answers the resync with
+        // the approval that was raised while the stream was down.
+        let started =
+            r#"{"id":"evt_1","type":"session.execution.started","data":{"sessionID":"ses_x"}}"#;
+        let foreign =
+            r#"{"id":"evt_2","type":"session.execution.succeeded","data":{"sessionID":"ses_other"}}"#;
+        let stub = MixedStub::start(
+            vec![vec![started.to_string(), foreign.to_string()]],
+            vec![
+                status_response(200, r#"{"data":{"id":"ses_x"}}"#),
+                status_response(
+                    200,
+                    r#"{"data":[{"id":"perm_1","sessionID":"ses_x","action":"bash","resources":["git push"],"message":"Push branch?"}]}"#,
+                ),
+            ],
+        );
+        let temp =
+            TempRegistration::new("events-resync", &registration_json(&stub.url, "pw"));
+        let recorder = RecorderSink::default();
+        let (sender, receiver) = std::sync::mpsc::channel();
+        let handle = EventHandle::spawn(temp.path.clone(), sender);
+
+        // The stream delivers the mapped frame and the foreign frame, then
+        // drops: the consumer sees Event, Event, Gap.
+        let messages = collect_stream_messages(&receiver, 3);
+        assert_eq!(messages.len(), 3, "the stream never delivered");
+        let mut events = 0;
+        for message in &messages {
+            match message {
+                StreamMessage::Event(frame) => {
+                    events += 1;
+                    forward_event(&recorder, &conn, frame);
+                }
+                StreamMessage::Gap => resync_statuses(&recorder, &conn, &temp.path),
+            }
+        }
+        assert_eq!(events, 2);
+
+        // The sink carries the mapped frame — and only it — plus the resync
+        // status that recovered the pending approval.
+        let payloads = recorder.0.lock().unwrap();
+        assert_eq!(payloads.len(), 2, "unexpected payloads: {payloads:?}");
+        assert_eq!(
+            payloads[0],
+            json!({
+                "kind": "event",
+                "taskId": task_id,
+                "event": "session.execution.started",
+                "data": { "sessionID": "ses_x" },
+            })
+        );
+        assert_eq!(payloads[1]["kind"], json!("status"));
+        assert_eq!(payloads[1]["status"]["taskId"], json!(task_id));
+        assert_eq!(payloads[1]["status"]["sessionId"], json!("ses_x"));
+        assert_eq!(payloads[1]["status"]["outcome"], json!(null));
+        // The approval raised while the stream was down: recovered by the
+        // resync, waiting on the card.
+        assert_eq!(payloads[1]["status"]["permissions"], json!([
+            {
+                "id": "perm_1",
+                "action": "bash",
+                "resources": ["git push"],
+                "message": "Push branch?",
+            }
+        ]));
+        assert_eq!(payloads[1]["status"]["error"], json!(null));
+        // The resync went through the REST contract: the session state and
+        // its pending approvals.
+        let requests = stub.requests();
+        let paths: Vec<&str> = requests.iter().map(|r| r.path.as_str()).collect();
+        assert!(paths.contains(&"/api/session/ses_x"));
+        assert!(paths.contains(&"/api/session/ses_x/permission"));
+        handle.stop();
+        stub.stop();
+    }
+
+    #[test]
+    fn the_startup_push_emits_every_mapped_status() {
+        let conn = seeded_db("events-startup");
+        let task_id = lone_task(&conn, "events-startup-task");
+        write_mapping(&conn, task_id, "ses_x", "C:\\work").unwrap();
+        let stub = Stub::start(vec![
+            status_response(200, r#"{"data":{"id":"ses_x","outcome":"succeeded"}}"#),
+            status_response(200, r#"{"data":[]}"#),
+        ]);
+        let temp =
+            TempRegistration::new("events-startup", &registration_json(&stub.url, "pw"));
+        let recorder = RecorderSink::default();
+
+        resync_statuses(&recorder, &conn, &temp.path);
+
+        let payloads = recorder.0.lock().unwrap();
+        assert_eq!(payloads.len(), 1);
+        assert_eq!(payloads[0]["kind"], json!("status"));
+        assert_eq!(payloads[0]["status"]["taskId"], json!(task_id));
+        assert_eq!(payloads[0]["status"]["outcome"], json!("succeeded"));
+        assert_eq!(payloads[0]["status"]["permissions"], json!([]));
+        stub.stop();
+    }
+
+    #[test]
+    fn events_of_unmapped_sessions_never_reach_the_frontend() {
+        let conn = seeded_db("events-filter");
+        let task_id = lone_task(&conn, "events-filter-task");
+        write_mapping(&conn, task_id, "ses_x", "C:\\work").unwrap();
+        let recorder = RecorderSink::default();
+
+        // A frame of a session no card maps to, and a frame without a
+        // session at all: both dropped.
+        let foreign = EventFrame::parse(
+            r#"{"id":"evt_1","type":"session.execution.succeeded","data":{"sessionID":"ses_other"}}"#,
+        )
+        .unwrap();
+        forward_event(&recorder, &conn, &foreign);
+        let anonymous =
+            EventFrame::parse(r#"{"id":"evt_2","type":"global.disposed"}"#).unwrap();
+        forward_event(&recorder, &conn, &anonymous);
+        assert!(recorder.0.lock().unwrap().is_empty());
+
+        // The mapped session's frame gets through, tagged with its task.
+        let mapped = EventFrame::parse(
+            r#"{"id":"evt_3","type":"permission.asked","data":{"id":"pr_1","sessionID":"ses_x","permission":"bash"}}"#,
+        )
+        .unwrap();
+        forward_event(&recorder, &conn, &mapped);
+        let payloads = recorder.0.lock().unwrap();
+        assert_eq!(payloads.len(), 1);
+        assert_eq!(payloads[0]["kind"], json!("event"));
+        assert_eq!(payloads[0]["taskId"], json!(task_id));
+        assert_eq!(payloads[0]["event"], json!("permission.asked"));
     }
 }

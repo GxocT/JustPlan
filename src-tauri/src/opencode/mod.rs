@@ -7,6 +7,7 @@
 //! against a stub server without application state.
 
 pub(crate) mod client;
+pub(crate) mod events;
 pub(crate) mod http;
 pub(crate) mod service;
 #[cfg(test)]

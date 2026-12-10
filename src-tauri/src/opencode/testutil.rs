@@ -131,8 +131,9 @@ impl Stub {
 }
 
 /// Reads one request head plus its body (when `Content-Length` declares
-/// one); the client sends one request per connection.
-fn read_request(stream: &mut TcpStream) -> RecordedRequest {
+/// one); the client sends one request per connection. `pub(crate)` so the
+/// app-side fixtures can reuse the same reader.
+pub(crate) fn read_request(stream: &mut TcpStream) -> RecordedRequest {
     let mut reader = BufReader::new(&*stream);
     let mut request_line = String::new();
     let _ = reader.read_line(&mut request_line);
