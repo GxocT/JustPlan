@@ -102,6 +102,25 @@ export interface AgentStatusDto {
   error: string | null;
 }
 
+// The agent integration state as the settings screen sees it: the stored
+// preference pair behind the Agent Integration group. Off by default; the
+// provider defaults to OpenCode, the only implemented one today.
+export interface AgentIntegrationDto {
+  enabled: boolean;
+  provider: string;
+}
+
+// The outcome of one connection test. `reason` is a stable machine code
+// (`not-running`, `invalid-registration`, `unreachable`, `auth-failed`,
+// `unsupported-version`, `service-rejected`) which the UI maps to its
+// catalog; `version` carries the service version on success and, for an
+// unsupported version, the answer's version so the failure can name it.
+export interface AgentConnectionDto {
+  ok: boolean;
+  version: string | null;
+  reason: string | null;
+}
+
 // Payload of the `agent-event` stream the backend fans out: a stream frame
 // of a mapped session, or a resolved status push (startup and resync).
 export type AgentEventPayload =

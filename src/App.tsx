@@ -17,7 +17,9 @@ import { TaskDetail, type DetailState } from "./components/TaskDetail";
 import { WeekStrip } from "./components/WeekStrip";
 import { setLanguage, useI18n, useT, type Language } from "./i18n";
 import type {
+  AgentConnectionDto,
   AgentEventPayload,
+  AgentIntegrationDto,
   AgentStatusDto,
   BoardDto,
   DatabaseInfoDto,
@@ -118,6 +120,17 @@ export default function App() {
   // The tasks with a dispatch request in flight; a second activation is
   // ignored until the first settles, mirroring the backend's single-flight.
   const dispatchInFlight = useRef(new Set<number>());
+  // The agent integration preference pair and the most recent connection
+  // test result; `testing` is the busy state of the one-shot test. The
+  // preference belongs to the active database and reloads with it; the
+  // connection result reflects the provider service, not the database.
+  const [integration, setIntegration] = useState<AgentIntegrationDto>({
+    enabled: false,
+    provider: "opencode",
+  });
+  const [connection, setConnection] = useState<AgentConnectionDto | null>(null);
+  const [testing, setTesting] = useState(false);
+  const testInFlight = useRef(false);
 
   const selectProject = useCallback((id: number) => {
     setActiveProjectId(id);
@@ -148,6 +161,61 @@ export default function App() {
     void api.setSetting(SETTINGS_KEYS.agentDispatchPrompt, value);
   }, []);
 
+  // The one-shot connection test: a second activation while a test runs is
+  // ignored, mirroring the backend's single-flight. The result is the most
+  // recent one the settings indicator reflects.
+  const runAgentTest = useCallback(() => {
+    if (testInFlight.current) return;
+    testInFlight.current = true;
+    setTesting(true);
+    void api
+      .agentTestConnection()
+      .then((result) => setConnection(result))
+      .catch((error: unknown) => {
+        // The test command itself rejected (an unimplemented provider): the
+        // stale result clears and the indicator stays neutral.
+        console.error("agent connection test rejected", error);
+        setConnection(null);
+      })
+      .finally(() => {
+        testInFlight.current = false;
+        setTesting(false);
+      });
+  }, []);
+
+  // The integration switch: persists immediately, and turning it on runs the
+  // test once so the indicator reflects reality without an extra activation.
+  // Turning it off sends no interrupt — sessions already running on the
+  // provider keep running untracked — and clears the connection claim.
+  const changeIntegrationEnabled = useCallback(
+    (enabled: boolean) => {
+      void api
+        .agentSetIntegrationEnabled(enabled)
+        .then((next) => {
+          setIntegration(next);
+          if (enabled) {
+            runAgentTest();
+          } else {
+            setConnection(null);
+          }
+        })
+        .catch((error: unknown) => {
+          console.error("integration toggle rejected", error);
+        });
+    },
+    [runAgentTest],
+  );
+
+  // The provider selector persists immediately, like every other setting.
+  const changeProvider = useCallback((provider: string) => {
+    void api
+      .agentSetProvider(provider)
+      .then(setIntegration)
+      .catch((error: unknown) => {
+        console.error("provider change rejected", error);
+      });
+  }, []);
+
   // Startup load: the stored language, projects, persisted UI state and the
   // week view. Rendering waits behind `ready` so Russian never flashes English.
   useEffect(() => {
@@ -163,6 +231,7 @@ export default function App() {
         clampLinesStored,
         agentPromptStored,
         agentDispatchPromptStored,
+        integrationStored,
       ] = await Promise.all([
         api.listProjects(),
         api.getSetting(SETTINGS_KEYS.weekCollapsed),
@@ -174,6 +243,7 @@ export default function App() {
         api.getSetting(SETTINGS_KEYS.clampLines),
         api.getSetting(SETTINGS_KEYS.agentPrompt),
         api.getSetting(SETTINGS_KEYS.agentDispatchPrompt),
+        api.agentIntegrationStatus(),
       ]);
       if (storedLanguage === "en" || storedLanguage === "ru") {
         setLanguage(storedLanguage);
@@ -196,6 +266,7 @@ export default function App() {
       );
       setAgentPrompt(storedAgentPrompt(agentPromptStored));
       setAgentDispatchPrompt(storedAgentDispatchPrompt(agentDispatchPromptStored));
+      setIntegration(integrationStored);
       const stored = list.find((p) => p.id === Number(lastActive));
       const initial = stored ?? list[0] ?? null;
       if (initial) setActiveProjectId(initial.id);
@@ -464,6 +535,7 @@ export default function App() {
       storedTheme,
       agentPromptStored,
       agentDispatchPromptStored,
+      integrationStored,
     ] = await Promise.all([
       api.getDatabaseInfo(),
       api.listProjects(),
@@ -474,6 +546,7 @@ export default function App() {
       api.getSetting(SETTINGS_KEYS.theme),
       api.getSetting(SETTINGS_KEYS.agentPrompt),
       api.getSetting(SETTINGS_KEYS.agentDispatchPrompt),
+      api.agentIntegrationStatus(),
     ]);
     setDbInfo(info);
     setProjects(list);
@@ -481,6 +554,9 @@ export default function App() {
     setWeekView(week);
     setAgentPrompt(storedAgentPrompt(agentPromptStored));
     setAgentDispatchPrompt(storedAgentDispatchPrompt(agentDispatchPromptStored));
+    // The integration choice belongs to the database just loaded: the new
+    // one's stored preference replaces the old, and the indicator follows.
+    setIntegration(integrationStored);
     if (storedLanguage === "en" || storedLanguage === "ru") {
       setLanguage(storedLanguage);
     }
@@ -679,6 +755,12 @@ export default function App() {
             onAgentPromptChange={changeAgentPrompt}
             agentDispatchPrompt={agentDispatchPrompt}
             onAgentDispatchPromptChange={changeAgentDispatchPrompt}
+            integration={integration}
+            connection={connection}
+            testing={testing}
+            onIntegrationToggle={changeIntegrationEnabled}
+            onProviderChange={changeProvider}
+            onTestConnection={runAgentTest}
           />
         ) : (
           <>

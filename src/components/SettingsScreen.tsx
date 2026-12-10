@@ -1,10 +1,21 @@
 import { useEffect, useRef, useState } from "react";
 import { api } from "../api";
-import { useT, type Language } from "../i18n";
-import type { McpStatusDto } from "../types";
+import { useT, type Language, type MessageKey } from "../i18n";
+import type { AgentConnectionDto, AgentIntegrationDto, McpStatusDto } from "../types";
 import { cn } from "../utils";
 
 const LANGUAGES: Language[] = ["en", "ru"];
+
+// The six machine codes of the connection test, mapped to the catalog. A
+// code outside the set would show its raw text; the backend only emits these.
+const REASON_LABEL_KEYS: Record<string, MessageKey> = {
+  "not-running": "settings.integration.reason.notRunning",
+  "invalid-registration": "settings.integration.reason.invalidRegistration",
+  unreachable: "settings.integration.reason.unreachable",
+  "auth-failed": "settings.integration.reason.authFailed",
+  "unsupported-version": "settings.integration.reason.unsupportedVersion",
+  "service-rejected": "settings.integration.reason.serviceRejected",
+};
 
 type Section = "general" | "mcp";
 
@@ -21,6 +32,15 @@ interface SettingsScreenProps {
   onAgentPromptChange(value: string): void;
   agentDispatchPrompt: string;
   onAgentDispatchPromptChange(value: string): void;
+  // The Agent Integration group: the stored preference pair, the most recent
+  // connection test result and its busy state, owned by App so the board
+  // gating reads the same source.
+  integration: AgentIntegrationDto;
+  connection: AgentConnectionDto | null;
+  testing: boolean;
+  onIntegrationToggle(enabled: boolean): void;
+  onProviderChange(provider: string): void;
+  onTestConnection(): void;
 }
 
 // Application settings replaces the dashboard in the main area; the rail stays
@@ -37,6 +57,12 @@ export function SettingsScreen({
   onAgentPromptChange,
   agentDispatchPrompt,
   onAgentDispatchPromptChange,
+  integration,
+  connection,
+  testing,
+  onIntegrationToggle,
+  onProviderChange,
+  onTestConnection,
 }: SettingsScreenProps) {
   const t = useT();
   const [section, setSection] = useState<Section>("general");
@@ -132,6 +158,49 @@ export function SettingsScreen({
       setLoading(false);
     }
   }
+
+  // The connection indicator: off and testing share the neutral dot, success
+  // the green one, failure the red one — the task-card dot's tones. The label
+  // carries the meaning; the dot is decorative.
+  const indicator = (() => {
+    if (testing) {
+      return {
+        dot: "bg-muted",
+        label: t("settings.integration.testing"),
+        tone: "text-muted",
+      };
+    }
+    if (!integration.enabled) {
+      return {
+        dot: "bg-muted",
+        label: t("settings.integration.off"),
+        tone: "text-muted",
+      };
+    }
+    if (connection?.ok) {
+      return {
+        dot: "bg-success",
+        label: t("settings.integration.connected", connection.version ?? ""),
+        tone: "text-muted",
+      };
+    }
+    if (connection) {
+      const reasonKey = REASON_LABEL_KEYS[connection.reason ?? ""];
+      return {
+        dot: "bg-danger",
+        label: reasonKey
+          ? t(reasonKey, connection.version ?? "")
+          : connection.reason ?? "",
+        tone: "text-danger",
+      };
+    }
+    // Enabled with no result yet: the automatic test is about to run.
+    return {
+      dot: "bg-muted",
+      label: t("settings.integration.testing"),
+      tone: "text-muted",
+    };
+  })();
 
   return (
     <div className="flex min-h-0 flex-1">
@@ -369,6 +438,68 @@ export function SettingsScreen({
                   <p className="mt-2 text-xs text-muted">{t("settings.mcp.hint")}</p>
                 </fieldset>
               )}
+              <fieldset className="min-w-0">
+                <legend className="mb-2 text-xs font-medium text-muted">
+                  {t("settings.integration.title")}
+                </legend>
+                {/* A native switch keeps keyboard and screen-reader semantics,
+                    the same pattern the MCP enable switch uses. Turning it on
+                    runs the connection test once, so the indicator reflects
+                    reality without an extra activation. */}
+                <label className="flex w-fit cursor-pointer items-center gap-3 text-sm">
+                  <input
+                    type="checkbox"
+                    {...{ switch: "" }}
+                    checked={integration.enabled}
+                    onChange={(e) => onIntegrationToggle(e.target.checked)}
+                    className="size-4 accent-accent"
+                  />
+                  {t("settings.integration.enable")}
+                </label>
+
+                <div className="mt-4">
+                  <label
+                    htmlFor="agent-provider"
+                    className="mb-1 block text-xs text-muted"
+                  >
+                    {t("settings.integration.provider")}
+                  </label>
+                  <div className="flex items-center gap-2">
+                    {/* Native select: exactly the implemented providers —
+                        OpenCode only at present. */}
+                    <select
+                      id="agent-provider"
+                      value={integration.provider}
+                      onChange={(e) => onProviderChange(e.target.value)}
+                      className="select-base w-44 cursor-pointer rounded-lg border border-line bg-input px-3 py-2 text-sm text-ink"
+                    >
+                      <option value="opencode">
+                        {t("settings.integration.providerOpenCode")}
+                      </option>
+                    </select>
+                    <button
+                      type="button"
+                      disabled={testing}
+                      onClick={onTestConnection}
+                      className="shrink-0 rounded-lg border border-line px-3 py-1.5 text-sm hover:bg-sunken disabled:cursor-not-allowed disabled:opacity-50"
+                    >
+                      {t("settings.integration.connect")}
+                    </button>
+                    {/* The status indicator mirrors the card dot: green with
+                        the version when connected, red with the failure
+                        reason, neutral while testing or off. */}
+                    <span role="status" className="flex items-center gap-1.5">
+                      <span
+                        aria-hidden="true"
+                        className={cn("size-1.5 shrink-0 rounded-full", indicator.dot)}
+                      />
+                      <span className={cn("text-xs", indicator.tone)}>
+                        {indicator.label}
+                      </span>
+                    </span>
+                  </div>
+                </div>
+              </fieldset>
               <div className="min-w-0">
                 <label
                   htmlFor="agent-prompt-template"

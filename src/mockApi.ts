@@ -12,7 +12,9 @@
 // the scripted transitions window.__tpMock.agent drives.
 
 import type {
+  AgentConnectionDto,
   AgentEventPayload,
+  AgentIntegrationDto,
   AgentStatusDto,
   BoardDto,
   DatabaseInfoDto,
@@ -636,6 +638,45 @@ export function setMcpPort(port: number): McpStatusDto {
   state.settings[MCP_PORT_KEY] = String(port);
   persist();
   return mcpStatus();
+}
+
+// Agent integration settings mirror (ports the backend's settings rules):
+// the enabled flag defaults to off, the provider to OpenCode; the choice
+// lives in the same settings map, so it persists with the rest and belongs
+// to the mock's single database.
+const INTEGRATION_ENABLED_KEY = "agent_integration_enabled";
+const PROVIDER_KEY = "agent_provider";
+const DEFAULT_PROVIDER = "opencode";
+
+export function agentIntegrationStatus(): AgentIntegrationDto {
+  return {
+    enabled: state.settings[INTEGRATION_ENABLED_KEY] === "1",
+    provider: state.settings[PROVIDER_KEY] || DEFAULT_PROVIDER,
+  };
+}
+
+export function agentSetIntegrationEnabled(enabled: boolean): AgentIntegrationDto {
+  state.settings[INTEGRATION_ENABLED_KEY] = enabled ? "1" : "0";
+  persist();
+  return agentIntegrationStatus();
+}
+
+export function agentSetProvider(provider: string): AgentIntegrationDto {
+  state.settings[PROVIDER_KEY] = provider;
+  persist();
+  return agentIntegrationStatus();
+}
+
+// Port of the connection test against the fake service: the registration
+// presence decides — down mirrors "not running", up reports the version the
+// fake service publishes. The small delay mirrors the real command's IPC+HTTP
+// round trip, so the busy state is observable in the harness.
+export async function agentTestConnection(): Promise<AgentConnectionDto> {
+  await new Promise((resolve) => setTimeout(resolve, 40));
+  if (!state.agent.serviceRunning) {
+    return { ok: false, version: null, reason: "not-running" };
+  }
+  return { ok: true, version: "2.5.0", reason: null };
 }
 
 // ---- the fake service's command mirrors and scripted transitions ----
