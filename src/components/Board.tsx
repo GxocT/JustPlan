@@ -215,6 +215,12 @@ export function Board({
   const [copiedTaskId, setCopiedTaskId] = useState<number | null>(null);
   const copyTimer = useRef<number | undefined>(undefined);
   useEffect(() => () => window.clearTimeout(copyTimer.current), []);
+  // Session-only expansion: every card starts collapsed, so the set holds the
+  // expanded ids. Task ids are globally unique, and the set dies with the
+  // board component — leaving for the settings screen or restarting collapses
+  // everything again. Nothing is persisted; a stale id after a delete is
+  // simply never rendered.
+  const [expandedIds, setExpandedIds] = useState<Set<number>>(() => new Set());
 
   function copyAgentPrompt(task: TaskDto) {
     const command = renderAgentPrompt(agentPrompt, DEFAULT_AGENT_PROMPT, task, projectName);
@@ -266,8 +272,17 @@ export function Board({
     const anchor = menuAnchorRef.current;
     const popover = menuPopoverRef.current;
     if (!anchor || !popover) return;
-    anchor.style.left = `${e.clientX}px`;
-    anchor.style.top = `${e.clientY}px`;
+    // Keyboard activation (the context-menu key or Shift+F10) carries no
+    // pointer position; the menu then anchors under the focused element, so it
+    // opens where the user is looking instead of at the window corner.
+    if (e.clientX === 0 && e.clientY === 0) {
+      const rect = (e.currentTarget as HTMLElement).getBoundingClientRect();
+      anchor.style.left = `${rect.left + 8}px`;
+      anchor.style.top = `${rect.bottom}px`;
+    } else {
+      anchor.style.left = `${e.clientX}px`;
+      anchor.style.top = `${e.clientY}px`;
+    }
     setMenu({ status, taskId, agent });
     if (popover.matches(":popover-open")) popover.hidePopover();
     popover.showPopover({ source: anchor });
@@ -288,12 +303,22 @@ export function Board({
     }
   }, [menu]);
 
-  function guardedOpen(taskId: number) {
+  function toggleExpanded(taskId: number) {
+    setExpandedIds((prev) => {
+      const next = new Set(prev);
+      if (!next.delete(taskId)) next.add(taskId);
+      return next;
+    });
+  }
+
+  // A tap toggles expansion. The click a finished drag leaves behind is
+  // consumed without toggling — the drag already moved the card.
+  function guardedToggle(taskId: number) {
     if (suppressClick.current) {
       suppressClick.current = false;
       return;
     }
-    onOpenTask(taskId);
+    toggleExpanded(taskId);
   }
 
   function handleDragStart(e: DragStartEvent) {
@@ -360,6 +385,9 @@ export function Board({
     onMove(activeId, target.status, targetIndex);
   }
 
+  // The drag preview mirrors the dragged card's expansion state.
+  const activeExpanded = activeTask !== null && expandedIds.has(activeTask.id);
+
   return (
     <DndContext
       sensors={sensors}
@@ -403,7 +431,8 @@ export function Board({
             agentStatuses={agentStatuses}
             agentErrors={agentErrors}
             onAddTask={onAddTask}
-            onOpenTask={guardedOpen}
+            expandedIds={expandedIds}
+            onToggleTask={guardedToggle}
             onAgentMenu={(task, e) => openMenu(e, task.status, task.id, true)}
             // Off omits the interrupt control: the record is cleared, so no
             // session is tracked, and the control must not appear either.
@@ -462,6 +491,23 @@ export function Board({
             </>
           ) : (
             <>
+              {/* A card's menu opens its detail first: the card tap now
+                  toggles expansion, so editing moved here. Column menus keep
+                  Create only. */}
+              {menu?.taskId != null && (
+                <button
+                  type="button"
+                  role="menuitem"
+                  className="block w-full rounded-lg px-3 py-1.5 text-left text-sm text-ink hover:bg-sunken"
+                  onClick={() => {
+                    const taskId = menu.taskId;
+                    closeMenu();
+                    if (taskId != null) onOpenTask(taskId);
+                  }}
+                >
+                  {t("board.menu.edit")}
+                </button>
+              )}
               <button
                 type="button"
                 role="menuitem"
@@ -507,7 +553,13 @@ export function Board({
       >
         {activeTask && (
           <div
-            className="overflow-hidden rounded-xl border border-line bg-raised p-3 pb-1.5 text-sm shadow-xl scale-[1.03]"
+            className={cn(
+              "overflow-hidden rounded-xl border border-line bg-raised p-3 text-sm shadow-xl scale-[1.03]",
+              // The preview's bottom band follows the dragged card's state:
+              // collapsed cards end on the strip, expanded ones keep the
+              // normal bottom padding under the description.
+              activeExpanded ? "pb-1.5" : "pb-0",
+            )}
             // Same clamp var as the board root: the preview must match the
             // landing card, not the CSS fallback.
             style={
@@ -520,6 +572,7 @@ export function Board({
                 buttons render inert because the handlers are omitted. */}
             <TaskCardSurface
               task={activeTask}
+              expanded={activeExpanded}
               agentStatus={agentStatuses[activeTask.id]}
               agentError={agentErrors[activeTask.id]}
             />
@@ -542,7 +595,9 @@ interface ColumnProps {
   agentStatuses: Record<number, AgentStatusDto>;
   agentErrors: Record<number, string>;
   onAddTask(status: string): void;
-  onOpenTask(taskId: number): void;
+  // The board's session-scoped expansion set; each card reads its own id.
+  expandedIds: Set<number>;
+  onToggleTask(taskId: number): void;
   onAgentMenu(task: TaskDto, e: React.MouseEvent): void;
   // Omitted while the integration is off — no session is tracked.
   onAgentInterrupt?: (taskId: number) => void;
@@ -561,7 +616,8 @@ function BoardColumn({
   agentStatuses,
   agentErrors,
   onAddTask,
-  onOpenTask,
+  expandedIds,
+  onToggleTask,
   onAgentMenu,
   onAgentInterrupt,
   onColumnMenu,
@@ -627,12 +683,13 @@ function BoardColumn({
                 key={task.id}
                 task={task}
                 isLanding={task.id === landingId}
+                expanded={expandedIds.has(task.id)}
                 agentChecked={task.id === copiedTaskId}
                 agentStatus={agentStatuses[task.id]}
                 agentError={agentErrors[task.id]}
                 onAgentMenu={(e) => onAgentMenu(task, e)}
                 onAgentInterrupt={onAgentInterrupt}
-                onOpen={() => onOpenTask(task.id)}
+                onToggle={() => onToggleTask(task.id)}
                 onMenu={(e) => onCardMenu(e, task.id)}
               />
             ))}
@@ -647,13 +704,16 @@ interface CardProps {
   task: TaskDto;
   // Hidden (but still laid out) while the drag preview flies into its slot.
   isLanding?: boolean;
+  // Session-scoped expansion: collapsed reveals only the title band and the
+  // sunken strip; expanded shows the description.
+  expanded: boolean;
   agentChecked: boolean;
   agentStatus?: AgentStatusDto;
   agentError?: string;
   onAgentMenu(e: React.MouseEvent): void;
   // Omitted while the integration is off — no session is tracked.
   onAgentInterrupt?: (taskId: number) => void;
-  onOpen(): void;
+  onToggle(): void;
   onMenu(e: React.MouseEvent): void;
 }
 
@@ -663,6 +723,10 @@ interface CardProps {
 // the line breaks the user entered.
 interface TaskCardSurfaceProps {
   task: TaskDto;
+  // Collapsed renders the title band plus the empty sunken strip; expanded
+  // renders the description in its place. A task without a description has
+  // nothing to reveal, so it keeps the collapsed silhouette either way.
+  expanded: boolean;
   // Agent wiring; the drag preview copy omits the handlers, so the button
   // renders for visual parity but stays inert.
   agentChecked?: boolean;
@@ -675,6 +739,7 @@ interface TaskCardSurfaceProps {
 
 function TaskCardSurface({
   task,
+  expanded,
   agentChecked = false,
   onAgentMenu,
   onAgentInterrupt,
@@ -683,14 +748,10 @@ function TaskCardSurface({
 }: TaskCardSurfaceProps) {
   const view = agentView(agentStatus, agentError);
   const running = view?.state === "running";
+  const showDescription = expanded && task.description !== null;
   return (
     <>
-      <div
-        className={cn(
-          "-mx-3 -mt-3 flex items-center gap-2 bg-sunken px-3 py-1.5 text-sm font-semibold text-ink",
-          task.description && "border-b border-line",
-        )}
-      >
+      <div className="-mx-3 -mt-3 flex items-center gap-2 border-b border-line bg-sunken px-3 py-1.5 text-sm font-semibold text-ink">
         <span className="min-w-0 flex-1 break-words">{task.title}</span>
         {/* The one agent control: the agent button opens the board's context
             menu popover with Copy and Execute. The check-mark confirms a
@@ -732,7 +793,7 @@ function TaskCardSurface({
         <div
           className={cn(
             "flex items-center gap-1.5 px-3 pt-1.5 pb-1",
-            task.description && "border-b border-line pb-1.5",
+            showDescription && "border-b border-line pb-1.5",
           )}
         >
           <span
@@ -752,12 +813,19 @@ function TaskCardSurface({
           </span>
         </div>
       )}
-      {task.description && (
+      {showDescription && (
         // The clamp box must stay exactly N × --card-desc-leading tall, so the
         // vertical spacing lives in margins, not padding (see .card-clamp).
-        <div className="card-clamp px-1.5 mt-2 mb-1.5 text-[13px] leading-[var(--card-desc-leading)] whitespace-pre-wrap break-words text-muted">
+        <div className="card-clamp mt-2 mb-1.5 text-[13px] leading-[var(--card-desc-leading)] whitespace-pre-wrap break-words text-muted">
           {task.description}
         </div>
+      )}
+      {!showDescription && (
+        // Collapsed silhouette: the title band's divider (above) plus this
+        // full-bleed 5px sunken strip, flush with the card's bottom edge. The
+        // card drops its bottom padding in this state so the strip is the
+        // bottom; every card gets it, description or not.
+        <div aria-hidden="true" className="-mx-3 h-[5px] bg-sunken" />
       )}
     </>
   );
@@ -766,18 +834,20 @@ function TaskCardSurface({
 function TaskCard({
   task,
   isLanding = false,
+  expanded,
   agentChecked,
   agentStatus,
   agentError,
   onAgentMenu,
   onAgentInterrupt,
-  onOpen,
+  onToggle,
   onMenu,
 }: CardProps) {
   const { attributes, listeners, setNodeRef, transform, transition, isDragging } = useSortable({
     id: task.id,
     data: { status: task.status },
   });
+  const showDescription = expanded && task.description !== null;
 
   return (
     <article
@@ -786,7 +856,17 @@ function TaskCard({
       style={{ transform: CSS.Transform.toString(transform), transition }}
       {...attributes}
       {...listeners}
-      onClick={onOpen}
+      aria-expanded={expanded}
+      onClick={onToggle}
+      onKeyDown={(e) => {
+        // Only the card itself toggles: a key press inside the agent or the
+        // interrupt button belongs to that button.
+        if (e.target !== e.currentTarget) return;
+        if (e.key !== "Enter" && e.key !== " ") return;
+        // Space would otherwise scroll the column.
+        e.preventDefault();
+        onToggle();
+      }}
       onContextMenu={(e) => {
         // The card menu wins over the column menu behind it.
         e.stopPropagation();
@@ -797,7 +877,10 @@ function TaskCard({
         // without it the `overflow-hidden` below (which zeroes the automatic
         // min-height) lets flex shrink the card instead of overflowing, killing
         // the column scroll.
-        "shrink-0 cursor-grab touch-none overflow-hidden rounded-xl border border-line bg-raised p-3 pb-1.5 text-sm active:cursor-grabbing",
+        "shrink-0 cursor-grab touch-none overflow-hidden rounded-xl border border-line bg-raised p-3 text-sm active:cursor-grabbing",
+        // The collapsed strip is the card's bottom edge, so the bottom padding
+        // goes away; expanded keeps the normal band under the description.
+        showDescription ? "pb-1.5" : "pb-0",
         isDragging && "opacity-40",
         // Invisible, not removed: dnd-kit still measures this rect as the drop
         // animation's landing point, but only the preview should be visible.
@@ -806,6 +889,7 @@ function TaskCard({
     >
       <TaskCardSurface
         task={task}
+        expanded={expanded}
         agentChecked={agentChecked}
         agentStatus={agentStatus}
         agentError={agentError}
