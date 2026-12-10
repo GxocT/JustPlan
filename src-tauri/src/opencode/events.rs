@@ -224,6 +224,7 @@ mod tests {
     };
     use std::io::Write;
     use std::sync::mpsc::RecvTimeoutError;
+    use std::sync::Mutex;
 
     /// One SSE answer: the stream head plus the `data:` payloads, closed
     /// after — the scripted stub drops the connection once it wrote them.
@@ -307,24 +308,36 @@ mod tests {
 
     #[test]
     fn every_reconnect_rereads_the_registration() {
-        // The first service drops; the registration file then points at a
-        // second service with a rotated password. The reconnect must use the
-        // fresh credentials, not the ones in memory.
-        let first = Stub::start(vec![sse_response(&[STARTED])]);
+        // The first service delivers one frame and drops; the registration
+        // file points at a second service with a rotated password. The
+        // reconnect must use the fresh credentials, not the ones in memory.
+        // The rotation runs through the first stub's request hook: the file
+        // is rewritten before the frame is even written, so the reconnect
+        // that follows the drop always reads the rotated file — no race
+        // against the test thread (the reconnect after a drop is immediate,
+        // a post-delivery write could land after it).
         let second = Stub::start(vec![sse_response(&[SUCCEEDED])]);
+        let rotated = Arc::new(registration_json(&second.url, "rotated-pw"));
+        let path_slot: Arc<std::sync::Mutex<Option<PathBuf>>> = Arc::new(Mutex::new(None));
+        let slot = Arc::clone(&path_slot);
+        let first = Stub::start_with_hook(
+            vec![sse_response(&[STARTED])],
+            Arc::new(move |number| {
+                if number != 1 {
+                    return;
+                }
+                let path = slot.lock().unwrap().clone().expect("path set before spawn");
+                std::fs::write(&path, rotated.as_str()).unwrap();
+            }),
+        );
         let temp =
             TempRegistration::new("events-rotate", &registration_json(&first.url, "pw1"));
+        *path_slot.lock().unwrap() = Some(temp.path.clone());
         let (sender, receiver) = std::sync::mpsc::channel();
         let handle = EventHandle::spawn(temp.path.clone(), sender);
 
         let messages = collect(&receiver, 1);
         assert!(matches!(messages[0], StreamMessage::Event(_)));
-        // The file rotates while the stream is down: new port, new password.
-        std::fs::write(
-            &temp.path,
-            registration_json(&second.url, "rotated-pw"),
-        )
-        .unwrap();
         // The drop gap and the recovery gap precede the rotated service's
         // frame; the event proves the reconnect used the fresh file.
         let messages = collect(&receiver, 3);
