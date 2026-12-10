@@ -525,6 +525,7 @@ mod tests {
             ("opencode/http.rs", include_str!("opencode/http.rs")),
             ("opencode/service.rs", include_str!("opencode/service.rs")),
             ("opencode/client.rs", include_str!("opencode/client.rs")),
+            ("opencode/testutil.rs", include_str!("opencode/testutil.rs")),
         ];
         for (file, source) in files {
             for token in forbidden {

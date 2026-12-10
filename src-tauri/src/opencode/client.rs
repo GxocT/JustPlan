@@ -6,7 +6,11 @@
 //! reconnect and yields raw parsed events plus connection-gap signals.
 //! Imports `std` and `serde_json` only.
 
+use std::path::Path;
+
 use serde_json::Value;
+
+use crate::opencode::service::{Registration, RegistrationError};
 
 /// One `/api/event` frame: the `{id, type, data}` envelope the service puts
 /// on the wire (verified live against v2.5.0). `data` carries the event's
@@ -58,10 +62,166 @@ impl EventFrame {
     }
 }
 
+// ---- the typed API ----
+
+/// Why an API call failed.
+#[derive(Debug, PartialEq, Eq)]
+pub(crate) enum ClientError {
+    /// The registration could not be resolved or re-read.
+    NoRegistration(RegistrationError),
+    /// The registration URL is not a dialable `http://host:port`.
+    BadUrl,
+    /// The service is not reachable: connection refused or timeout.
+    Unreachable,
+    /// The service answered 401, even after one re-read of the registration.
+    Unauthorized,
+    /// The service answered a non-2xx status.
+    Http(u16),
+    /// The answer was not the JSON the call expects.
+    Malformed,
+}
+
+/// The session state the dispatch flow reads: the id and the execution
+/// outcome. A session that has not finished carries no outcome — the
+/// service adds it once the run reaches a terminal state (`succeeded`,
+/// `failed` or `interrupted`).
+#[derive(Debug, PartialEq)]
+pub(crate) struct Session {
+    pub id: String,
+    pub outcome: Option<String>,
+}
+
+impl Session {
+    /// Reads the session out of a v2.5.0 answer, unwrapping the `data`
+    /// envelope the service puts single objects in.
+    fn from_reply(reply: &crate::opencode::http::HttpResponse) -> Result<Self, ClientError> {
+        let body = reply.json().map_err(|_| ClientError::Malformed)?;
+        let session = body.get("data").unwrap_or(&body);
+        let id = session
+            .get("id")
+            .and_then(Value::as_str)
+            .filter(|id| !id.is_empty())
+            .ok_or(ClientError::Malformed)?;
+        let outcome = session
+            .get("outcome")
+            .and_then(Value::as_str)
+            .map(str::to_string);
+        Ok(Self {
+            id: id.to_string(),
+            outcome,
+        })
+    }
+}
+
+/// One authenticated API exchange against the service resolved from
+/// `registration_path`. The registration is resolved fresh on every call —
+/// a restarted service rotates the port and the password — and a 401
+/// re-reads the file once and retries with the fresh credentials.
+fn send(
+    registration_path: &Path,
+    method: &str,
+    path: &str,
+    body: Option<&Value>,
+) -> Result<crate::opencode::http::HttpResponse, ClientError> {
+    let registration =
+        Registration::load_from(registration_path).map_err(ClientError::NoRegistration)?;
+    match exchange(&registration, method, path, body) {
+        Ok(reply) => Ok(reply),
+        Err(ClientError::Unauthorized) => {
+            let fresh =
+                Registration::load_from(registration_path).map_err(ClientError::NoRegistration)?;
+            exchange(&fresh, method, path, body)
+        }
+        Err(error) => Err(error),
+    }
+}
+
+/// One request/response exchange with the resolved service.
+fn exchange(
+    registration: &Registration,
+    method: &str,
+    path: &str,
+    body: Option<&Value>,
+) -> Result<crate::opencode::http::HttpResponse, ClientError> {
+    let (addr, authority) =
+        crate::opencode::service::dial_address(&registration.url).map_err(|_| ClientError::BadUrl)?;
+    let mut stream =
+        crate::opencode::http::connect(addr).map_err(|_| ClientError::Unreachable)?;
+    let auth = format!(
+        "Basic {}",
+        crate::opencode::service::basic_auth(&registration.password)
+    );
+    let body_bytes = body.map(|value| serde_json::to_vec(value).expect("serializable value"));
+    let mut headers: Vec<(&str, &str)> = vec![
+        ("Host", authority.as_str()),
+        ("Authorization", auth.as_str()),
+        ("Accept", "application/json"),
+    ];
+    if body_bytes.is_some() {
+        headers.push(("Content-Type", "application/json"));
+    }
+    crate::opencode::http::write_request(
+        &mut stream,
+        method,
+        path,
+        &headers,
+        body_bytes.as_deref(),
+    )
+    .map_err(|_| ClientError::Unreachable)?;
+    let reply = crate::opencode::http::read_response(std::io::BufReader::new(&stream))
+        .map_err(map_read_error)?;
+    if reply.status == 401 {
+        // Surface as the retry signal `send` acts on.
+        return Err(ClientError::Unauthorized);
+    }
+    Ok(reply)
+}
+
+/// Maps a transport read failure onto the client vocabulary.
+fn map_read_error(error: crate::opencode::http::ReadError) -> ClientError {
+    match error {
+        crate::opencode::http::ReadError::Io => ClientError::Unreachable,
+        _ => ClientError::Malformed,
+    }
+}
+
+/// Creates a session in `directory` (`POST /api/session` with
+/// `{location: {directory}}`, verified live against v2.5.0) and returns
+/// its id and — absent — outcome: a fresh session has not run.
+pub(crate) fn create_session(
+    registration_path: &Path,
+    directory: &str,
+) -> Result<Session, ClientError> {
+    let body = serde_json::json!({ "location": { "directory": directory } });
+    let reply = send(registration_path, "POST", "/api/session", Some(&body))?;
+    if reply.status != 200 {
+        return Err(ClientError::Http(reply.status));
+    }
+    Session::from_reply(&reply)
+}
+
+/// Fetches the authoritative session state (`GET /api/session/{id}`), the
+/// resync source after a reconnect or restart: the stream is live-only, so
+/// anything missed during a gap is recovered from here.
+pub(crate) fn get_session(
+    registration_path: &Path,
+    id: &str,
+) -> Result<Session, ClientError> {
+    let reply = send(registration_path, "GET", &format!("/api/session/{id}"), None)?;
+    if reply.status != 200 {
+        return Err(ClientError::Http(reply.status));
+    }
+    Session::from_reply(&reply)
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
     use crate::opencode::http::{open_stream, SseParser};
+    use crate::opencode::service::basic_auth;
+    use crate::opencode::testutil::{
+        registration_json, status_response, Stub, TempRegistration,
+    };
     use std::io::{BufReader, Cursor};
 
     /// Feeds decoded lines through the SSE parser and collects the frames,
@@ -232,5 +392,178 @@ mod tests {
         assert_eq!(frames.len(), 2);
         assert_eq!(frames[0].event_type, "session.execution.started");
         assert_eq!(frames[1].event_type, "session.execution.succeeded");
+    }
+
+    // ---- the typed API: recorded v2.5.0 answers ----
+
+    /// The recorded `POST /api/session` answer: a fresh session in the
+    /// `data` envelope, no outcome (it has not run).
+    const CREATED_SESSION: &str = r#"{"data":{"id":"ses_da0e46a46ffeEie2Edk9k5urdm","projectID":"7c1b77c9431c0140523098339213da8d7020b173","cost":0,"tokens":{"input":0,"output":0,"reasoning":0,"cache":{"read":0,"write":0}},"time":{"created":1796891973052,"updated":1796891973052},"location":{"directory":"C:\\Users\\Name\\AppData\\Local\\Temp"}}}"#;
+
+    /// A recorded v2.5.0 session that finished with `succeeded`, wrapped
+    /// in the `data` envelope the single-object answers use.
+    const FINISHED_SESSION: &str = r#"{"data":{"id":"ses_da10dbd34ffeOAhwq6iZcwj2aB","projectID":"66e83dbc52d666360c53495f3a9c61e1664023a6","agent":"build","cost":0,"tokens":{"input":227958,"output":20352,"reasoning":90019,"cache":{"read":4258079,"write":0}},"outcome":"succeeded","time":{"created":1796889264946,"updated":1796891493120,"busy":1796891466380,"idle":1796890388499,"viewed":1796890388499},"title":"Apply opencode-agent-dispatch","permissions":[],"location":{"directory":"F:\\Projects\\Rust\\JustPlan"}}}"#;
+
+    #[test]
+    fn create_session_sends_the_contract_body_and_reads_the_session() {
+        let stub = Stub::start(vec![status_response(200, CREATED_SESSION)]);
+        let temp = TempRegistration::new(
+            "create-session",
+            &registration_json(&stub.url, "pw1"),
+        );
+        let session = create_session(&temp.path, r"C:\Projects\Test").unwrap();
+        assert_eq!(session.id, "ses_da0e46a46ffeEie2Edk9k5urdm");
+        assert_eq!(session.outcome, None);
+        // The request matches the openapi contract.
+        let requests = stub.requests();
+        assert_eq!(requests.len(), 1);
+        assert_eq!(requests[0].method, "POST");
+        assert_eq!(requests[0].path, "/api/session");
+        assert_eq!(
+            requests[0].header("Authorization"),
+            Some(format!("Basic {}", basic_auth("pw1")).as_str())
+        );
+        let body: Value = serde_json::from_slice(&requests[0].body).unwrap();
+        assert_eq!(
+            body,
+            serde_json::json!({ "location": { "directory": r"C:\Projects\Test" } })
+        );
+        stub.stop();
+    }
+
+    #[test]
+    fn get_session_reads_the_outcome_from_the_recorded_answer() {
+        let stub = Stub::start(vec![status_response(200, FINISHED_SESSION)]);
+        let temp = TempRegistration::new(
+            "get-session",
+            &registration_json(&stub.url, "pw1"),
+        );
+        let session = get_session(&temp.path, "ses_da10dbd34ffeOAhwq6iZcwj2aB").unwrap();
+        assert_eq!(session.id, "ses_da10dbd34ffeOAhwq6iZcwj2aB");
+        assert_eq!(session.outcome.as_deref(), Some("succeeded"));
+        let requests = stub.requests();
+        assert_eq!(requests.len(), 1);
+        assert_eq!(requests[0].method, "GET");
+        assert_eq!(requests[0].path, "/api/session/ses_da10dbd34ffeOAhwq6iZcwj2aB");
+        assert!(requests[0].body.is_empty());
+        stub.stop();
+    }
+
+    #[test]
+    fn an_unwrapped_session_answer_is_tolerated() {
+        // The envelope is the v2.5.0 norm, but a bare session object is
+        // accepted too: the id is what matters.
+        let stub = Stub::start(vec![status_response(
+            200,
+            r#"{"id":"ses_bare","outcome":"failed"}"#,
+        )]);
+        let temp =
+            TempRegistration::new("bare-session", &registration_json(&stub.url, "pw"));
+        let session = get_session(&temp.path, "ses_bare").unwrap();
+        assert_eq!(session.id, "ses_bare");
+        assert_eq!(session.outcome.as_deref(), Some("failed"));
+        stub.stop();
+    }
+
+    #[test]
+    fn a_401_rereads_the_registration_and_retries_the_call() {
+        let stub = Stub::start(vec![
+            status_response(401, ""),
+            status_response(200, CREATED_SESSION),
+        ]);
+        let temp = TempRegistration::new(
+            "create-401",
+            &registration_json(&stub.url, "pw1"),
+        );
+        let session = create_session(&temp.path, r"C:\Projects\Test").unwrap();
+        assert_eq!(session.id, "ses_da0e46a46ffeEie2Edk9k5urdm");
+        assert_eq!(stub.request_count(), 2);
+        stub.stop();
+    }
+
+    #[test]
+    fn a_persistent_401_surfaces_as_unauthorized_after_one_retry() {
+        let stub = Stub::start(vec![
+            status_response(401, ""),
+            status_response(401, ""),
+            status_response(200, CREATED_SESSION),
+        ]);
+        let temp = TempRegistration::new(
+            "create-401-persistent",
+            &registration_json(&stub.url, "pw1"),
+        );
+        assert_eq!(
+            create_session(&temp.path, r"C:\Projects\Test").unwrap_err(),
+            ClientError::Unauthorized
+        );
+        assert_eq!(stub.request_count(), 2);
+        stub.stop();
+    }
+
+    #[test]
+    fn a_non_200_answer_is_an_http_error() {
+        for status in [400u16, 404, 409, 500] {
+            let stub = Stub::start(vec![status_response(status, "")]);
+            let temp = TempRegistration::new(
+                &format!("http-{status}"),
+                &registration_json(&stub.url, "pw"),
+            );
+            assert_eq!(
+                get_session(&temp.path, "ses_x").unwrap_err(),
+                ClientError::Http(status)
+            );
+            stub.stop();
+        }
+    }
+
+    #[test]
+    fn an_answer_without_a_session_id_is_malformed() {
+        for body in ["not json", "{}", r#"{"data":{}}"#, r#"{"data":{"id":""}}"#] {
+            let stub = Stub::start(vec![status_response(200, body)]);
+            let temp = TempRegistration::new(
+                &format!("malformed-{}", body.len()),
+                &registration_json(&stub.url, "pw"),
+            );
+            assert_eq!(
+                get_session(&temp.path, "ses_x").unwrap_err(),
+                ClientError::Malformed,
+                "accepted {body}"
+            );
+            stub.stop();
+        }
+    }
+
+    #[test]
+    fn a_missing_registration_is_no_registration() {
+        let dir = std::env::temp_dir().join(format!(
+            "justplan-opencode-client-{}-missing",
+            std::process::id()
+        ));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        let path = dir.join("service.json");
+        assert_eq!(
+            get_session(&path, "ses_x").unwrap_err(),
+            ClientError::NoRegistration(RegistrationError::Missing)
+        );
+        std::fs::remove_dir_all(&dir).unwrap();
+    }
+
+    #[test]
+    fn a_closed_service_is_unreachable() {
+        let port = {
+            let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+            listener.local_addr().unwrap().port()
+        };
+        let temp = TempRegistration::new(
+            "closed",
+            &format!(
+                r#"{{"id":"x","version":"2.5.0","url":"http://127.0.0.1:{port}","pid":1,"password":"pw"}}"#
+            ),
+        );
+        assert_eq!(
+            get_session(&temp.path, "ses_x").unwrap_err(),
+            ClientError::Unreachable
+        );
     }
 }

@@ -251,7 +251,7 @@ pub(crate) fn verify_from(path: &Path) -> Result<String, HealthError> {
 
 /// The dial address and the `Host` authority of a registration URL, which
 /// must be `http://host:port` (loopback after the wildcard rewrite).
-fn dial_address(url: &str) -> Result<(SocketAddr, String), HealthError> {
+pub(crate) fn dial_address(url: &str) -> Result<(SocketAddr, String), HealthError> {
     let rest = url
         .strip_prefix("http://")
         .ok_or(HealthError::BadUrl)?;
@@ -282,9 +282,8 @@ fn map_read_error(error: crate::opencode::http::ReadError) -> HealthError {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use std::io::{BufRead, Write};
-    use std::net::{TcpListener, TcpStream};
-    use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
+    use crate::opencode::testutil::{registration_json, status_response, Stub, TempRegistration};
+    use std::net::TcpListener;
     use std::sync::{Arc, Mutex};
 
     /// A sample registration shaped like the live v2.5.0 file (synthetic
@@ -419,145 +418,6 @@ mod tests {
         assert_eq!(basic_auth("sample-password"), "b3BlbmNvZGU6c2FtcGxlLXBhc3N3b3Jk");
         assert_eq!(basic_auth("pw1"), "b3BlbmNvZGU6cHcx");
         assert_eq!(basic_auth("rotated-pw"), "b3BlbmNvZGU6cm90YXRlZC1wdw==");
-    }
-
-    // ---- the stub server ----
-
-    /// A scripted stub server: one request per connection, popping the
-    /// canned responses in order (500 once the script runs out). The hook
-    /// runs before each answer with the 1-based request number, so a test
-    /// can mutate the world between attempts — a service restart, say.
-    struct Stub {
-        url: String,
-        authorizations: Arc<Mutex<Vec<String>>>,
-        requests: Arc<AtomicUsize>,
-        stop: Arc<AtomicBool>,
-    }
-
-    impl Stub {
-        fn start(script: Vec<Vec<u8>>) -> Self {
-            Stub::start_with_hook(script, Arc::new(|_| {}))
-        }
-
-        fn start_with_hook(
-            script: Vec<Vec<u8>>,
-            hook: Arc<dyn Fn(usize) + Send + Sync>,
-        ) -> Self {
-            let listener = TcpListener::bind("127.0.0.1:0").unwrap();
-            let url = format!("http://{}", listener.local_addr().unwrap());
-            let script = Arc::new(Mutex::new(script));
-            let authorizations = Arc::new(Mutex::new(Vec::new()));
-            let requests = Arc::new(AtomicUsize::new(0));
-            let stop = Arc::new(AtomicBool::new(false));
-            let (script2, auth2, req2, stop2) = (
-                script.clone(),
-                authorizations.clone(),
-                requests.clone(),
-                stop.clone(),
-            );
-            std::thread::spawn(move || {
-                for stream in listener.incoming() {
-                    if stop2.load(Ordering::SeqCst) {
-                        break;
-                    }
-                    let Ok(mut stream) = stream else { break };
-                    let count = req2.fetch_add(1, Ordering::SeqCst) + 1;
-                    hook(count);
-                    // Read the request head; the client sends one request
-                    // per connection, GET without a body.
-                    let mut reader = std::io::BufReader::new(&stream);
-                    let mut line = String::new();
-                    loop {
-                        line.clear();
-                        if reader.read_line(&mut line).unwrap_or(0) == 0 {
-                            break;
-                        }
-                        if let Some(value) = line.strip_prefix("Authorization: ") {
-                            auth2.lock().unwrap().push(value.trim().to_string());
-                        }
-                        if line == "\r\n" {
-                            break;
-                        }
-                    }
-                    let response = script
-                        .lock()
-                        .unwrap()
-                        .get(count - 1)
-                        .cloned()
-                        .unwrap_or_else(|| status_response(500, ""));
-                    let _ = stream.write_all(&response);
-                    let _ = stream.flush();
-                }
-            });
-            Self {
-                url,
-                authorizations,
-                requests,
-                stop,
-            }
-        }
-
-        fn authorizations(&self) -> Vec<String> {
-            self.authorizations.lock().unwrap().clone()
-        }
-
-        fn request_count(&self) -> usize {
-            self.requests.load(Ordering::SeqCst)
-        }
-
-        fn stop(self) {
-            self.stop.store(true, Ordering::SeqCst);
-            // Wake the blocked `incoming()`: one connection it discards.
-            let _ = TcpStream::connect(
-                self.url
-                    .strip_prefix("http://")
-                    .unwrap()
-                    .parse::<SocketAddr>()
-                    .unwrap(),
-            );
-        }
-    }
-
-    /// A canned HTTP response with the given status and a small body.
-    fn status_response(status: u16, body: &str) -> Vec<u8> {
-        format!(
-            "HTTP/1.1 {status} X\r\nContent-Type: application/json\r\nContent-Length: {}\r\n\r\n{body}",
-            body.len()
-        )
-        .into_bytes()
-    }
-
-    /// A registration JSON pointing at `url` with the given password.
-    fn registration_json(url: &str, password: &str) -> String {
-        format!(
-            r#"{{"id":"test-instance","version":"2.5.0","url":"{url}","pid":1,"password":"{password}"}}"#
-        )
-    }
-
-    /// A fresh temp directory holding a registration file, removed on drop
-    /// of the test; the unique suffix keeps parallel tests apart.
-    struct TempRegistration {
-        path: PathBuf,
-    }
-
-    impl TempRegistration {
-        fn new(tag: &str, json: &str) -> Self {
-            let dir = std::env::temp_dir().join(format!(
-                "justplan-opencode-stub-{}-{tag}",
-                std::process::id()
-            ));
-            let _ = std::fs::remove_dir_all(&dir);
-            std::fs::create_dir_all(&dir).unwrap();
-            let path = dir.join("service.json");
-            std::fs::write(&path, json).unwrap();
-            Self { path }
-        }
-    }
-
-    impl Drop for TempRegistration {
-        fn drop(&mut self) {
-            let _ = std::fs::remove_dir_all(self.path.parent().unwrap());
-        }
     }
 
     // ---- health check against the stub ----

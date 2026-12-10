@@ -9,3 +9,5 @@
 pub(crate) mod client;
 pub(crate) mod http;
 pub(crate) mod service;
+#[cfg(test)]
+pub(crate) mod testutil;
