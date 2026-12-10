@@ -182,6 +182,13 @@ dialog::backdrop {
   -webkit-box-orient: vertical;
   -webkit-line-clamp: var(--card-clamp-lines, 4);
   overflow: hidden;
+  /* Exact-height backstop: the box caps at exactly N line boxes, so the clip
+     edge lands on the line-N boundary whichever edge the engine cuts at. The
+     element carries no vertical padding (the spacing lives in margins), so
+     the cap equals N whole lines. `none` makes the calc invalid at
+     computed-value time, dropping max-height to `none` — clamping off, full
+     description. */
+  max-height: calc(var(--card-clamp-lines, 4) * var(--card-desc-leading));
 }
 
 /* Clamp lines slider: theme tokens, WebKit pseudo-elements only — the target

@@ -677,7 +677,9 @@ function TaskCardSurface({
         </div>
       )}
       {task.description && (
-        <div className="card-clamp px-3 pt-2 pb-3 text-[13px] leading-[var(--card-desc-leading)] whitespace-pre-wrap break-words text-muted">
+        // The clamp box must stay exactly N × --card-desc-leading tall, so the
+        // vertical spacing lives in margins, not padding (see .card-clamp).
+        <div className="card-clamp px-3 mt-2 mb-3 text-[13px] leading-[var(--card-desc-leading)] whitespace-pre-wrap break-words text-muted">
           {task.description}
         </div>
       )}
