@@ -46,7 +46,6 @@ export const ru: Catalog = {
   "dialog.deleteTask.body":
     "Задача будет удалена с доски и из недели безвозвратно.",
   "dialog.deleteTask.confirm": "Удалить задачу",
-  "detail.createTitle": "Новая задача",
   "detail.titleField": "Заголовок",
   "detail.descriptionField": "Описание",
   "detail.save": "Сохранить",

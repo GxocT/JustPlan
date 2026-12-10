@@ -61,15 +61,9 @@ export function TaskDetail({ detail, onClose, onSave, onDelete }: TaskDetailProp
       onClose={onClose}
       // Light dismiss: backdrop clicks close the dialog natively.
       {...({ closedby: "any" } as object)}
-      aria-labelledby="detail-title"
+      aria-labelledby="detail-title-label"
       className="m-auto w-[26rem] rounded-2xl border border-line bg-sunken p-4 text-ink shadow-xl backdrop:bg-black/40"
     >
-      <div className="mb-3">
-        <h1 id="detail-title" className="text-base font-semibold">
-          {editing ? detail.task.title : t("detail.createTitle")}
-        </h1>
-      </div>
-
       <form
         onSubmit={handleSubmit}
         // Ctrl+Enter saves from either field: requestSubmit keeps the existing
@@ -82,7 +76,11 @@ export function TaskDetail({ detail, onClose, onSave, onDelete }: TaskDetailProp
           }
         }}
       >
-        <label className="mb-1 block text-xs font-medium text-muted" htmlFor="detail-title-field">
+        <label
+          id="detail-title-label"
+          className="mb-1 block text-xs font-medium text-muted"
+          htmlFor="detail-title-field"
+        >
           {t("detail.titleField")}
         </label>
         <input

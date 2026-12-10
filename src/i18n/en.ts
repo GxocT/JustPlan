@@ -41,7 +41,6 @@ const catalog = {
   "dialog.deleteTask.title": "Delete task?",
   "dialog.deleteTask.body": "This permanently deletes the task from its board and from the week strip.",
   "dialog.deleteTask.confirm": "Delete task",
-  "detail.createTitle": "New task",
   "detail.titleField": "Title",
   "detail.descriptionField": "Description",
   "detail.save": "Save",
