@@ -105,6 +105,52 @@ const AGENT_DOT_CLASSES: Record<AgentViewState, string> = {
   error: "bg-danger",
 };
 
+// Column slot styles: one palette slot per stored status position, so a column
+// takes its color from where it sits, not from which status it holds. The
+// statuses table caps at five rows, so the ten slots never wrap. Complete class
+// strings only — Tailwind's source scan must see every utility literally.
+const COLUMN_DOT_CLASSES = [
+  "bg-col-1",
+  "bg-col-2",
+  "bg-col-3",
+  "bg-col-4",
+  "bg-col-5",
+  "bg-col-6",
+  "bg-col-7",
+  "bg-col-8",
+  "bg-col-9",
+  "bg-col-10",
+];
+
+// Slot 1's header line is fainter (25%) than the rest (30%).
+const COLUMN_LINE_CLASSES = [
+  "border-col-1/25",
+  "border-col-2/30",
+  "border-col-3/30",
+  "border-col-4/30",
+  "border-col-5/30",
+  "border-col-6/30",
+  "border-col-7/30",
+  "border-col-8/30",
+  "border-col-9/30",
+  "border-col-10/30",
+];
+
+// The dot glow doubles as the glow flag: a non-null entry is a glowing slot
+// carrying its own palette token, null leaves the dot flat (slots 1 and 4).
+const COLUMN_GLOW_VARS: (string | null)[] = [
+  null,
+  "var(--color-col-2)",
+  "var(--color-col-3)",
+  null,
+  "var(--color-col-5)",
+  "var(--color-col-6)",
+  "var(--color-col-7)",
+  "var(--color-col-8)",
+  "var(--color-col-9)",
+  "var(--color-col-10)",
+];
+
 // Pointer-based collisions for cross-column drops: prefer the card under the
 // pointer, otherwise the column; the dragged card itself never wins.
 const collisionDetection: CollisionDetection = (args) => {
@@ -345,6 +391,7 @@ export function Board({
           <BoardColumn
             key={column.status}
             status={column.status}
+            slot={index}
             // The label key names a catalog entry when the row carries one;
             // a foreign key falls back to the raw status key, in either
             // language.
@@ -485,6 +532,8 @@ export function Board({
 
 interface ColumnProps {
   status: string;
+  // Stored position: picks the status color and glow slot.
+  slot: number;
   label: string;
   tasks: TaskDto[];
   canAdd: boolean;
@@ -503,6 +552,7 @@ interface ColumnProps {
 
 function BoardColumn({
   status,
+  slot,
   label,
   tasks,
   canAdd,
@@ -518,16 +568,38 @@ function BoardColumn({
   onCardMenu,
 }: ColumnProps) {
   const { setNodeRef, isOver } = useDroppable({ id: `column:${status}` });
+  const glow = COLUMN_GLOW_VARS[slot];
 
   return (
     <div
-      className="flex min-h-0 min-w-0 flex-col rounded-xl bg-sunken p-2"
+      className="flex min-h-0 min-w-0 flex-col rounded-xl bg-sunken"
       // The column body (including its empty space) opens the column menu;
       // cards stop propagation so their own menu wins.
       onContextMenu={onColumnMenu}
     >
-      <header className="flex items-center justify-between px-1 pb-2">
-        <h2 className="text-sm font-semibold text-muted">{label}</h2>
+      <header
+        className={cn(
+          "flex items-center justify-between border-b-2 px-3 py-2.5",
+          COLUMN_LINE_CLASSES[slot],
+        )}
+      >
+        <div className="flex min-w-0 items-center gap-2">
+          <span
+            aria-hidden="true"
+            className={cn(
+              "size-2 shrink-0 rounded-full",
+              COLUMN_DOT_CLASSES[slot],
+              glow && "col-glow",
+            )}
+            style={glow ? ({ "--col-glow": glow } as React.CSSProperties) : undefined}
+          />
+          <h2 className="text-sm font-semibold uppercase tracking-[0.06em] text-ink">
+            {label}
+          </h2>
+          <span className="rounded bg-count-bg px-1.5 py-0.5 text-[11px] text-muted">
+            {tasks.length}
+          </span>
+        </div>
         {canAdd && (
           <button
             type="button"
@@ -540,27 +612,31 @@ function BoardColumn({
         )}
       </header>
       <SortableContext items={tasks.map((task) => task.id)} strategy={verticalListSortingStrategy}>
-        <div
-          ref={setNodeRef}
-          className={cn(
-            "flex min-h-16 flex-1 flex-col gap-2 overflow-y-auto rounded-lg p-0.5",
-            isOver && "bg-raised",
-          )}
-        >
-          {tasks.map((task) => (
-            <TaskCard
-              key={task.id}
-              task={task}
-              isLanding={task.id === landingId}
-              agentChecked={task.id === copiedTaskId}
-              agentStatus={agentStatuses[task.id]}
-              agentError={agentErrors[task.id]}
-              onAgentMenu={(e) => onAgentMenu(task, e)}
-              onAgentInterrupt={onAgentInterrupt}
-              onOpen={() => onOpenTask(task.id)}
-              onMenu={(e) => onCardMenu(e, task.id)}
-            />
-          ))}
+        {/* The card body keeps the gutters the column wrapper used to provide,
+            now that the header line runs full-bleed. */}
+        <div className="flex min-h-0 flex-1 flex-col p-2">
+          <div
+            ref={setNodeRef}
+            className={cn(
+              "flex min-h-16 flex-1 flex-col gap-2 overflow-y-auto rounded-lg p-0.5",
+              isOver && "bg-raised",
+            )}
+          >
+            {tasks.map((task) => (
+              <TaskCard
+                key={task.id}
+                task={task}
+                isLanding={task.id === landingId}
+                agentChecked={task.id === copiedTaskId}
+                agentStatus={agentStatuses[task.id]}
+                agentError={agentErrors[task.id]}
+                onAgentMenu={(e) => onAgentMenu(task, e)}
+                onAgentInterrupt={onAgentInterrupt}
+                onOpen={() => onOpenTask(task.id)}
+                onMenu={(e) => onCardMenu(e, task.id)}
+              />
+            ))}
+          </div>
         </div>
       </SortableContext>
     </div>
