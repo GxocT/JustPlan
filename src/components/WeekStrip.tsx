@@ -96,16 +96,16 @@ export function WeekStrip({ view, projects, collapsed, onToggleCollapse, onOpenT
                   quietly. An empty day keeps the area with no content, so
                   every card stays the same height. */}
               {collapsed ? (
-                <div className="flex min-h-11 items-center justify-between pl-2 pr-1">
+                <div className="flex min-h-10 items-center justify-between pl-2 pr-1">
                   {summary.stack.length > 0 && (
                     <div className="flex" aria-hidden="true">
                       {summary.stack.map(({ project }, index) => (
                         <span
                           key={project.id}
                           className={cn(
-                            "grid size-5 shrink-0 place-items-center overflow-hidden rounded-full border border-raised",
+                            "grid size-5 shrink-0 place-items-center overflow-hidden rounded-full border border-muted",
                             !project.iconImage && chipClass(project.colorIndex),
-                            index > 0 && "-ml-2",
+                            index > 0 && "-ml-1.5",
                             STACK_Z_INDEX[index],
                           )}
                         >
@@ -132,7 +132,7 @@ export function WeekStrip({ view, projects, collapsed, onToggleCollapse, onOpenT
                   )}
                 </div>
               ) : (
-                <div className="h-24 overflow-y-auto px-2 pt-1">
+                <div className="h-48 overflow-y-auto px-2 pt-1">
                   {day.tasks.map((task) => {
                     const project = projectById.get(task.projectId);
                     return (
@@ -155,7 +155,7 @@ export function WeekStrip({ view, projects, collapsed, onToggleCollapse, onOpenT
                             className="size-5! text-[10px]!"
                           />
                         )}
-                        <span className="truncate">{task.title}</span>
+                        <span className="truncate -translate-y-px">{task.title}</span>
                       </button>
                     );
                   })}
