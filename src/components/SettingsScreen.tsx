@@ -530,9 +530,12 @@ export function SettingsScreen({
                   {t("settings.mcp.dispatchPromptLabel")}
                 </label>
                 {/* The dispatch template persists immediately like the copy
-                    template; the card's dispatch button renders from it. */}
+                    template; the card's dispatch button renders from it.
+                    rows={4}: the default height shows exactly four whole
+                    lines — the Chromium default clipped mid-glyph. */}
                 <textarea
                   id="agent-dispatch-prompt"
+                  rows={4}
                   value={agentDispatchPrompt}
                   aria-describedby="agent-dispatch-prompt-hint"
                   onChange={(e) => onAgentDispatchPromptChange(e.target.value)}
