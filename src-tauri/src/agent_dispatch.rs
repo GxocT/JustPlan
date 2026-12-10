@@ -209,6 +209,31 @@ pub(crate) fn interrupt(
     client::interrupt_session(registration_path, &mapping.session_id).map_err(describe)
 }
 
+/// Sends the user's decision for one of a task's pending permission requests.
+/// A request already resolved in another OpenCode client is stale: an ordinary
+/// outcome the approval view treats as done, never an error (spec). The
+/// decision is `once` or `reject`; "always" is deliberately not offered.
+pub(crate) fn reply_permission(
+    conn: &Connection,
+    registration_path: &Path,
+    task_id: i64,
+    request_id: &str,
+    allow: bool,
+) -> Result<(), String> {
+    let mapping = read_mapping(conn, task_id)?
+        .ok_or_else(|| "this task has no OpenCode session".to_string())?;
+    let decision = if allow {
+        client::PermissionDecision::Once
+    } else {
+        client::PermissionDecision::Reject
+    };
+    // Stale and Applied both resolve as success: the overlay closes either
+    // way and the status resync tells the card what happened.
+    client::reply_permission(registration_path, &mapping.session_id, request_id, decision)
+        .map_err(describe)?;
+    Ok(())
+}
+
 /// Resolves every mapped task's current state from the service: the session
 /// outcome plus the pending permission requests. The event stream is
 /// live-only, so this is the resync source after a gap or a restart.
@@ -830,6 +855,93 @@ mod tests {
         );
 
         let error = interrupt(&conn, &temp.path, 7).unwrap_err();
+        assert!(error.contains("no OpenCode session"), "unexpected error: {error}");
+        assert_eq!(stub.request_count(), 0);
+        stub.stop();
+    }
+
+    #[test]
+    fn reply_once_sends_the_decision_for_the_mapped_request() {
+        let conn = seeded_db("dispatch-reply-once");
+        let task_id = lone_task(&conn, "dispatch-reply-once-task");
+        write_mapping(&conn, task_id, "ses_run", "C:\\work").unwrap();
+        let stub = Stub::start(vec![status_response(204, "")]);
+        let temp =
+            TempRegistration::new("dispatch-reply-once", &registration_json(&stub.url, "pw"));
+
+        reply_permission(&conn, &temp.path, task_id, "pr_1", true).unwrap();
+
+        let requests = stub.requests();
+        assert_eq!(requests.len(), 1);
+        assert_eq!(requests[0].method, "POST");
+        assert_eq!(requests[0].path, "/api/session/ses_run/permission/pr_1/reply");
+        let body: Value = serde_json::from_slice(&requests[0].body).unwrap();
+        assert_eq!(body, json!({ "decision": "once" }));
+        stub.stop();
+    }
+
+    #[test]
+    fn reply_reject_sends_the_reject_decision() {
+        let conn = seeded_db("dispatch-reply-reject");
+        let task_id = lone_task(&conn, "dispatch-reply-reject-task");
+        write_mapping(&conn, task_id, "ses_run", "C:\\work").unwrap();
+        let stub = Stub::start(vec![status_response(204, "")]);
+        let temp =
+            TempRegistration::new("dispatch-reply-reject", &registration_json(&stub.url, "pw"));
+
+        reply_permission(&conn, &temp.path, task_id, "pr_1", false).unwrap();
+
+        let requests = stub.requests();
+        assert_eq!(requests.len(), 1);
+        let body: Value = serde_json::from_slice(&requests[0].body).unwrap();
+        assert_eq!(body, json!({ "decision": "reject" }));
+        stub.stop();
+    }
+
+    #[test]
+    fn a_reply_to_an_already_resolved_request_is_stale_not_an_error() {
+        let conn = seeded_db("dispatch-reply-stale");
+        let task_id = lone_task(&conn, "dispatch-reply-stale-task");
+        write_mapping(&conn, task_id, "ses_run", "C:\\work").unwrap();
+        let stub = Stub::start(vec![status_response(
+            404,
+            r#"{"_tag":"PermissionNotFoundError"}"#,
+        )]);
+        let temp =
+            TempRegistration::new("dispatch-reply-stale", &registration_json(&stub.url, "pw"));
+
+        // The request was answered in another client: an ordinary outcome,
+        // the approval view closes, no error travels.
+        reply_permission(&conn, &temp.path, task_id, "pr_gone", true).unwrap();
+        stub.stop();
+    }
+
+    #[test]
+    fn a_foreign_404_on_a_reply_stays_an_error() {
+        let conn = seeded_db("dispatch-reply-foreign-404");
+        let task_id = lone_task(&conn, "dispatch-reply-foreign-404-task");
+        write_mapping(&conn, task_id, "ses_run", "C:\\work").unwrap();
+        let stub = Stub::start(vec![status_response(404, r#"{"_tag":"SessionNotFoundError"}"#)]);
+        let temp = TempRegistration::new(
+            "dispatch-reply-foreign-404",
+            &registration_json(&stub.url, "pw"),
+        );
+
+        let error = reply_permission(&conn, &temp.path, task_id, "pr_1", true).unwrap_err();
+        assert!(error.contains("HTTP 404"), "unexpected error: {error}");
+        stub.stop();
+    }
+
+    #[test]
+    fn reply_without_a_session_reports_instead_of_calling() {
+        let conn = seeded_db("dispatch-reply-missing");
+        let stub = Stub::start(vec![]);
+        let temp = TempRegistration::new(
+            "dispatch-reply-missing",
+            &registration_json(&stub.url, "pw"),
+        );
+
+        let error = reply_permission(&conn, &temp.path, 7, "pr_1", true).unwrap_err();
         assert!(error.contains("no OpenCode session"), "unexpected error: {error}");
         assert_eq!(stub.request_count(), 0);
         stub.stop();

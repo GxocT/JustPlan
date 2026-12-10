@@ -303,6 +303,23 @@ fn agent_interrupt(state: State<AppState>, task_id: i64) -> Result<(), String> {
     state.with_conn(|conn| agent_dispatch::interrupt(conn, &registration, task_id))
 }
 
+/// Sends the user's decision for one of a task's pending permission requests.
+/// A request already resolved elsewhere resolves silently — stale, not an
+/// error — and the status resync tells the card what happened.
+#[tauri::command]
+fn agent_reply_permission(
+    state: State<AppState>,
+    task_id: i64,
+    request_id: String,
+    allow: bool,
+) -> Result<(), String> {
+    let registration = crate::opencode::service::registration_path()
+        .map_err(|error| error.to_string())?;
+    state.with_conn(|conn| {
+        agent_dispatch::reply_permission(conn, &registration, task_id, &request_id, allow)
+    })
+}
+
 /// Resolves every mapped task's current agent state from the service — the
 /// resync source after a restart or a connection gap.
 #[tauri::command]
@@ -404,6 +421,7 @@ pub fn run() {
             mcp_set_port,
             agent_dispatch,
             agent_interrupt,
+            agent_reply_permission,
             agent_statuses
         ])
         .run(tauri::generate_context!())

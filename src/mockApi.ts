@@ -233,29 +233,38 @@ window.__tpMock = {
 // (agent-driven mutations). The browser harness subscribes through the same
 // wrappers api.ts uses, so a scripted transition invalidates the UI exactly
 // like the real pipeline does.
-const agentListeners = new Set<(payload: AgentEventPayload) => void>();
-const mcpListeners = new Set<(event: McpChangedEvent) => void>();
+// Listeners are stored as unique wrapper objects, not bare handlers: React
+// StrictMode mounts, unmounts and remounts with the same stable callback,
+// and a Set keyed by the handler would deduplicate the second subscription
+// onto the first one's entry — then the first mount's late cleanup (the
+// subscribe promise resolves after the effect cycle) would delete the entry
+// the surviving subscription still needs. A per-call entry keeps each
+// subscription independent.
+const agentListeners = new Set<{ handler: (payload: AgentEventPayload) => void }>();
+const mcpListeners = new Set<{ handler: (event: McpChangedEvent) => void }>();
 
 export function onAgentEvent(handler: (payload: AgentEventPayload) => void): () => void {
-  agentListeners.add(handler);
+  const entry = { handler };
+  agentListeners.add(entry);
   return () => {
-    agentListeners.delete(handler);
+    agentListeners.delete(entry);
   };
 }
 
 export function onMcpChanged(handler: (event: McpChangedEvent) => void): () => void {
-  mcpListeners.add(handler);
+  const entry = { handler };
+  mcpListeners.add(entry);
   return () => {
-    mcpListeners.delete(handler);
+    mcpListeners.delete(entry);
   };
 }
 
 function emitAgentEvent(payload: AgentEventPayload): void {
-  for (const listener of [...agentListeners]) listener(payload);
+  for (const entry of [...agentListeners]) entry.handler(payload);
 }
 
 function emitMcpChanged(event: McpChangedEvent): void {
-  for (const listener of [...mcpListeners]) listener(event);
+  for (const entry of [...mcpListeners]) entry.handler(event);
 }
 
 // Port of projects.rs::validate_name.
@@ -640,8 +649,8 @@ function requireService(): void {
 }
 
 // The per-task single-flight guard, mirroring the backend's registry: the
-// mock's dispatch resolves synchronously, so the guard only fires on a
-// reentrant call.
+// mock's dispatch holds the flight across its short simulated round trip, so
+// an overlapping activation is rejected just like the backend's.
 const dispatchInFlight = new Set<number>();
 
 // Port of agent_dispatch::dispatch: the workdir rule, the session create-or-
@@ -650,12 +659,16 @@ const dispatchInFlight = new Set<number>();
 // filesystem, so the path-existence check stays the backend's; the
 // set/unset rule is mirrored. The run starts here: the started event and
 // the status push follow the prompt, like the real pipeline's first frames.
-export function agentDispatch(taskId: number, promptText: string): void {
+// The small delay mirrors the real command's IPC+HTTP round trip: a second
+// activation inside the flight window hits the single-flight guard, the same
+// window the backend's registry holds.
+export async function agentDispatch(taskId: number, promptText: string): Promise<void> {
   if (dispatchInFlight.has(taskId)) {
     throw new Error("a dispatch for this task is already in progress");
   }
   dispatchInFlight.add(taskId);
   try {
+    await new Promise((resolve) => setTimeout(resolve, 40));
     requireService();
     const task = state.tasks.find((t) => t.id === taskId);
     if (!task) throw new Error(`task ${taskId} not found`);

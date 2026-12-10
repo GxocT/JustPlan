@@ -202,6 +202,15 @@ export const api = {
     hasTauriIpc
       ? invoke<AgentStatusDto[]>("agent_statuses")
       : (mock(m => m.agentStatuses()) as Promise<AgentStatusDto[]>),
+  // The approval overlay's decision: `allow` maps to `once`/`reject`. A
+  // request already resolved elsewhere resolves silently (stale, not an
+  // error); the status resync tells the card what happened.
+  agentReplyPermission: (taskId: number, requestId: string, allow: boolean) =>
+    hasTauriIpc
+      ? invoke<void>("agent_reply_permission", { taskId, requestId, allow })
+      : mock(m => {
+          m.agentReplyPermission(requestId, allow ? "once" : "reject");
+        }),
 };
 
 // Subscribes to the agent event stream — stream frames of mapped sessions
