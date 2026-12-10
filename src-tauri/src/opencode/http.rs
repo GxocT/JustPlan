@@ -126,6 +126,50 @@ impl<R: Read> StreamedResponse<R> {
     pub fn body(&mut self) -> &mut BodyReader<R> {
         &mut self.body
     }
+
+    /// Moves the decoded body out: the event handle owns it from here.
+    pub fn into_body(self) -> BodyReader<R> {
+        self.body
+    }
+}
+
+/// Assembles SSE lines into event payloads: `data:` field lines accumulate
+/// (joined with a newline, per the SSE spec), comment lines (`: heartbeat`)
+/// and every other field are skipped, and a blank line dispatches whatever
+/// accumulated. Lines arrive CR-stripped from [`BodyReader::read_line`].
+#[derive(Debug, Default)]
+pub(crate) struct SseParser {
+    data: Vec<String>,
+}
+
+impl SseParser {
+    pub fn new() -> Self {
+        Self::default()
+    }
+
+    /// Feeds one decoded line. `Some(payload)` when the line closes an
+    /// event that carried data; `None` for comments, other fields and
+    /// blank lines without accumulated data.
+    pub fn feed(&mut self, line: &str) -> Option<String> {
+        if line.is_empty() {
+            if self.data.is_empty() {
+                return None;
+            }
+            return Some(std::mem::take(&mut self.data).join("\n"));
+        }
+        if line.starts_with(':') {
+            // Comment or heartbeat: skipped, never dispatched.
+            return None;
+        }
+        if let Some(rest) = line.strip_prefix("data:") {
+            // A single leading space after the colon is framing, not value.
+            let value = rest.strip_prefix(' ').unwrap_or(rest);
+            self.data.push(value.to_string());
+        }
+        // Any other field (`event:`, `id:`, `retry:`, …) is ignored: the
+        // service carries everything inside the data payload.
+        None
+    }
 }
 
 /// How the body is framed on the wire.
@@ -169,6 +213,11 @@ pub(crate) struct BodyReader<R> {
     done: bool,
     total: usize,
     max_total: Option<usize>,
+    /// Decoded bytes past the last `\n` of the previous [`BodyReader::read_line`]
+    /// call: one chunk can carry several lines (the service packs a `data`
+    /// line and its dispatching blank line into a single chunk), and those
+    /// bytes must survive into the next call. Only `read_line` touches it.
+    pending: Vec<u8>,
 }
 
 impl<R: Read> BodyReader<R> {
@@ -187,6 +236,7 @@ impl<R: Read> BodyReader<R> {
             done: false,
             total: 0,
             max_total,
+            pending: Vec::new(),
         }
     }
 
@@ -289,18 +339,26 @@ impl<R: Read> BodyReader<R> {
 
     /// Reads one decoded line, `None` at a clean end of stream. A line
     /// longer than [`MAX_SSE_LINE_BYTES`] is malformed. The SSE parser
-    /// drives this.
+    /// drives this. Bytes read past the line's `\n` are kept in `pending`
+    /// for the next call: one chunk can carry several lines.
     pub(crate) fn read_line(&mut self) -> io::Result<Option<String>> {
-        let mut raw: Vec<u8> = Vec::new();
+        let mut raw: Vec<u8> = std::mem::take(&mut self.pending);
         let mut window = [0u8; 4096];
         loop {
+            // A `\n` already in hand (from `pending`): the line is complete.
+            if let Some(pos) = raw.iter().position(|byte| *byte == b'\n') {
+                let line = raw[..pos].to_vec();
+                self.pending = raw[pos + 1..].to_vec();
+                return finish_line(line);
+            }
             let n = self.read(&mut window)?;
             if let Some(pos) = window[..n].iter().position(|byte| *byte == b'\n') {
                 if raw.len() + pos > MAX_SSE_LINE_BYTES {
                     return Err(malformed());
                 }
                 raw.extend_from_slice(&window[..pos]);
-                break;
+                self.pending = window[pos + 1..n].to_vec();
+                return finish_line(raw);
             }
             raw.extend_from_slice(&window[..n]);
             if raw.len() > MAX_SSE_LINE_BYTES {
@@ -311,14 +369,10 @@ impl<R: Read> BodyReader<R> {
                 return if raw.is_empty() {
                     Ok(None)
                 } else {
-                    String::from_utf8(raw).map(Some).map_err(|_| malformed())
+                    finish_line(raw)
                 };
             }
         }
-        if raw.last() == Some(&b'\r') {
-            raw.pop();
-        }
-        String::from_utf8(raw).map(Some).map_err(|_| malformed())
     }
 }
 
@@ -379,6 +433,14 @@ fn malformed() -> io::Error {
     io::Error::new(ErrorKind::InvalidData, "malformed HTTP framing")
 }
 
+/// Strips the trailing CR and decodes one line's bytes into a `String`.
+fn finish_line(mut raw: Vec<u8>) -> io::Result<Option<String>> {
+    if raw.last() == Some(&b'\r') {
+        raw.pop();
+    }
+    String::from_utf8(raw).map(Some).map_err(|_| malformed())
+}
+
 fn too_large() -> io::Error {
     io::Error::new(
         ErrorKind::FileTooLarge,
@@ -436,8 +498,8 @@ fn read_head<R: Read>(reader: &mut BufReader<R>) -> Result<ResponseHead, ReadErr
     let mut head_bytes = 0usize;
     let status_line = read_head_line(reader, &mut head_bytes)?;
     let mut parts = status_line.split(' ');
-    let (version, status) = match (parts.next(), parts.next()) {
-        (Some(version), Some(status)) if version.starts_with("HTTP/1.") => (version, status),
+    let status = match (parts.next(), parts.next()) {
+        (Some(version), Some(status)) if version.starts_with("HTTP/1.") => status,
         _ => return Err(ReadError::Malformed),
     };
     if status.len() != 3 || !status.bytes().all(|byte| byte.is_ascii_digit()) {
@@ -743,6 +805,23 @@ mod tests {
     }
 
     #[test]
+    fn a_chunk_carrying_several_lines_yields_them_all_in_order() {
+        // The live service packs a `data` line and its dispatching blank
+        // line into one chunk (and may pack several events too); the bytes
+        // past each `\n` must survive into the next read, not be dropped.
+        let mut body = BodyReader::new(
+            reader(b"12\r\ndata: 1\n\ndata: 2\n\n\r\n0\r\n\r\n"),
+            Framing::Chunked,
+            None,
+        );
+        let mut lines = Vec::new();
+        while let Some(line) = body.read_line().unwrap() {
+            lines.push(line);
+        }
+        assert_eq!(lines, vec!["data: 1", "", "data: 2", ""]);
+    }
+
+    #[test]
     fn an_oversized_sse_line_is_malformed() {
         // One chunk line far past the cap, without a newline: the decoder
         // fails instead of growing the line buffer without bound.
@@ -767,5 +846,53 @@ mod tests {
         assert_eq!(parse_chunk_size("+5"), None);
         assert_eq!(parse_chunk_size("-5"), None);
         assert_eq!(parse_chunk_size("ffffffffffffffffffff"), None);
+    }
+
+    // ---- SSE line assembly ----
+
+    #[test]
+    fn heartbeats_and_comments_never_dispatch() {
+        let mut parser = SseParser::new();
+        assert_eq!(parser.feed(": heartbeat"), None);
+        // A blank line without accumulated data dispatches nothing.
+        assert_eq!(parser.feed(""), None);
+        assert_eq!(parser.feed(": another comment"), None);
+    }
+
+    #[test]
+    fn a_data_line_dispatches_on_the_following_blank_line() {
+        let mut parser = SseParser::new();
+        assert_eq!(parser.feed("data: hello"), None);
+        assert_eq!(parser.feed(""), Some("hello".to_string()));
+        // The dispatched event is cleared: another blank line is empty.
+        assert_eq!(parser.feed(""), None);
+    }
+
+    #[test]
+    fn multiple_data_lines_join_with_newlines() {
+        let mut parser = SseParser::new();
+        assert_eq!(parser.feed("data: one"), None);
+        assert_eq!(parser.feed("data: two"), None);
+        assert_eq!(parser.feed(""), Some("one\ntwo".to_string()));
+    }
+
+    #[test]
+    fn one_leading_space_after_the_colon_is_framing() {
+        let mut parser = SseParser::new();
+        assert_eq!(parser.feed("data:  spaced"), None);
+        assert_eq!(parser.feed(""), Some(" spaced".to_string()));
+        // Without the space the value is taken literally.
+        assert_eq!(parser.feed("data:tight"), None);
+        assert_eq!(parser.feed(""), Some("tight".to_string()));
+    }
+
+    #[test]
+    fn other_fields_are_skipped() {
+        let mut parser = SseParser::new();
+        assert_eq!(parser.feed("event: message"), None);
+        assert_eq!(parser.feed("id: 42"), None);
+        assert_eq!(parser.feed("retry: 1000"), None);
+        assert_eq!(parser.feed("data: payload"), None);
+        assert_eq!(parser.feed(""), Some("payload".to_string()));
     }
 }
