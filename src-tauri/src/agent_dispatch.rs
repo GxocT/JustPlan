@@ -15,7 +15,7 @@ use rusqlite::{Connection, OptionalExtension, params};
 use serde_json::{Value, json};
 use tauri::{AppHandle, Emitter, Manager};
 
-use crate::dto::{AgentPermissionDto, AgentStatusDto};
+use crate::dto::{AgentConnectionDto, AgentPermissionDto, AgentStatusDto};
 use crate::opencode::client::{self, ClientError, EventFrame};
 use crate::opencode::events::{EventHandle, StreamMessage};
 use crate::AppState;
@@ -61,6 +61,114 @@ fn describe(error: ClientError) -> String {
         }
         ClientError::Http(status) => format!("OpenCode answered with HTTP {status}"),
         ClientError::Malformed => "OpenCode answered with an unexpected payload".to_string(),
+    }
+}
+
+// ---- integration settings ----
+
+/// Settings keys for the agent integration, stored through the same
+/// `settings` table as every other preference (design D2): the choice
+/// belongs to the active database and persists immediately. The enabled
+/// flag is off by default ("1" turns it on); the provider defaults to
+/// OpenCode, the only implemented provider.
+pub(crate) const INTEGRATION_ENABLED_KEY: &str = "agent_integration_enabled";
+pub(crate) const PROVIDER_KEY: &str = "agent_provider";
+pub(crate) const DEFAULT_PROVIDER: &str = "opencode";
+
+/// The error every agent command refuses with while the integration is off
+/// (design D3); the existing per-card error surfacing shows it like any
+/// other dispatch error.
+pub(crate) const DISABLED_ERROR: &str = "agent integration is disabled";
+
+/// Reads the stored integration preference: the enabled flag and the
+/// selected provider. A missing flag or an empty provider falls back to the
+/// defaults — off / OpenCode — the same absent-means-default rule the MCP
+/// settings follow, so existing databases work untouched.
+pub(crate) fn read_integration(conn: &Connection) -> Result<(bool, String), String> {
+    let enabled =
+        crate::settings::get_setting(conn, INTEGRATION_ENABLED_KEY)?.as_deref() == Some("1");
+    let provider = crate::settings::get_setting(conn, PROVIDER_KEY)?
+        .filter(|value| !value.is_empty())
+        .unwrap_or_else(|| DEFAULT_PROVIDER.to_string());
+    Ok((enabled, provider))
+}
+
+/// Persists the enabled flag. The change takes effect immediately, there is
+/// no save action; turning it off sends no interrupt — sessions already
+/// running on the provider keep running untracked (spec).
+pub(crate) fn set_integration_enabled(conn: &Connection, enabled: bool) -> Result<(), String> {
+    crate::settings::set_setting(
+        conn,
+        INTEGRATION_ENABLED_KEY,
+        if enabled { "1" } else { "0" },
+    )
+}
+
+/// Persists the selected provider. The selector offers the implemented
+/// providers only; the value is stored as chosen.
+pub(crate) fn set_provider(conn: &Connection, provider: &str) -> Result<(), String> {
+    crate::settings::set_setting(conn, PROVIDER_KEY, provider)
+}
+
+/// The gate every agent command passes first (design D3): while the
+/// integration is off the command refuses with a clear error, before any
+/// service call. The rest of the application keeps working.
+pub(crate) fn require_integration_enabled(conn: &Connection) -> Result<(), String> {
+    let (enabled, _) = read_integration(conn)?;
+    if enabled {
+        Ok(())
+    } else {
+        Err(DISABLED_ERROR.to_string())
+    }
+}
+
+// ---- the connection test ----
+
+/// Maps the outcome of the provider's verify call onto the DTO the settings
+/// screen renders (design D5): `ok` plus the service version when the test
+/// succeeded, the stable machine reason code when it failed. The codes are
+/// what the frontend maps to its catalog; nothing localized travels here.
+/// An unsupported version carries the answer's version along, so the
+/// failure reason can name it (spec).
+pub(crate) fn connection_result(
+    result: Result<String, crate::opencode::service::HealthError>,
+) -> AgentConnectionDto {
+    use crate::opencode::service::HealthError;
+    match result {
+        Ok(version) => AgentConnectionDto {
+            ok: true,
+            version: Some(version),
+            reason: None,
+        },
+        Err(HealthError::UnsupportedVersion(version)) => AgentConnectionDto {
+            ok: false,
+            version: Some(version),
+            reason: Some("unsupported-version".to_string()),
+        },
+        Err(error) => AgentConnectionDto {
+            ok: false,
+            version: None,
+            reason: Some(reason_code(&error).to_string()),
+        },
+    }
+}
+
+/// The stable machine code for one verify failure. Every variant lands in
+/// one of the six codes the frontend knows (design D5).
+fn reason_code(error: &crate::opencode::service::HealthError) -> &'static str {
+    use crate::opencode::service::{HealthError, RegistrationError};
+    match error {
+        // The registration file is absent: the provider is not running.
+        HealthError::NoRegistration(RegistrationError::Missing) => "not-running",
+        // The file cannot be read or parsed, the home directory is unknown,
+        // or the URL is not dialable: the registration is not usable.
+        HealthError::NoRegistration(_) | HealthError::BadUrl => "invalid-registration",
+        HealthError::Unreachable => "unreachable",
+        // 401 and 403 are both credential failures.
+        HealthError::Unauthorized | HealthError::Forbidden => "auth-failed",
+        // Another status, or an answer without a usable version.
+        HealthError::Rejected(_) | HealthError::Malformed => "service-rejected",
+        HealthError::UnsupportedVersion(_) => "unsupported-version",
     }
 }
 
@@ -440,24 +548,33 @@ pub(crate) fn resync_statuses(
     }
 }
 
-/// Starts the event pipeline for the app lifetime: the client's stream
-/// thread plus a consumer thread that filters frames by mapped session,
-/// emits `agent-event` to the frontend, resyncs after every gap and pushes
-/// the initial statuses at startup. A database switch is picked up because
-/// the consumer re-reads the mappings from the live connection per message;
-/// the pipeline never holds a connection or a mapping across messages.
-pub(crate) fn spawn_event_pipeline(app: AppHandle) {
+/// Starts the event pipeline: the client's stream thread plus a consumer
+/// thread that filters frames by mapped session, emits `agent-event` to the
+/// frontend, resyncs after every gap and pushes the initial statuses at
+/// startup. A database switch is picked up because the consumer re-reads
+/// the mappings from the live connection per message; the pipeline never
+/// holds a connection or a mapping across messages.
+///
+/// Returns the stream's stop handle for the managed lifecycle state (design
+/// D4), or `None` when the registration path cannot be resolved: without it
+/// the stream can never connect, so there is nothing to hold. The pipeline
+/// runs only while the integration is enabled — [`sync_pipeline_slot`] is
+/// the decision.
+pub(crate) fn spawn_event_pipeline(app: AppHandle) -> Option<EventHandle> {
     let registration_path = match crate::opencode::service::registration_path() {
         Ok(path) => path,
         Err(error) => {
             // Without a registration path the stream can never connect; the
             // commands keep resolving it per call, so nothing else breaks.
             eprintln!("agent_dispatch: no OpenCode service registration ({error}); the event pipeline stays idle");
-            return;
+            return None;
         }
     };
     let (sender, receiver) = mpsc::channel();
     let stream = EventHandle::spawn(registration_path.clone(), sender);
+    // The consumer signals the stream too when its receiver finally drops,
+    // so it holds its own clone of the handle.
+    let stopper = stream.clone();
     std::thread::spawn(move || {
         let sink = AppSink(app.clone());
         // The initial push: the frontend also fetches statuses on board
@@ -484,8 +601,30 @@ pub(crate) fn spawn_event_pipeline(app: AppHandle) {
             }
         }
         // The receiver is gone: the stream thread ended; signal it too.
-        stream.stop();
+        stopper.stop();
     });
+    Some(stream)
+}
+
+/// The flag-driven spawn/stop decision over the pipeline slot (design D4):
+/// while enabled the pipeline is spawned when none runs yet; while disabled
+/// the running handle is stopped and released. Stopping never interrupts
+/// sessions running on the provider — the app just stops tracking them
+/// until the switch is back on (spec). Split from the Tauri wiring so the
+/// decision is unit-testable; `EventHandle::stop` ends the stream thread
+/// (covered by `stop_ends_the_stream_thread`).
+pub(crate) fn sync_pipeline_slot(
+    slot: &mut Option<EventHandle>,
+    enabled: bool,
+    spawn: impl FnOnce() -> Option<EventHandle>,
+) {
+    if enabled {
+        if slot.is_none() {
+            *slot = spawn();
+        }
+    } else if let Some(handle) = slot.take() {
+        handle.stop();
+    }
 }
 
 #[cfg(test)]
@@ -1363,5 +1502,249 @@ mod tests {
         assert_eq!(payloads[0]["kind"], json!("event"));
         assert_eq!(payloads[0]["taskId"], json!(task_id));
         assert_eq!(payloads[0]["event"], json!("permission.asked"));
+    }
+
+    // ---- the integration settings ----
+
+    #[test]
+    fn the_integration_defaults_to_off_and_opencode() {
+        let conn = seeded_db("integration-defaults");
+        let (enabled, provider) = read_integration(&conn).unwrap();
+        assert!(!enabled, "the flag is off until stored as on");
+        assert_eq!(provider, DEFAULT_PROVIDER);
+        assert_eq!(provider, "opencode");
+    }
+
+    #[test]
+    fn the_integration_settings_round_trip() {
+        let conn = seeded_db("integration-round-trip");
+        set_integration_enabled(&conn, true).unwrap();
+        set_provider(&conn, "opencode").unwrap();
+        assert_eq!(
+            read_integration(&conn).unwrap(),
+            (true, "opencode".to_string())
+        );
+        // Turning the flag off persists; the stored values are read back.
+        set_integration_enabled(&conn, false).unwrap();
+        assert!(!read_integration(&conn).unwrap().0);
+        // An empty provider falls back to the default, never travels empty.
+        set_provider(&conn, "").unwrap();
+        assert_eq!(read_integration(&conn).unwrap().1, DEFAULT_PROVIDER);
+    }
+
+    #[test]
+    fn the_integration_choice_survives_a_reopen_and_belongs_to_its_database() {
+        let dir = crate::db::temp_dir("integration-reopen");
+        let path = dir.join("planner.db");
+        {
+            let conn = Connection::open(&path).unwrap();
+            conn.pragma_update(None, "foreign_keys", "ON").unwrap();
+            crate::db::migrate(&conn).unwrap();
+            set_integration_enabled(&conn, true).unwrap();
+            set_provider(&conn, "opencode").unwrap();
+        }
+        // The reopen reads the stored pair back: the choice persists.
+        let conn = Connection::open(&path).unwrap();
+        assert_eq!(
+            read_integration(&conn).unwrap(),
+            (true, "opencode".to_string())
+        );
+        // A different database starts from the defaults: the choice belongs
+        // to the database that stored it, not to the installation.
+        let other = seeded_db("integration-other-db");
+        assert_eq!(
+            read_integration(&other).unwrap(),
+            (false, "opencode".to_string())
+        );
+    }
+
+    // ---- the gate ----
+
+    #[test]
+    fn the_gate_refuses_while_the_integration_is_off_and_passes_when_on() {
+        let conn = seeded_db("integration-gate");
+        let error = require_integration_enabled(&conn).unwrap_err();
+        assert_eq!(error, DISABLED_ERROR);
+        set_integration_enabled(&conn, true).unwrap();
+        require_integration_enabled(&conn).unwrap();
+    }
+
+    // ---- the connection test ----
+
+    #[test]
+    fn a_healthy_service_is_reported_with_its_version() {
+        let stub = Stub::start(vec![status_response(200, r#"{"version":"2.5.0"}"#)]);
+        let temp = TempRegistration::new("conn-success", &registration_json(&stub.url, "pw"));
+        let result = connection_result(crate::opencode::service::verify_from(&temp.path));
+        assert!(result.ok);
+        assert_eq!(result.version.as_deref(), Some("2.5.0"));
+        assert_eq!(result.reason, None);
+        stub.stop();
+    }
+
+    #[test]
+    fn a_missing_registration_is_reported_as_not_running() {
+        // The registration file was never written: the provider is not
+        // running, and the code says exactly that.
+        let dir = crate::db::temp_dir("conn-missing");
+        let path = dir.join("service.json");
+        let result = connection_result(crate::opencode::service::verify_from(&path));
+        assert!(!result.ok);
+        assert_eq!(result.reason.as_deref(), Some("not-running"));
+        assert_eq!(result.version, None);
+    }
+
+    #[test]
+    fn a_released_port_is_reported_as_unreachable() {
+        let port = {
+            let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+            listener.local_addr().unwrap().port()
+        };
+        let temp = TempRegistration::new(
+            "conn-unreachable",
+            &format!(
+                r#"{{"id":"x","version":"2.5.0","url":"http://127.0.0.1:{port}","pid":1,"password":"pw"}}"#
+            ),
+        );
+        let result = connection_result(crate::opencode::service::verify_from(&temp.path));
+        assert!(!result.ok);
+        assert_eq!(result.reason.as_deref(), Some("unreachable"));
+        assert_eq!(result.version, None);
+    }
+
+    #[test]
+    fn two_401_answers_are_reported_as_auth_failed() {
+        // The retry re-reads the registration and answers 401 again: the
+        // credentials are refused, and both exchanges happened.
+        let stub = Stub::start(vec![status_response(401, ""), status_response(401, "")]);
+        let temp = TempRegistration::new("conn-auth", &registration_json(&stub.url, "pw"));
+        let result = connection_result(crate::opencode::service::verify_from(&temp.path));
+        assert!(!result.ok);
+        assert_eq!(result.reason.as_deref(), Some("auth-failed"));
+        assert_eq!(stub.request_count(), 2);
+        stub.stop();
+    }
+
+    #[test]
+    fn an_unsupported_version_is_reported_with_its_version() {
+        for (tag, version) in [("conn-v1", "1.0.0"), ("conn-v3", "3.0.0-beta")] {
+            let stub = Stub::start(vec![status_response(
+                200,
+                &format!(r#"{{"version":"{version}"}}"#),
+            )]);
+            let temp =
+                TempRegistration::new(tag, &registration_json(&stub.url, "pw"));
+            let result = connection_result(crate::opencode::service::verify_from(&temp.path));
+            assert!(!result.ok);
+            assert_eq!(result.reason.as_deref(), Some("unsupported-version"));
+            // The answer's version travels so the failure can name it.
+            assert_eq!(result.version.as_deref(), Some(version));
+            stub.stop();
+        }
+    }
+
+    #[test]
+    fn every_failure_variant_maps_to_one_of_the_six_machine_codes() {
+        use crate::opencode::service::{HealthError, RegistrationError};
+        let cases = [
+            (
+                HealthError::NoRegistration(RegistrationError::Missing),
+                "not-running",
+            ),
+            (
+                HealthError::NoRegistration(RegistrationError::Io),
+                "invalid-registration",
+            ),
+            (
+                HealthError::NoRegistration(RegistrationError::Malformed),
+                "invalid-registration",
+            ),
+            (
+                HealthError::NoRegistration(RegistrationError::NoUserProfile),
+                "invalid-registration",
+            ),
+            (HealthError::BadUrl, "invalid-registration"),
+            (HealthError::Unreachable, "unreachable"),
+            (HealthError::Unauthorized, "auth-failed"),
+            (HealthError::Forbidden, "auth-failed"),
+            (HealthError::Rejected(500), "service-rejected"),
+            (HealthError::Malformed, "service-rejected"),
+        ];
+        for (error, code) in cases {
+            let result = connection_result(Err(error));
+            assert!(!result.ok);
+            assert_eq!(result.reason.as_deref(), Some(code));
+            assert_eq!(result.version, None);
+        }
+        // The unsupported version is the one failure that carries a version.
+        let result = connection_result(Err(HealthError::UnsupportedVersion("1.0.0".to_string())));
+        assert!(!result.ok);
+        assert_eq!(result.reason.as_deref(), Some("unsupported-version"));
+        assert_eq!(result.version.as_deref(), Some("1.0.0"));
+    }
+
+    // ---- the pipeline lifecycle ----
+
+    #[test]
+    fn enabling_spawns_the_pipeline_once_and_keeps_the_running_one() {
+        let mut slot = None;
+        let mut spawns = 0;
+        sync_pipeline_slot(&mut slot, true, || {
+            spawns += 1;
+            Some(EventHandle::detached())
+        });
+        assert_eq!(spawns, 1);
+        assert!(slot.is_some());
+        // Already running: another enabled sync keeps the handle, the spawn
+        // is not called again.
+        sync_pipeline_slot(&mut slot, true, || {
+            spawns += 1;
+            Some(EventHandle::detached())
+        });
+        assert_eq!(spawns, 1);
+        assert!(!slot.as_ref().unwrap().is_stopped());
+    }
+
+    #[test]
+    fn disabling_stops_the_running_pipeline_and_releases_the_slot() {
+        let handle = EventHandle::detached();
+        let mut slot = Some(handle.clone());
+        sync_pipeline_slot(&mut slot, false, || {
+            panic!("a disabled sync must not spawn");
+        });
+        assert!(slot.is_none());
+        // The stop signalled through the slot reached the stream handle:
+        // the pipeline's thread ends, the sessions on the provider do not.
+        assert!(handle.is_stopped());
+    }
+
+    #[test]
+    fn disabling_without_a_running_pipeline_is_a_no_op() {
+        let mut slot = None;
+        sync_pipeline_slot(&mut slot, false, || {
+            panic!("a disabled sync must not spawn");
+        });
+        assert!(slot.is_none());
+    }
+
+    #[test]
+    fn a_spawn_without_a_registration_leaves_the_slot_empty_and_retries_next_time() {
+        let mut slot = None;
+        let mut spawns = 0;
+        sync_pipeline_slot(&mut slot, true, || {
+            spawns += 1;
+            // No registration: nothing to hold, the slot stays empty.
+            None
+        });
+        assert_eq!(spawns, 1);
+        assert!(slot.is_none());
+        // The next enabled sync tries again — the registration may have
+        // appeared since.
+        sync_pipeline_slot(&mut slot, true, || {
+            spawns += 1;
+            Some(EventHandle::detached())
+        });
+        assert_eq!(spawns, 2);
+        assert!(slot.is_some());
     }
 }
