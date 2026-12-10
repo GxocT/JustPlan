@@ -375,31 +375,48 @@ export function SettingsScreen({
                     {t("settings.mcp.enable")}
                   </label>
 
+                  {/* The endpoint renders as labelled static text, not an
+                      input: the port control sits immediately to its right in
+                      one row, for copying into an agent configuration. Manual
+                      selection still copies it; port validation, the inline
+                      error and the immediate persistence stay as they were. */}
                   <div className="mt-4">
-                    <label
-                      htmlFor="mcp-port"
-                      className="mb-1 block text-xs text-muted"
-                    >
-                      {t("settings.mcp.port")}
-                    </label>
-                    <input
-                      id="mcp-port"
-                      type="number"
-                      min={1024}
-                      max={65535}
-                      value={portDraft}
-                      aria-invalid={portError !== ""}
-                      aria-describedby="mcp-port-hint"
-                      onChange={(e) => {
-                        setPortDraft(e.target.value);
-                        setPortError("");
-                      }}
-                      onBlur={commitPort}
-                      onKeyDown={(e) => {
-                        if (e.key === "Enter") e.currentTarget.blur();
-                      }}
-                      className="w-32 rounded-lg border border-line bg-input px-3 py-2 text-sm text-ink"
-                    />
+                    <div className="flex items-start gap-3">
+                      <div className="min-w-0">
+                        <span className="mb-1 block text-xs text-muted">
+                          {t("settings.mcp.endpoint")}
+                        </span>
+                        <span id="mcp-endpoint" className="block text-sm text-ink">
+                          {mcpStatus.endpoint}
+                        </span>
+                      </div>
+                      <div className="shrink-0">
+                        <label
+                          htmlFor="mcp-port"
+                          className="mb-1 block text-xs text-muted"
+                        >
+                          {t("settings.mcp.port")}
+                        </label>
+                        <input
+                          id="mcp-port"
+                          type="number"
+                          min={1024}
+                          max={65535}
+                          value={portDraft}
+                          aria-invalid={portError !== ""}
+                          aria-describedby="mcp-port-hint"
+                          onChange={(e) => {
+                            setPortDraft(e.target.value);
+                            setPortError("");
+                          }}
+                          onBlur={commitPort}
+                          onKeyDown={(e) => {
+                            if (e.key === "Enter") e.currentTarget.blur();
+                          }}
+                          className="w-32 rounded-lg border border-line bg-input px-3 py-2 text-sm text-ink"
+                        />
+                      </div>
+                    </div>
                     <p id="mcp-port-hint" className="mt-1 text-xs text-muted">
                       {t("settings.mcp.portHint")}
                     </p>
@@ -408,23 +425,6 @@ export function SettingsScreen({
                         {portError}
                       </p>
                     )}
-                  </div>
-
-                  <div className="mt-4">
-                    <label
-                      htmlFor="mcp-endpoint"
-                      className="mb-1 block text-xs text-muted"
-                    >
-                      {t("settings.mcp.endpoint")}
-                    </label>
-                    {/* Read-only on purpose: the field exists for copying. */}
-                    <input
-                      id="mcp-endpoint"
-                      readOnly
-                      value={mcpStatus.endpoint}
-                      onFocus={(e) => e.currentTarget.select()}
-                      className="w-full max-w-sm rounded-lg border border-line bg-input px-3 py-2 text-sm text-ink"
-                    />
                   </div>
 
                   {mcpStatus.error && (
