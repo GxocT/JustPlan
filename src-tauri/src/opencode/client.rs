@@ -7,6 +7,7 @@
 //! Imports `std` and `serde_json` only.
 
 use std::path::Path;
+use std::sync::atomic::{AtomicU64, Ordering};
 
 use serde_json::Value;
 
@@ -212,6 +213,70 @@ pub(crate) fn get_session(
         return Err(ClientError::Http(reply.status));
     }
     Session::from_reply(&reply)
+}
+
+/// Generates a fresh prompt idempotency id. The service requires message
+/// ids to match `^msg_`; the id is the caller's to keep, so a retry of the
+/// same prompt carries the same id and the session stores it once.
+pub(crate) fn fresh_message_id() -> String {
+    use std::hash::{BuildHasher, Hash, Hasher};
+    use std::time::{SystemTime, UNIX_EPOCH};
+
+    static NEXT: AtomicU64 = AtomicU64::new(0);
+    // A per-process-random hasher mixed with the clock and a counter: the
+    // id only needs to be unique across the app's own sends and restarts,
+    // not unpredictable.
+    let nanos = SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .map(|d| d.as_nanos())
+        .unwrap_or(0);
+    let mut hasher = std::collections::hash_map::RandomState::new().build_hasher();
+    nanos.hash(&mut hasher);
+    NEXT.fetch_add(1, Ordering::SeqCst).hash(&mut hasher);
+    format!("msg_{:016x}", hasher.finish())
+}
+
+/// Sends `text` to the session as a user message (`POST
+/// /api/session/{id}/prompt`), carrying `message_id` as the idempotency
+/// key: the service returns the original item when the same id arrives
+/// again, so a retry of the same send is safe.
+pub(crate) fn send_prompt(
+    registration_path: &Path,
+    session_id: &str,
+    text: &str,
+    message_id: &str,
+) -> Result<(), ClientError> {
+    let body = serde_json::json!({ "id": message_id, "text": text });
+    let reply = send(
+        registration_path,
+        "POST",
+        &format!("/api/session/{session_id}/prompt"),
+        Some(&body),
+    )?;
+    if reply.status != 200 {
+        return Err(ClientError::Http(reply.status));
+    }
+    Ok(())
+}
+
+/// Interrupts the session's active run (`POST
+/// /api/session/{id}/interrupt`). The service answers `{interrupted:
+/// bool}` — whether an execution was actually stopped — which the dispatch
+/// layer reads from the event stream, not from this call.
+pub(crate) fn interrupt_session(
+    registration_path: &Path,
+    session_id: &str,
+) -> Result<(), ClientError> {
+    let reply = send(
+        registration_path,
+        "POST",
+        &format!("/api/session/{session_id}/interrupt"),
+        None,
+    )?;
+    if reply.status != 200 {
+        return Err(ClientError::Http(reply.status));
+    }
+    Ok(())
 }
 
 #[cfg(test)]
@@ -565,5 +630,104 @@ mod tests {
             get_session(&temp.path, "ses_x").unwrap_err(),
             ClientError::Unreachable
         );
+    }
+
+    // ---- the typed API: prompt and interrupt ----
+
+    /// A recorded v2.5.0 prompt answer: the inbox item the service stored,
+    /// in the `data` envelope.
+    const PROMPT_REPLY: &str = r#"{"data":{"id":"msg_018f3c2a7b9d0e1f","sessionID":"ses_da0e46a46ffeEie2Edk9k5urdm","time":{"created":1796891973052},"type":"user","payload":{"text":"Apply task T-42 in this directory."}}}"#;
+
+    #[test]
+    fn send_prompt_carries_the_contract_body() {
+        let stub = Stub::start(vec![status_response(200, PROMPT_REPLY)]);
+        let temp = TempRegistration::new("prompt", &registration_json(&stub.url, "pw1"));
+        send_prompt(&temp.path, "ses_da0e46a46ffeEie2Edk9k5urdm", "Apply task T-42 in this directory.", "msg_018f3c2a7b9d0e1f").unwrap();
+        let requests = stub.requests();
+        assert_eq!(requests.len(), 1);
+        assert_eq!(requests[0].method, "POST");
+        assert_eq!(
+            requests[0].path,
+            "/api/session/ses_da0e46a46ffeEie2Edk9k5urdm/prompt"
+        );
+        assert_eq!(
+            requests[0].header("Authorization"),
+            Some(format!("Basic {}", basic_auth("pw1")).as_str())
+        );
+        let body: Value = serde_json::from_slice(&requests[0].body).unwrap();
+        assert_eq!(
+            body,
+            serde_json::json!({
+                "id": "msg_018f3c2a7b9d0e1f",
+                "text": "Apply task T-42 in this directory."
+            })
+        );
+        stub.stop();
+    }
+
+    #[test]
+    fn a_retry_of_the_same_prompt_carries_the_same_id() {
+        // The service stores a message once per id: two sends of the same
+        // id must put the same id on the wire both times.
+        let stub = Stub::start(vec![
+            status_response(200, PROMPT_REPLY),
+            status_response(200, PROMPT_REPLY),
+        ]);
+        let temp = TempRegistration::new("prompt-retry", &registration_json(&stub.url, "pw"));
+        send_prompt(&temp.path, "ses_x", "same text", "msg_fixed").unwrap();
+        send_prompt(&temp.path, "ses_x", "same text", "msg_fixed").unwrap();
+        let requests = stub.requests();
+        assert_eq!(requests.len(), 2);
+        for request in &requests {
+            let body: Value = serde_json::from_slice(&request.body).unwrap();
+            assert_eq!(body["id"], serde_json::json!("msg_fixed"));
+            assert_eq!(body["text"], serde_json::json!("same text"));
+        }
+        stub.stop();
+    }
+
+    #[test]
+    fn fresh_message_ids_match_the_msg_pattern_and_do_not_repeat() {
+        let mut seen = std::collections::HashSet::new();
+        for _ in 0..100 {
+            let id = fresh_message_id();
+            assert!(id.starts_with("msg_"), "id {id} lacks the msg_ prefix");
+            assert!(seen.insert(id.clone()), "id repeated: {id}");
+        }
+    }
+
+    #[test]
+    fn interrupt_session_posts_to_the_interrupt_path() {
+        let stub = Stub::start(vec![status_response(200, r#"{"interrupted":true}"#)]);
+        let temp = TempRegistration::new("interrupt", &registration_json(&stub.url, "pw"));
+        interrupt_session(&temp.path, "ses_x").unwrap();
+        let requests = stub.requests();
+        assert_eq!(requests.len(), 1);
+        assert_eq!(requests[0].method, "POST");
+        assert_eq!(requests[0].path, "/api/session/ses_x/interrupt");
+        assert!(requests[0].body.is_empty());
+        stub.stop();
+    }
+
+    #[test]
+    fn prompt_and_interrupt_surface_http_errors() {
+        for status in [400u16, 404, 409, 500] {
+            let stub = Stub::start(vec![status_response(status, "")]);
+            let temp =
+                TempRegistration::new(&format!("prompt-http-{status}"), &registration_json(&stub.url, "pw"));
+            assert_eq!(
+                send_prompt(&temp.path, "ses_x", "text", "msg_x").unwrap_err(),
+                ClientError::Http(status)
+            );
+            stub.stop();
+            let stub = Stub::start(vec![status_response(status, "")]);
+            let temp =
+                TempRegistration::new(&format!("interrupt-http-{status}"), &registration_json(&stub.url, "pw"));
+            assert_eq!(
+                interrupt_session(&temp.path, "ses_x").unwrap_err(),
+                ClientError::Http(status)
+            );
+            stub.stop();
+        }
     }
 }
