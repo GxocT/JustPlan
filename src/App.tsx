@@ -800,6 +800,7 @@ export default function App() {
                 projectName={activeProjectName}
                 agentPrompt={agentPrompt}
                 agentDispatchPrompt={agentDispatchPrompt}
+                agentIntegrationEnabled={integration.enabled}
                 agentStatuses={agentStatuses}
                 agentErrors={agentErrors}
                 onAddTask={(status) => setDetail({ mode: "create", targetStatus: status })}
@@ -850,7 +851,9 @@ export default function App() {
           onDelete={deleteDetailTask}
         />
       )}
-      {approvalStatus && (
+      {/* Off omits the approval control: no session is tracked, so no request
+          can be presented. */}
+      {integration.enabled && approvalStatus && (
         <AgentApprovalDialog
           // One request at a time: the key remounts the dialog when the
           // target moves to the next request, resetting its focus.

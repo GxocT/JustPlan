@@ -30,6 +30,10 @@ interface BoardProps {
   projectName: string;
   agentPrompt: string;
   agentDispatchPrompt: string;
+  // The stored integration preference: off keeps the robot button with a
+  // Copy-only menu and omits the interrupt control — running sessions are
+  // not tracked while off.
+  agentIntegrationEnabled: boolean;
   // The resolved agent state of every mapped task, keyed by task id; the
   // cards read their own entry. Fed by `agent_statuses` on board load and
   // kept live by the `agent-event` stream.
@@ -126,6 +130,7 @@ export function Board({
   projectName,
   agentPrompt,
   agentDispatchPrompt,
+  agentIntegrationEnabled,
   agentStatuses,
   agentErrors,
   onAddTask,
@@ -353,7 +358,9 @@ export function Board({
             onAddTask={onAddTask}
             onOpenTask={guardedOpen}
             onAgentMenu={(task, e) => openMenu(e, task.status, task.id, true)}
-            onAgentInterrupt={onAgentInterrupt}
+            // Off omits the interrupt control: the record is cleared, so no
+            // session is tracked, and the control must not appear either.
+            onAgentInterrupt={agentIntegrationEnabled ? onAgentInterrupt : undefined}
             onColumnMenu={(e) => openMenu(e, column.status, null)}
             onCardMenu={(e, taskId) => openMenu(e, column.status, taskId)}
           />
@@ -389,18 +396,22 @@ export function Board({
               >
                 {t("board.agent.menu.copy")}
               </button>
-              <button
-                type="button"
-                role="menuitem"
-                className="block w-full rounded-lg px-3 py-1.5 text-left text-sm text-ink hover:bg-sunken"
-                onClick={() => {
-                  const task = findMenuTask(menu);
-                  closeMenu();
-                  if (task) dispatchAgent(task);
-                }}
-              >
-                {t("board.agent.menu.execute")}
-              </button>
+              {/* Off hides Execute: Copy stays available without the
+                  integration, dispatch does not. */}
+              {agentIntegrationEnabled && (
+                <button
+                  type="button"
+                  role="menuitem"
+                  className="block w-full rounded-lg px-3 py-1.5 text-left text-sm text-ink hover:bg-sunken"
+                  onClick={() => {
+                    const task = findMenuTask(menu);
+                    closeMenu();
+                    if (task) dispatchAgent(task);
+                  }}
+                >
+                  {t("board.agent.menu.execute")}
+                </button>
+              )}
             </>
           ) : (
             <>
@@ -484,7 +495,8 @@ interface ColumnProps {
   onAddTask(status: string): void;
   onOpenTask(taskId: number): void;
   onAgentMenu(task: TaskDto, e: React.MouseEvent): void;
-  onAgentInterrupt(taskId: number): void;
+  // Omitted while the integration is off — no session is tracked.
+  onAgentInterrupt?: (taskId: number) => void;
   onColumnMenu(e: React.MouseEvent): void;
   onCardMenu(e: React.MouseEvent, taskId: number): void;
 }
@@ -563,7 +575,8 @@ interface CardProps {
   agentStatus?: AgentStatusDto;
   agentError?: string;
   onAgentMenu(e: React.MouseEvent): void;
-  onAgentInterrupt(taskId: number): void;
+  // Omitted while the integration is off — no session is tracked.
+  onAgentInterrupt?: (taskId: number) => void;
   onOpen(): void;
   onMenu(e: React.MouseEvent): void;
 }
