@@ -25,16 +25,21 @@ export function TrashIcon({ className }: IconProps) {
   );
 }
 
+// Flat, symmetric line gear: eight teeth evenly spaced at 45° around the
+// centered hole, stroke in the 1.4-1.6 range of the other icons. The path is
+// generated geometry (tip arc, flank, root arc, flank per tooth), so it is
+// exactly centered and balanced at any rendered size.
 export function GearIcon({ className }: IconProps) {
   return (
     <svg viewBox="0 0 16 16" className={className} aria-hidden="true">
       <path
-        d="M8 10.2A2.2 2.2 0 1 0 8 5.8a2.2 2.2 0 0 0 0 4.4Zm6.4-2.2c0 .4 0 .7-.1 1l1.1.9-1.3 2.2-1.4-.6c-.4.3-.9.6-1.4.8l-.3 1.5h-2.4l-.3-1.5c-.5-.2-1-.5-1.4-.8l-1.4.6-1.3-2.2 1.1-.9c-.1-.3-.1-.6-.1-1s0-.7.1-1l-1.1-.9 1.3-2.2 1.4.6c.4-.3.9-.6 1.4-.8L8.3.8h2.4l.3 1.5c.5.2 1 .5 1.4.8l1.4-.6 1.3 2.2-1.1.9c.1.3.1.6.1 1Z"
+        d="M6.63 1.54 A6.6 6.6 0 0 1 9.37 1.54 L9.22 3.46 A4.7 4.7 0 0 1 10.35 3.93 L11.59 2.46 A6.6 6.6 0 0 1 13.54 4.41 L12.07 5.65 A4.7 4.7 0 0 1 12.54 6.78 L14.46 6.63 A6.6 6.6 0 0 1 14.46 9.37 L12.54 9.22 A4.7 4.7 0 0 1 12.07 10.35 L13.54 11.59 A6.6 6.6 0 0 1 11.59 13.54 L10.35 12.07 A4.7 4.7 0 0 1 9.22 12.54 L9.37 14.46 A6.6 6.6 0 0 1 6.63 14.46 L6.78 12.54 A4.7 4.7 0 0 1 5.65 12.07 L4.41 13.54 A6.6 6.6 0 0 1 2.46 11.59 L3.93 10.35 A4.7 4.7 0 0 1 3.46 9.22 L1.54 9.37 A6.6 6.6 0 0 1 1.54 6.63 L3.46 6.78 A4.7 4.7 0 0 1 3.93 5.65 L2.46 4.41 A6.6 6.6 0 0 1 4.41 2.46 L5.65 3.93 A4.7 4.7 0 0 1 6.78 3.46 L6.63 1.54 Z"
         fill="none"
         stroke="currentColor"
-        strokeWidth="1.4"
+        strokeWidth="1.5"
         strokeLinejoin="round"
       />
+      <circle cx="8" cy="8" r="2.1" fill="none" stroke="currentColor" strokeWidth="1.5" />
     </svg>
   );
 }
