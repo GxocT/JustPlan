@@ -13,6 +13,7 @@ export const ru: Catalog = {
   "column.done": "Готово",
   "column.addTask": "Добавить задачу",
   "board.menu.label": "Действия",
+  "board.menu.edit": "Редактировать задачу",
   "board.menu.create": "Создать задачу",
   "board.menu.delete": "Удалить задачу",
   "board.agent.interrupt": "Прервать выполнение",

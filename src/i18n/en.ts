@@ -10,6 +10,7 @@ const catalog = {
   "column.done": "Done",
   "column.addTask": "Add task",
   "board.menu.label": "Actions",
+  "board.menu.edit": "Edit task",
   "board.menu.create": "Create task",
   "board.menu.delete": "Delete task",
   "board.agent.interrupt": "Interrupt the run",
