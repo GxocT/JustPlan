@@ -167,9 +167,16 @@ dialog::backdrop {
   overscroll-behavior: contain;
 }
 
+/* Card description typography token: the fixed 18px line box the 13px
+   description type sits on. A fixed leading keeps the clamp box a whole
+   multiple of the line height (see .card-clamp below). */
+:root {
+  --card-desc-leading: 18px;
+}
+
 /* Board card descriptions clamp to the configured line count; the board root
    carries `--card-clamp-lines` (`none` when the setting is off). The fixed
-   line-height of `text-xs` keeps whole lines, never half-line slivers. */
+   `--card-desc-leading` line-height keeps whole lines, never half-line slivers. */
 .card-clamp {
   display: -webkit-box;
   -webkit-box-orient: vertical;

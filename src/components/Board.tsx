@@ -677,7 +677,7 @@ function TaskCardSurface({
         </div>
       )}
       {task.description && (
-        <div className="card-clamp px-3 pt-2 pb-3 text-xs whitespace-pre-wrap break-words text-muted">
+        <div className="card-clamp px-3 pt-2 pb-3 text-[13px] leading-[var(--card-desc-leading)] whitespace-pre-wrap break-words text-muted">
           {task.description}
         </div>
       )}
