@@ -88,7 +88,8 @@ export function WeekStrip({ view, projects, collapsed, onToggleCollapse, onOpenT
               >
                 {headerFormat.format(date)}
               </div>
-              {/* Collapsed summary: the day's color-dot stack on the left,
+              {/* Collapsed summary: the day's project-dot stack on the left
+                  (the project icon when set, otherwise its palette color),
                   the day's counter on the right of the same row — a small
                   badge (rounded rectangle, no border) with a sunken
                   darker-than-card background so the number stands out
@@ -102,12 +103,22 @@ export function WeekStrip({ view, projects, collapsed, onToggleCollapse, onOpenT
                         <span
                           key={project.id}
                           className={cn(
-                            "size-2.5 shrink-0 rounded-full border-[1.5px] border-raised",
-                            chipClass(project.colorIndex),
+                            "grid size-5 shrink-0 place-items-center overflow-hidden rounded-full border-[1.5px] border-raised",
+                            !project.iconImage && chipClass(project.colorIndex),
                             index > 0 && "-ml-[3px]",
                             STACK_Z_INDEX[index],
                           )}
-                        />
+                        >
+                          {/* Image wins over the palette fill, matching the
+                              ProjectAvatar rule; the dot carries no label. */}
+                          {project.iconImage && (
+                            <img
+                              src={project.iconImage}
+                              alt=""
+                              className="size-full object-cover"
+                            />
+                          )}
+                        </span>
                       ))}
                     </div>
                   )}
