@@ -43,6 +43,23 @@
   --color-chip-13: light-dark(#d4d8f4, #2e3358);
   --color-chip-14: light-dark(#c6ecdd, #23483b);
   --color-chip-15: light-dark(#f1e4b5, #51451f);
+
+  /* Board column status colors, taken by stored position (first column = first
+     pair). The light theme keeps the -700 tone of each hue, the dark theme is
+     the agreed palette; the board references these tokens only, so tuning a
+     slot later means editing one pair. */
+  --color-col-1: light-dark(#3f3f46, #71717a);
+  --color-col-2: light-dark(#0f766e, #14b8a6);
+  --color-col-3: light-dark(#b45309, #f59e0b);
+  --color-col-4: light-dark(#047857, #10b981);
+  --color-col-5: light-dark(#1d4ed8, #3b82f6);
+  --color-col-6: light-dark(#6d28d9, #8b5cf6);
+  --color-col-7: light-dark(#be123c, #f43f5e);
+  --color-col-8: light-dark(#0e7490, #06b6d4);
+  --color-col-9: light-dark(#be185d, #ec4899);
+  --color-col-10: light-dark(#4d7c0f, #84cc16);
+  /* The header count chip's background: a faint wash over the column surface. */
+  --color-count-bg: light-dark(rgba(27, 29, 34, 0.05), rgba(255, 255, 255, 0.05));
 }
 
 :root {
@@ -238,4 +255,10 @@ dialog::backdrop {
   inset: auto;
   position-area: block-end span-inline-end;
   position-try: flip-inline, flip-block, flip-start;
+}
+
+/* Board column status dot glow: the dot carries its slot token in
+   `--col-glow`, so one rule covers every glowing slot and both themes. */
+.col-glow {
+  box-shadow: 0 0 8px color-mix(in oklab, var(--col-glow) 50%, transparent);
 }
