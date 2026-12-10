@@ -88,8 +88,7 @@ export const ru: Catalog = {
     "Не удалось загрузить базу данных. Текущая база остаётся активной.",
   "settings.section.mcp": "Агент",
   "settings.mcp.title": "Доступ для агентов (MCP)",
-  "settings.mcp.hint":
-    "Эндпоинт MCP v2 для локальных агентов. Сервер слушает только этот компьютер и недоступен с других машин.",
+  "settings.mcp.hint": "Локальный эндпоинт MCP v2 — доступен только с этого компьютера.",
   "settings.mcp.enable": "Включить MCP-сервер",
   "settings.mcp.port": "Порт",
   "settings.mcp.portHint": "Свободный порт от 1024 до 65535.",
