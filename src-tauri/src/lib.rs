@@ -1,3 +1,4 @@
+mod agent_dispatch;
 mod config;
 mod db;
 mod dto;
@@ -5,6 +6,7 @@ mod mcp;
 mod mcp_justplan;
 mod mcp_tools;
 mod migrations;
+mod opencode;
 mod projects;
 mod settings;
 mod tasks;
@@ -497,6 +499,39 @@ mod tests {
                     !source.contains(token),
                     "{file} must not contain {token:?}: the mcp/ module is the \
                      future crate root and only imports std and serde_json"
+                );
+            }
+        }
+    }
+
+    #[test]
+    fn the_opencode_module_stays_free_of_application_and_host_dependencies() {
+        // Same guard as the mcp module: match import paths and the host
+        // handle type, so doc comments explaining the boundary stay legal.
+        let forbidden = [
+            "use tauri",
+            "use rusqlite",
+            "use chrono",
+            "use crate::agent_dispatch",
+            "use crate::db",
+            "use crate::dto",
+            "use crate::projects",
+            "use crate::settings",
+            "use crate::tasks",
+            "AppHandle",
+        ];
+        let files = [
+            ("opencode/mod.rs", include_str!("opencode/mod.rs")),
+            ("opencode/http.rs", include_str!("opencode/http.rs")),
+            ("opencode/service.rs", include_str!("opencode/service.rs")),
+            ("opencode/client.rs", include_str!("opencode/client.rs")),
+        ];
+        for (file, source) in files {
+            for token in forbidden {
+                assert!(
+                    !source.contains(token),
+                    "{file} must not contain {token:?}: the opencode/ module \
+                     is a pure client and only imports std and serde_json"
                 );
             }
         }
