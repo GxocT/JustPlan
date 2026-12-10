@@ -324,15 +324,14 @@ fn agent_set_provider(
 /// Runs the one-shot connection test for the selected provider and reports
 /// the outcome as machine codes; the frontend maps them to its catalog
 /// (design D5). The registration is re-read fresh per test, and the test
-/// never starts, stops or supervises the provider (spec).
+/// never starts, stops or supervises the provider (spec). The test is
+/// deliberately not gated on the switch — testing is how the integration
+/// gets turned on (design D3) — but the provider check runs first, and the
+/// registration is not resolved: a missing registration is a reportable test
+/// outcome (`not-running`), not a command failure.
 #[tauri::command]
 fn agent_test_connection(state: State<AppState>) -> Result<AgentConnectionDto, String> {
-    let provider = state.with_conn(|conn| {
-        agent_dispatch::read_integration(conn).map(|(_, provider)| provider)
-    })?;
-    if provider != agent_dispatch::DEFAULT_PROVIDER {
-        return Err(format!("the agent provider {provider} is not implemented"));
-    }
+    state.with_conn(agent_dispatch::require_supported_provider)?;
     Ok(agent_dispatch::connection_result(
         crate::opencode::service::verify(),
     ))
@@ -341,7 +340,7 @@ fn agent_test_connection(state: State<AppState>) -> Result<AgentConnectionDto, S
 /// Dispatches a task into its OpenCode session: the frontend renders the
 /// prompt and sends the text; the backend owns the session lifecycle and the
 /// mapping. The board column is never moved by the outcome. Refused while
-/// the integration is off (design D3).
+/// the integration is off or the provider is unimplemented (design D3).
 #[tauri::command]
 fn agent_dispatch(
     state: State<AppState>,
@@ -349,35 +348,40 @@ fn agent_dispatch(
     prompt_text: String,
 ) -> Result<(), String> {
     state.with_conn(|conn| {
-        agent_dispatch::require_integration_enabled(conn)?;
-        let registration = crate::opencode::service::registration_path()
-            .map_err(|error| error.to_string())?;
-        agent_dispatch::dispatch(
+        agent_dispatch::gated_call(
             conn,
-            &registration,
-            task_id,
-            &prompt_text,
-            &state.agent_in_flight,
+            || crate::opencode::service::registration_path().map_err(|error| error.to_string()),
+            |conn, registration| {
+                agent_dispatch::dispatch(
+                    conn,
+                    registration,
+                    task_id,
+                    &prompt_text,
+                    &state.agent_in_flight,
+                )
+            },
         )
     })
 }
 
 /// Interrupts the running session of a task; the task stays in its column.
-/// Refused while the integration is off (design D3).
+/// Refused while the integration is off or the provider is unimplemented
+/// (design D3).
 #[tauri::command]
 fn agent_interrupt(state: State<AppState>, task_id: i64) -> Result<(), String> {
     state.with_conn(|conn| {
-        agent_dispatch::require_integration_enabled(conn)?;
-        let registration = crate::opencode::service::registration_path()
-            .map_err(|error| error.to_string())?;
-        agent_dispatch::interrupt(conn, &registration, task_id)
+        agent_dispatch::gated_call(
+            conn,
+            || crate::opencode::service::registration_path().map_err(|error| error.to_string()),
+            |conn, registration| agent_dispatch::interrupt(conn, registration, task_id),
+        )
     })
 }
 
 /// Sends the user's decision for one of a task's pending permission requests.
 /// A request already resolved elsewhere resolves silently — stale, not an
 /// error — and the status resync tells the card what happened. Refused while
-/// the integration is off (design D3).
+/// the integration is off or the provider is unimplemented (design D3).
 #[tauri::command]
 fn agent_reply_permission(
     state: State<AppState>,
@@ -386,23 +390,27 @@ fn agent_reply_permission(
     allow: bool,
 ) -> Result<(), String> {
     state.with_conn(|conn| {
-        agent_dispatch::require_integration_enabled(conn)?;
-        let registration = crate::opencode::service::registration_path()
-            .map_err(|error| error.to_string())?;
-        agent_dispatch::reply_permission(conn, &registration, task_id, &request_id, allow)
+        agent_dispatch::gated_call(
+            conn,
+            || crate::opencode::service::registration_path().map_err(|error| error.to_string()),
+            |conn, registration| {
+                agent_dispatch::reply_permission(conn, registration, task_id, &request_id, allow)
+            },
+        )
     })
 }
 
 /// Resolves every mapped task's current agent state from the service — the
 /// resync source after a restart or a connection gap. Refused while the
-/// integration is off (design D3).
+/// integration is off or the provider is unimplemented (design D3).
 #[tauri::command]
 fn agent_statuses(state: State<AppState>) -> Result<Vec<AgentStatusDto>, String> {
     state.with_conn(|conn| {
-        agent_dispatch::require_integration_enabled(conn)?;
-        let registration = crate::opencode::service::registration_path()
-            .map_err(|error| error.to_string())?;
-        agent_dispatch::agent_statuses(conn, &registration)
+        agent_dispatch::gated_call(
+            conn,
+            || crate::opencode::service::registration_path().map_err(|error| error.to_string()),
+            |conn, registration| agent_dispatch::agent_statuses(conn, registration),
+        )
     })
 }
 
@@ -1255,10 +1263,31 @@ mod tests {
 
     #[test]
     fn every_agent_command_is_registered_in_the_invoke_handler() {
-        // The handler list is the only wiring that makes a command
-        // reachable from the frontend: a defined-but-unregistered command
-        // is invisible to the app.
+        // The handler list is the only wiring that makes a command reachable
+        // from the frontend: a defined-but-unregistered command is invisible
+        // to the app (a runtime "unknown command"). The check stays
+        // structural on purpose — the compiler cannot check registration —
+        // but both sets derive from the source, so no hardcoded list can
+        // drift (design D4).
         let source = include_str!("lib.rs");
+        let lines: Vec<&str> = source.lines().collect();
+        // Every `#[tauri::command]` function named `agent_*`: the attribute
+        // line is immediately followed by the signature in this file.
+        let defined: Vec<String> = lines
+            .iter()
+            .enumerate()
+            .filter(|(_, line)| line.trim() == "#[tauri::command]")
+            .filter_map(|(index, _)| lines.get(index + 1)?.trim_start().strip_prefix("fn agent_"))
+            .map(|rest| {
+                let name: String = rest
+                    .chars()
+                    .take_while(|c| c.is_ascii_alphanumeric() || *c == '_')
+                    .collect();
+                format!("agent_{name}")
+            })
+            .collect();
+        assert!(!defined.is_empty(), "no agent commands found in the source");
+        // Every `agent_*` entry of the handler list.
         let start = source
             .find("tauri::generate_handler![")
             .expect("the invoke handler");
@@ -1266,59 +1295,59 @@ mod tests {
             .find("])")
             .map(|end| start + end)
             .expect("the handler list");
-        let list = &source[start..end];
-        for command in [
-            "agent_dispatch",
-            "agent_interrupt",
-            "agent_reply_permission",
-            "agent_statuses",
-            "agent_integration_status",
-            "agent_set_integration_enabled",
-            "agent_set_provider",
-            "agent_test_connection",
-        ] {
+        let registered: Vec<String> = source[start..end]
+            .lines()
+            .map(str::trim)
+            .map(|line| line.trim_end_matches(','))
+            .filter(|entry| entry.starts_with("agent_"))
+            .map(str::to_string)
+            .collect();
+        for name in &defined {
             assert!(
-                list.contains(command),
-                "{command} is defined but not registered in the invoke handler"
+                registered.contains(name),
+                "{name} is defined but not registered in the invoke handler"
+            );
+        }
+        for name in &registered {
+            assert!(
+                defined.contains(name),
+                "{name} is registered in the invoke handler but not defined as a #[tauri::command]"
             );
         }
     }
 
     #[test]
-    fn every_gated_agent_command_runs_the_gate_before_any_service_call() {
+    fn every_agent_command_routes_through_its_gate_seam() {
         // `State` cannot be built outside the Tauri runtime, so the wiring
-        // is what this covers: each gated command runs the integration gate
-        // first and resolves the registration only after it passed. The
-        // gate's refusal (the exact "agent integration is disabled" error)
-        // is covered in agent_dispatch, and the on-mode behaviour of the
-        // underlying calls by the stub-server tests there.
+        // stays structural: each of the four service commands routes through
+        // the shared `gated_call` seam and the connection test through the
+        // provider seam. The seams' behavior is covered by the agent_dispatch
+        // tests; this check is a one-line containment per command, not body
+        // parsing (design D4).
         let source = include_str!("lib.rs");
+        let check = |signature: &str, token: &str| {
+            let start = source
+                .find(signature)
+                .unwrap_or_else(|| panic!("{signature} is missing"));
+            // The command's region ends at the next command attribute, or at
+            // the end of the file for the last one.
+            let end = source[start..]
+                .find("#[tauri::command]")
+                .map(|end| start + end)
+                .unwrap_or(source.len());
+            assert!(
+                source[start..end].contains(token),
+                "{signature} does not reference {token}"
+            );
+        };
         for command in [
             "fn agent_dispatch(",
             "fn agent_interrupt(",
             "fn agent_reply_permission(",
             "fn agent_statuses(",
         ] {
-            let start = source
-                .find(command)
-                .unwrap_or_else(|| panic!("{command} is missing"));
-            // The body ends at the first column-0 brace: the inner
-            // closures keep their braces indented.
-            let end = source[start..]
-                .find("\n}")
-                .map(|end| start + end)
-                .unwrap_or_else(|| panic!("the body of {command} is unterminated"));
-            let body = &source[start..end];
-            let gate = body
-                .find("require_integration_enabled")
-                .unwrap_or_else(|| panic!("{command} does not run the integration gate"));
-            let registration = body
-                .find("registration_path")
-                .unwrap_or_else(|| panic!("{command} does not resolve the registration"));
-            assert!(
-                gate < registration,
-                "{command} must refuse before it resolves the registration"
-            );
+            check(command, "agent_dispatch::gated_call");
         }
+        check("fn agent_test_connection(", "require_supported_provider");
     }
 }

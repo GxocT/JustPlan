@@ -73,6 +73,14 @@ impl EventHandle {
     pub fn stop(&self) {
         self.stop.store(true, Ordering::SeqCst);
     }
+
+    /// Whether [`EventHandle::stop`] has been signalled on this handle. The
+    /// pipeline's consumer checks it per message: a stopped pipeline forwards
+    /// nothing more, even while its stream thread is still alive on a healthy
+    /// read (design D1).
+    pub fn is_stopped(&self) -> bool {
+        self.stop.load(Ordering::SeqCst)
+    }
 }
 
 #[cfg(test)]
@@ -84,11 +92,6 @@ impl EventHandle {
         Self {
             stop: Arc::new(AtomicBool::new(false)),
         }
-    }
-
-    /// Whether [`EventHandle::stop`] has been signalled on this handle.
-    pub fn is_stopped(&self) -> bool {
-        self.stop.load(Ordering::SeqCst)
     }
 }
 

@@ -103,6 +103,7 @@ const catalog = {
   "settings.integration.connected": (version: string) => `Connected (${version})`,
   "settings.integration.testing": "Testing…",
   "settings.integration.off": "Off",
+  "settings.integration.noResult": "No result",
   "settings.integration.reason.notRunning":
     "OpenCode is not running: start OpenCode and try again",
   "settings.integration.reason.invalidRegistration":

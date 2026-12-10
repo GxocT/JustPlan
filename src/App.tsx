@@ -210,7 +210,14 @@ export default function App() {
   const changeProvider = useCallback((provider: string) => {
     void api
       .agentSetProvider(provider)
-      .then(setIntegration)
+      .then((next) => {
+        setIntegration(next);
+        // The last result belonged to the previous provider: clearing it
+        // drops the indicator to the no-result state. No auto-retest — the
+        // spec ties the automatic test to enabling and startup only, and
+        // Connect remains available.
+        setConnection(null);
+      })
       .catch((error: unknown) => {
         console.error("provider change rejected", error);
       });
@@ -362,6 +369,11 @@ export default function App() {
   // and the service is the source of truth.
   const handleAgentEvent = useCallback(
     (payload: AgentEventPayload) => {
+      // Off stops tracking: while the switch is off no event or status is
+      // reflected, even if a provider-side session is still emitting. The
+      // backend consumer gate is authoritative; this covers frames already
+      // queued in the channel when the toggle landed.
+      if (!integration.enabled) return;
       if (payload.kind === "status") {
         const status = payload.status;
         setAgentStatuses((prev) => ({ ...prev, [status.taskId]: status }));
@@ -413,7 +425,7 @@ export default function App() {
       }
       // session.text.* and anything else: the card has no display for them.
     },
-    [refreshAgentStatuses],
+    [integration.enabled, refreshAgentStatuses],
   );
 
   useEffect(() => onAgentEvent(handleAgentEvent), [handleAgentEvent]);

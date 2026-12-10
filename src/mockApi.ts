@@ -102,6 +102,10 @@ interface AgentServiceState {
   // The registration file's presence: false mirrors "OpenCode is not
   // running", which the backend reports instead of a service failure.
   serviceRunning: boolean;
+  // The scripted connection-test failure code: when set, the test reports
+  // it instead of probing the service, so the harness drives every
+  // indicator state. Scoped to the connection test only.
+  serviceFailure: string | null;
   sessions: AgentSessionRow[];
   runs: AgentRunRow[];
   prompts: AgentPromptEcho[];
@@ -113,6 +117,7 @@ interface AgentServiceState {
 function seedAgentService(): AgentServiceState {
   return {
     serviceRunning: true,
+    serviceFailure: null,
     sessions: [],
     runs: [],
     prompts: [],
@@ -166,6 +171,11 @@ function hydrate(): MockState {
       if (!parsed.agent || !Array.isArray(parsed.agent.sessions)) {
         parsed.agent = seedAgentService();
       }
+      // Harness state written before the scripted failure existed: default
+      // it to no scripting, like a fresh install.
+      if (parsed.agent.serviceFailure === undefined) {
+        parsed.agent.serviceFailure = null;
+      }
       return parsed;
     } catch {
       // A corrupt entry is treated like no stored state.
@@ -197,6 +207,10 @@ declare global {
         // The registration presence: false makes the agent commands report
         // "OpenCode is not running", like the backend without a registration.
         setServiceRunning(running: boolean): void;
+        // Scripts the connection-test failure: the next test reports the
+        // code instead of probing the service; null restores the real
+        // presence-based outcome. Scoped to the connection test only.
+        setServiceFailure(code: string | null): void;
         // Raises a permission request on the mapped session mid-run.
         raisePermission(
           taskId: number,
@@ -222,6 +236,7 @@ window.__tpMock = {
   removeStatus,
   agent: {
     setServiceRunning,
+    setServiceFailure,
     raisePermission,
     finishRun,
     dropSession,
@@ -662,17 +677,28 @@ export function agentSetIntegrationEnabled(enabled: boolean): AgentIntegrationDt
 }
 
 export function agentSetProvider(provider: string): AgentIntegrationDto {
+  // Mirror of the backend's set_provider validation: only the implemented
+  // providers store; an unimplemented value is refused with the same message
+  // and the stored selection remains.
+  if (provider !== DEFAULT_PROVIDER) {
+    throw new Error(`the agent provider ${provider} is not implemented`);
+  }
   state.settings[PROVIDER_KEY] = provider;
   persist();
   return agentIntegrationStatus();
 }
 
-// Port of the connection test against the fake service: the registration
-// presence decides — down mirrors "not running", up reports the version the
-// fake service publishes. The small delay mirrors the real command's IPC+HTTP
-// round trip, so the busy state is observable in the harness.
+// Port of the connection test against the fake service: a scripted failure
+// code takes precedence, then the registration presence decides — down
+// mirrors "not running", up reports the version the fake service publishes.
+// The small delay mirrors the real command's IPC+HTTP round trip, so the
+// busy state is observable in the harness.
 export async function agentTestConnection(): Promise<AgentConnectionDto> {
   await new Promise((resolve) => setTimeout(resolve, 40));
+  const failure = state.agent.serviceFailure;
+  if (failure !== null) {
+    return { ok: false, version: null, reason: failure };
+  }
   if (!state.agent.serviceRunning) {
     return { ok: false, version: null, reason: "not-running" };
   }
@@ -875,6 +901,11 @@ export function agentReplyPermission(
 
 function setServiceRunning(running: boolean): void {
   state.agent.serviceRunning = running;
+  persist();
+}
+
+function setServiceFailure(code: string | null): void {
+  state.agent.serviceFailure = code;
   persist();
 }
 
