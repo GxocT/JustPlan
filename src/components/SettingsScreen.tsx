@@ -376,46 +376,43 @@ export function SettingsScreen({
                   </label>
 
                   {/* The endpoint renders as labelled static text, not an
-                      input: the port control sits immediately to its right in
-                      one row, for copying into an agent configuration. Manual
-                      selection still copies it; port validation, the inline
-                      error and the immediate persistence stay as they were. */}
+                      input: the port control sits immediately to its right,
+                      vertically centered against the endpoint text, for copying
+                      into an agent configuration. The two-column grid keeps
+                      both labels aligned on the top row while the endpoint
+                      text centers on the port input's height on the second.
+                      Manual selection still copies it; port validation, the
+                      inline error and the immediate persistence stay as they
+                      were. */}
                   <div className="mt-4">
-                    <div className="flex items-start gap-3">
-                      <div className="min-w-0">
-                        <span className="mb-1 block text-xs text-muted">
-                          {t("settings.mcp.endpoint")}
-                        </span>
-                        <span id="mcp-endpoint" className="block text-sm text-ink">
-                          {mcpStatus.endpoint}
-                        </span>
-                      </div>
-                      <div className="shrink-0">
-                        <label
-                          htmlFor="mcp-port"
-                          className="mb-1 block text-xs text-muted"
-                        >
-                          {t("settings.mcp.port")}
-                        </label>
-                        <input
-                          id="mcp-port"
-                          type="number"
-                          min={1024}
-                          max={65535}
-                          value={portDraft}
-                          aria-invalid={portError !== ""}
-                          aria-describedby="mcp-port-hint"
-                          onChange={(e) => {
-                            setPortDraft(e.target.value);
-                            setPortError("");
-                          }}
-                          onBlur={commitPort}
-                          onKeyDown={(e) => {
-                            if (e.key === "Enter") e.currentTarget.blur();
-                          }}
-                          className="w-32 rounded-lg border border-line bg-input px-3 py-2 text-sm text-ink"
-                        />
-                      </div>
+                    <div className="grid grid-cols-[minmax(0,max-content)_max-content] gap-x-3 gap-y-1">
+                      <span className="text-xs text-muted">
+                        {t("settings.mcp.endpoint")}
+                      </span>
+                      <label htmlFor="mcp-port" className="text-xs text-muted">
+                        {t("settings.mcp.port")}
+                      </label>
+                      <span id="mcp-endpoint" className="self-center text-sm text-ink">
+                        {mcpStatus.endpoint}
+                      </span>
+                      <input
+                        id="mcp-port"
+                        type="number"
+                        min={1024}
+                        max={65535}
+                        value={portDraft}
+                        aria-invalid={portError !== ""}
+                        aria-describedby="mcp-port-hint"
+                        onChange={(e) => {
+                          setPortDraft(e.target.value);
+                          setPortError("");
+                        }}
+                        onBlur={commitPort}
+                        onKeyDown={(e) => {
+                          if (e.key === "Enter") e.currentTarget.blur();
+                        }}
+                        className="w-32 rounded-lg border border-line bg-input px-3 py-2 text-sm text-ink"
+                      />
                     </div>
                     <p id="mcp-port-hint" className="mt-1 text-xs text-muted">
                       {t("settings.mcp.portHint")}
