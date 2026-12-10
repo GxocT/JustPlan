@@ -1,5 +1,6 @@
 import { useMemo } from "react";
 import { useI18n } from "../i18n";
+import { chipClass } from "../palette";
 import type { ProjectDto, WeekViewDto } from "../types";
 import { cn } from "../utils";
 import { ChevronIcon } from "./Icons";
@@ -87,21 +88,21 @@ export function WeekStrip({ view, projects, collapsed, onToggleCollapse, onOpenT
               >
                 {headerFormat.format(date)}
               </div>
-              {/* Collapsed summary: the day's circles on top (decorative —
-                  ProjectAvatar carries its own aria-hidden), the day's counter
-                  below. An empty day keeps the area with no content, so every
-                  card stays the same height. */}
+              {/* Collapsed summary: the day's color-dot stack on the left,
+                  the day's counter on the right of the same row. An empty day
+                  keeps the area with no content, so every card stays the same
+                  height. */}
               {collapsed ? (
-                <div className="flex min-h-11 flex-col justify-center gap-0.5 px-2">
+                <div className="flex min-h-11 items-center justify-between gap-1 px-2">
                   {summary.stack.length > 0 && (
-                    <div className="flex">
+                    <div className="flex" aria-hidden="true">
                       {summary.stack.map(({ project }, index) => (
-                        <ProjectAvatar
+                        <span
                           key={project.id}
-                          project={project}
                           className={cn(
-                            "size-4! text-[8px]! border-2 border-[#141414]",
-                            index > 0 && "-ml-1",
+                            "size-3 shrink-0 rounded-full border-[1.5px] border-raised",
+                            chipClass(project.colorIndex),
+                            index > 0 && "-ml-[3px]",
                             STACK_Z_INDEX[index],
                           )}
                         />
