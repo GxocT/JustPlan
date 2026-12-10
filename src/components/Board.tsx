@@ -664,8 +664,9 @@ function BoardColumn({
             // The 28px control keeps its hit area but borrows the header's
             // vertical padding (negative margins), so the first column's
             // header is exactly as tall as every other header; it stays
-            // vertically centered.
-            className="grid size-7 -my-1 shrink-0 place-items-center rounded-lg text-muted hover:bg-raised hover:text-ink"
+            // vertically centered. The right margin halves the header's 12px
+            // inset, bringing the control 6px from the column edge.
+            className="grid size-7 -my-1 -mr-1.5 shrink-0 place-items-center rounded-lg text-muted hover:bg-raised hover:text-ink"
           >
             <PlusIcon className="size-3.5" strokeWidth={1.5} />
           </button>
