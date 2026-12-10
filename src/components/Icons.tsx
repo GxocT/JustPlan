@@ -95,17 +95,37 @@ export function CloseIcon({ className }: IconProps) {
   );
 }
 
-export function RobotIcon({ className }: IconProps) {
+// The agent button's mark: a rounded square with "AI" inside and a "+" badge
+// at the top-right corner. The frame is open where the badge mounts, so the
+// strokes never overlap. Thin strokes and light letters keep it legible small.
+export function AgentIcon({ className }: IconProps) {
   return (
     <svg viewBox="0 0 16 16" className={className} aria-hidden="true">
       <path
-        d="M8 1.4v1.6M4.6 3h6.8A1.6 1.6 0 0 1 13 4.6v5.6a1.6 1.6 0 0 1-1.6 1.6H4.6A1.6 1.6 0 0 1 3 10.2V4.6A1.6 1.6 0 0 1 4.6 3ZM6.2 6.6v1.4M9.8 6.6v1.4"
+        d="M8.6 4H5A3 3 0 0 0 2 7v4a3 3 0 0 0 3 3h4a3 3 0 0 0 3-3V7.4"
         fill="none"
         stroke="currentColor"
-        strokeWidth="1.4"
+        strokeWidth="1.1"
         strokeLinecap="round"
-        strokeLinejoin="round"
       />
+      <path
+        d="M10.9 4h2.2M12 2.9v2.2"
+        fill="none"
+        stroke="currentColor"
+        strokeWidth="1.1"
+        strokeLinecap="round"
+      />
+      <text
+        x="7"
+        y="11.1"
+        textAnchor="middle"
+        fontFamily="'Segoe UI',system-ui,sans-serif"
+        fontSize="6"
+        fontWeight="400"
+        fill="currentColor"
+      >
+        AI
+      </text>
     </svg>
   );
 }
