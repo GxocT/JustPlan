@@ -635,7 +635,7 @@ function BoardColumn({
     >
       <header
         className={cn(
-          "flex items-center justify-between border-b-2 px-3 py-2.5",
+          "flex items-center justify-between border-b px-3 py-2.5",
           COLUMN_LINE_CLASSES[slot],
         )}
       >
@@ -667,7 +667,7 @@ function BoardColumn({
             // vertically centered.
             className="grid size-7 -my-1 shrink-0 place-items-center rounded-lg text-muted hover:bg-raised hover:text-ink"
           >
-            <PlusIcon className="size-3.5" />
+            <PlusIcon className="size-3.5" strokeWidth={1.5} />
           </button>
         )}
       </header>
