@@ -587,6 +587,12 @@ export function pickDatabaseFile(): string | null {
   return trimmed === "" ? null : trimmed;
 }
 
+export function pickDirectory(): string | null {
+  const next = window.prompt("Simulated working directory");
+  const trimmed = next?.trim() ?? "";
+  return trimmed === "" ? null : trimmed;
+}
+
 // MCP lifecycle mirror (ports.rs settings rules): there is no real listener in
 // the browser harness, so `running` simply tracks the stored preference. The
 // port range and the defaults match the backend commands.

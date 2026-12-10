@@ -342,9 +342,10 @@ export default function App() {
     name: string,
     colorIndex: number,
     iconImage: string | null,
+    workdir: string,
   ): Promise<boolean> {
     try {
-      const updated = await api.updateProject(id, name, colorIndex, iconImage);
+      const updated = await api.updateProject(id, name, colorIndex, iconImage, workdir);
       setProjects((prev) => prev.map((p) => (p.id === updated.id ? updated : p)));
       return true;
     } catch (error) {
@@ -538,8 +539,8 @@ export default function App() {
           key={settingsProject.id}
           project={settingsProject}
           onClose={() => setSettingsProjectId(null)}
-          onSave={(name, colorIndex, iconImage) =>
-            saveProject(settingsProject.id, name, colorIndex, iconImage)
+          onSave={(name, colorIndex, iconImage, workdir) =>
+            saveProject(settingsProject.id, name, colorIndex, iconImage, workdir)
           }
           onDelete={() => {
             void deleteProject(settingsProject.id);

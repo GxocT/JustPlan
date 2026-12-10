@@ -47,6 +47,10 @@ export const ru: Catalog = {
   "detail.delete": "Удалить задачу",
   "projectSettings.title": "Настройки проекта",
   "projectSettings.nameLabel": "Название",
+  "projectSettings.workdirLabel": "Рабочая папка",
+  "projectSettings.workdirChoose": "Выбрать папку",
+  "projectSettings.workdirHint":
+    "Папка, в которой OpenCode выполняет запущенные задачи. Оставьте пустым, чтобы отключить запуск задач для этого проекта.",
   "projectSettings.colorLabel": "Цвет",
   "projectSettings.imageLabel": "Изображение",
   "projectSettings.imageChoose": "Выбрать изображение",

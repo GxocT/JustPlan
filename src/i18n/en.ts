@@ -39,6 +39,10 @@ const catalog = {
   "detail.delete": "Delete task",
   "projectSettings.title": "Project settings",
   "projectSettings.nameLabel": "Name",
+  "projectSettings.workdirLabel": "Working directory",
+  "projectSettings.workdirChoose": "Choose folder",
+  "projectSettings.workdirHint":
+    "The folder OpenCode runs dispatched tasks in. Leave empty to disable dispatching for this project.",
   "projectSettings.colorLabel": "Color",
   "projectSettings.imageLabel": "Image",
   "projectSettings.imageChoose": "Choose image",

@@ -96,6 +96,16 @@ export const api = {
     hasTauriIpc
       ? invoke<void>("delete_project", { id })
       : (mock(m => m.deleteProject(id)) as Promise<void>),
+  // Native folder picker under Tauri: returns the chosen directory or null
+  // when the user cancels; the harness prompts for a simulated path instead.
+  pickDirectory: async (): Promise<string | null> => {
+    if (!hasTauriIpc) {
+      return (await mock(m => m.pickDirectory())) as string | null;
+    }
+    const { open } = await import("@tauri-apps/plugin-dialog");
+    const selected = await open({ directory: true, multiple: false });
+    return typeof selected === "string" ? selected : null;
+  },
   addTask: (projectId: number, status: string, title: string, description: string) =>
     hasTauriIpc
       ? invoke<TaskDto>("add_task", { projectId, status, title, description })
