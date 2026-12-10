@@ -23,7 +23,7 @@ import type {
   TaskDto,
 } from "../types";
 import { cn } from "../utils";
-import { CheckIcon, PlusIcon, RobotIcon, StopIcon } from "./Icons";
+import { AgentIcon, CheckIcon, PlusIcon, StopIcon } from "./Icons";
 
 interface BoardProps {
   board: BoardDto;
@@ -611,12 +611,12 @@ function TaskCardSurface({
     <>
       <div
         className={cn(
-          "-mx-3 -mt-3 flex items-start gap-2 bg-sunken px-3 py-2 text-sm font-semibold text-ink",
+          "-mx-3 -mt-3 flex items-center gap-2 bg-sunken px-3 py-1.5 text-sm font-semibold text-ink",
           task.description && "border-b border-line",
         )}
       >
         <span className="min-w-0 flex-1 break-words">{task.title}</span>
-        {/* The one agent control: the robot button opens the board's context
+        {/* The one agent control: the agent button opens the board's context
             menu popover with Copy and Execute. The check-mark confirms a
             copy for the same 1000ms window the old copy button used. */}
         <button
@@ -629,12 +629,12 @@ function TaskCardSurface({
             e.stopPropagation();
             onAgentMenu?.(e);
           }}
-          className="grid size-6 shrink-0 cursor-pointer place-items-center rounded-lg text-muted hover:bg-raised hover:text-ink"
+          className="grid size-7 shrink-0 cursor-pointer place-items-center rounded-lg text-muted hover:bg-raised hover:text-ink"
         >
           {agentChecked ? (
-            <CheckIcon className="size-3.5" />
+            <CheckIcon className="size-5" />
           ) : (
-            <RobotIcon className="size-3.5" />
+            <AgentIcon className="size-5" />
           )}
         </button>
         {running && onAgentInterrupt && (
@@ -646,9 +646,9 @@ function TaskCardSurface({
               e.stopPropagation();
               onAgentInterrupt(task.id);
             }}
-            className="grid size-6 shrink-0 cursor-pointer place-items-center rounded-lg text-danger hover:bg-raised"
+            className="grid size-7 shrink-0 cursor-pointer place-items-center rounded-lg text-danger hover:bg-raised"
           >
-            <StopIcon className="size-3.5" />
+            <StopIcon className="size-5" />
           </button>
         )}
       </div>
