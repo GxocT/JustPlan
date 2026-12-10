@@ -1,5 +1,11 @@
 import { useCallback, useEffect, useRef, useState } from "react";
-import { api, DEFAULT_AGENT_PROMPT, onMcpChanged, SETTINGS_KEYS } from "./api";
+import {
+  api,
+  DEFAULT_AGENT_DISPATCH_PROMPT,
+  DEFAULT_AGENT_PROMPT,
+  onMcpChanged,
+  SETTINGS_KEYS,
+} from "./api";
 import { Board } from "./components/Board";
 import { NameDialog } from "./components/Dialogs";
 import { ProjectSettingsDialog } from "./components/ProjectSettingsDialog";
@@ -28,6 +34,14 @@ function allTasks(board: BoardDto): TaskDto[] {
 // settings use (documented defaults win over a broken or absent row).
 function storedAgentPrompt(stored: string | null): string {
   return stored === null || stored === "" ? DEFAULT_AGENT_PROMPT : stored;
+}
+
+// The dispatch template sanitizes the same way: an empty stored value renders
+// the built-in dispatch default instead of an empty prompt.
+function storedAgentDispatchPrompt(stored: string | null): string {
+  return stored === null || stored === ""
+    ? DEFAULT_AGENT_DISPATCH_PROMPT
+    : stored;
 }
 
 // Local mirror of the backend's move-with-renumbering, so an optimistically
@@ -80,6 +94,9 @@ export default function App() {
   const [clampEnabled, setClampEnabled] = useState(true);
   const [clampLines, setClampLines] = useState(4);
   const [agentPrompt, setAgentPrompt] = useState(DEFAULT_AGENT_PROMPT);
+  const [agentDispatchPrompt, setAgentDispatchPrompt] = useState(
+    DEFAULT_AGENT_DISPATCH_PROMPT,
+  );
   const [nameDialogOpen, setNameDialogOpen] = useState(false);
   const [settingsProjectId, setSettingsProjectId] = useState<number | null>(null);
   const [view, setView] = useState<View>("board");
@@ -108,6 +125,13 @@ export default function App() {
     void api.setSetting(SETTINGS_KEYS.agentPrompt, value);
   }, []);
 
+  // The dispatch template persists the same way; the card's dispatch button
+  // renders from it.
+  const changeAgentDispatchPrompt = useCallback((value: string) => {
+    setAgentDispatchPrompt(value);
+    void api.setSetting(SETTINGS_KEYS.agentDispatchPrompt, value);
+  }, []);
+
   // Startup load: the stored language, projects, persisted UI state and the
   // week view. Rendering waits behind `ready` so Russian never flashes English.
   useEffect(() => {
@@ -122,6 +146,7 @@ export default function App() {
         clampStored,
         clampLinesStored,
         agentPromptStored,
+        agentDispatchPromptStored,
       ] = await Promise.all([
         api.listProjects(),
         api.getSetting(SETTINGS_KEYS.weekCollapsed),
@@ -132,6 +157,7 @@ export default function App() {
         api.getSetting(SETTINGS_KEYS.clampEnabled),
         api.getSetting(SETTINGS_KEYS.clampLines),
         api.getSetting(SETTINGS_KEYS.agentPrompt),
+        api.getSetting(SETTINGS_KEYS.agentDispatchPrompt),
       ]);
       if (storedLanguage === "en" || storedLanguage === "ru") {
         setLanguage(storedLanguage);
@@ -153,6 +179,7 @@ export default function App() {
           : 4,
       );
       setAgentPrompt(storedAgentPrompt(agentPromptStored));
+      setAgentDispatchPrompt(storedAgentDispatchPrompt(agentDispatchPromptStored));
       const stored = list.find((p) => p.id === Number(lastActive));
       const initial = stored ?? list[0] ?? null;
       if (initial) setActiveProjectId(initial.id);
@@ -265,6 +292,7 @@ export default function App() {
       storedLanguage,
       storedTheme,
       agentPromptStored,
+      agentDispatchPromptStored,
     ] = await Promise.all([
       api.getDatabaseInfo(),
       api.listProjects(),
@@ -274,12 +302,14 @@ export default function App() {
       api.getSetting(SETTINGS_KEYS.language),
       api.getSetting(SETTINGS_KEYS.theme),
       api.getSetting(SETTINGS_KEYS.agentPrompt),
+      api.getSetting(SETTINGS_KEYS.agentDispatchPrompt),
     ]);
     setDbInfo(info);
     setProjects(list);
     setWeekCollapsed(collapsed === "1");
     setWeekView(week);
     setAgentPrompt(storedAgentPrompt(agentPromptStored));
+    setAgentDispatchPrompt(storedAgentDispatchPrompt(agentDispatchPromptStored));
     if (storedLanguage === "en" || storedLanguage === "ru") {
       setLanguage(storedLanguage);
     }
@@ -461,6 +491,8 @@ export default function App() {
             onClampChange={changeClamp}
             agentPrompt={agentPrompt}
             onAgentPromptChange={changeAgentPrompt}
+            agentDispatchPrompt={agentDispatchPrompt}
+            onAgentDispatchPromptChange={changeAgentDispatchPrompt}
           />
         ) : (
           <>

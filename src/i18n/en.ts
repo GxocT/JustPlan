@@ -74,6 +74,9 @@ const catalog = {
   "settings.mcp.promptLabel": "Agent prompt template",
   "settings.mcp.promptHint":
     "Available placeholders: [task_id], [project_id], [title], [description], [status], [project_name].",
+  "settings.mcp.dispatchPromptLabel": "Dispatch prompt template",
+  "settings.mcp.dispatchPromptHint":
+    "Sent to the agent when you dispatch a task from a card. Available placeholders: [task_id], [project_id], [title], [description], [status], [project_name].",
   "settings.mcp.changeFailed": "The change could not be saved. Try again.",
 } as const;
 

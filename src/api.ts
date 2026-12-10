@@ -22,12 +22,23 @@ export const SETTINGS_KEYS = {
   clampEnabled: "board.clamp.enabled",
   clampLines: "board.clamp.lines",
   agentPrompt: "board.agent.prompt",
+  agentDispatchPrompt: "board.agent.dispatch.prompt",
 } as const;
 
 // Built-in fallback for the agent prompt template: used whenever the stored
 // value is missing or empty, so a fresh database still copies a useful command.
 export const DEFAULT_AGENT_PROMPT =
   "Execute the task with task_id: [task_id] from JustPlan, project [project_name]";
+
+// Built-in fallback for the dispatch prompt template: the task fields plus the
+// write-back instruction. The agent reads the board with `task_list` and moves
+// the task with `task_move`; no specific status key or column count is named,
+// so the default stays valid on every board.
+export const DEFAULT_AGENT_DISPATCH_PROMPT =
+  "Execute the task with task_id: [task_id] from JustPlan, project [project_name]. " +
+  "Title: [title]. Description: [description]. Current status: [status]. " +
+  "When the work is done, write the outcome back to JustPlan: read the board with task_list, " +
+  "then move the task to the status matching its result with task_move.";
 
 // Browser test harness: without the Tauri IPC the command layer is served by
 // the in-memory mock (src/mockApi.ts). Under Tauri - dev or release - the mock
