@@ -89,19 +89,20 @@ export function WeekStrip({ view, projects, collapsed, onToggleCollapse, onOpenT
                 {headerFormat.format(date)}
               </div>
               {/* Collapsed summary: the day's color-dot stack on the left,
-                  the day's counter on the right of the same row (medium
-                  weight, tabular figures, muted tone so it stays quiet next
-                  to the date header). An empty day keeps the area with no
-                  content, so every card stays the same height. */}
+                  the day's counter on the right of the same row — a small
+                  badge (rounded rectangle, no border) with a sunken
+                  darker-than-card background so the number stands out
+                  quietly. An empty day keeps the area with no content, so
+                  every card stays the same height. */}
               {collapsed ? (
-                <div className="flex min-h-11 items-center justify-between px-2">
+                <div className="flex min-h-11 items-center justify-between pl-2 pr-1">
                   {summary.stack.length > 0 && (
                     <div className="flex" aria-hidden="true">
                       {summary.stack.map(({ project }, index) => (
                         <span
                           key={project.id}
                           className={cn(
-                            "size-3 shrink-0 rounded-full border-[1.5px] border-raised",
+                            "size-2.5 shrink-0 rounded-full border-[1.5px] border-raised",
                             chipClass(project.colorIndex),
                             index > 0 && "-ml-[3px]",
                             STACK_Z_INDEX[index],
@@ -113,7 +114,7 @@ export function WeekStrip({ view, projects, collapsed, onToggleCollapse, onOpenT
                   {summary.total > 0 && (
                     <span
                       aria-label={t("week.summary.toDoCount", String(summary.total))}
-                      className="text-xs font-medium tabular-nums text-[#8b919e]"
+                      className="rounded-[5px] bg-[#121419] px-1.5 py-px text-xs font-semibold tabular-nums text-[#b4bac5]"
                     >
                       {summary.total}
                     </span>
