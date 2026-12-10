@@ -1,0 +1,1367 @@
+//! App-side dispatch orchestration: the only module that knows both the
+//! OpenCode client and the JustPlan database.
+//!
+//! Mirrors how `mcp/` pairs with `mcp_justplan.rs`: dispatch, interrupt,
+//! status resolution, the task-to-session mapping (`agent_runs`), the event
+//! fan-out to the frontend as `agent-event` events and the resync policy
+//! live here; `lib.rs` keeps thin delegating commands and state wiring.
+
+use std::collections::HashSet;
+use std::path::Path;
+use std::sync::Mutex;
+use std::sync::mpsc;
+
+use rusqlite::{Connection, OptionalExtension, params};
+use serde_json::{Value, json};
+use tauri::{AppHandle, Emitter, Manager};
+
+use crate::dto::{AgentPermissionDto, AgentStatusDto};
+use crate::opencode::client::{self, ClientError, EventFrame};
+use crate::opencode::events::{EventHandle, StreamMessage};
+use crate::AppState;
+
+/// The per-task single-flight registry, as app state: a task with a dispatch
+/// in flight rejects a second activation, so a double click cannot send two
+/// prompts. Held by `AppState` and injected into [`dispatch`], so tests own
+/// their own registry.
+pub(crate) type InFlight = Mutex<HashSet<i64>>;
+
+/// Releases the task from the single-flight registry when the dispatch
+/// finishes, whatever the outcome — a failed dispatch must not lock the task
+/// out of its next attempt.
+struct FlightGuard<'a> {
+    registry: &'a InFlight,
+    task_id: i64,
+}
+
+impl Drop for FlightGuard<'_> {
+    fn drop(&mut self) {
+        if let Ok(mut registry) = self.registry.lock() {
+            registry.remove(&self.task_id);
+        }
+    }
+}
+
+/// Turns a client failure into the message the card shows. The unavailable
+/// cases name starting OpenCode as the fix (spec: dispatch reports an
+/// unavailable state naming the fix, and the rest keeps working).
+fn describe(error: ClientError) -> String {
+    match error {
+        ClientError::NoRegistration(_) => {
+            "OpenCode is not running: start OpenCode and try again".to_string()
+        }
+        ClientError::BadUrl => {
+            "the OpenCode service registration is not usable: restart OpenCode".to_string()
+        }
+        ClientError::Unreachable => {
+            "the OpenCode service is not reachable: start OpenCode and try again".to_string()
+        }
+        ClientError::Unauthorized => {
+            "OpenCode rejected the service credentials: restart OpenCode".to_string()
+        }
+        ClientError::Http(status) => format!("OpenCode answered with HTTP {status}"),
+        ClientError::Malformed => "OpenCode answered with an unexpected payload".to_string(),
+    }
+}
+
+/// The task-to-session mapping: the session id and the directory the
+/// session was created in. The directory is what makes a changed working
+/// directory start a fresh session.
+struct Mapping {
+    session_id: String,
+    directory: String,
+}
+
+/// Reads the mapping of one task. The task id travels as the text the table
+/// stores; SQLite converts it to the integer `tasks.id` for the join and the
+/// cascade.
+fn read_mapping(conn: &Connection, task_id: i64) -> Result<Option<Mapping>, String> {
+    conn.query_row(
+        "SELECT session_id, directory FROM agent_runs WHERE task_id = ?1",
+        params![task_id.to_string()],
+        |row| {
+            Ok(Mapping {
+                session_id: row.get(0)?,
+                directory: row.get(1)?,
+            })
+        },
+    )
+    .optional()
+    .map_err(|e| e.to_string())
+}
+
+/// Writes or replaces the mapping of one task. Written before the prompt
+/// goes out, so a failed send leaves a known idle session for the retry.
+fn write_mapping(
+    conn: &Connection,
+    task_id: i64,
+    session_id: &str,
+    directory: &str,
+) -> Result<(), String> {
+    conn.execute(
+        "INSERT INTO agent_runs (task_id, session_id, directory, created_at)
+         VALUES (?1, ?2, ?3, ?4)
+         ON CONFLICT(task_id) DO UPDATE SET
+             session_id = excluded.session_id,
+             directory = excluded.directory,
+             created_at = excluded.created_at",
+        params![
+            task_id.to_string(),
+            session_id,
+            directory,
+            chrono::Local::now().timestamp_millis()
+        ],
+    )
+    .map_err(|e| e.to_string())?;
+    Ok(())
+}
+
+/// The project's working directory for a task, validated for dispatch: it
+/// must be set, and it must exist as a directory. A missing or stale path is
+/// a clear error, not a service failure (spec), and no session is created.
+fn dispatch_workdir(conn: &Connection, task_id: i64) -> Result<String, String> {
+    let project_id: i64 = conn
+        .query_row(
+            "SELECT project_id FROM tasks WHERE id = ?1",
+            params![task_id],
+            |row| row.get(0),
+        )
+        .map_err(|_| format!("task {task_id} not found"))?;
+    let workdir: Option<String> = conn
+        .query_row(
+            "SELECT workdir FROM projects WHERE id = ?1",
+            params![project_id],
+            |row| row.get(0),
+        )
+        .map_err(|_| format!("project {project_id} not found"))?;
+    let workdir = workdir
+        .map(|dir| dir.trim().to_string())
+        .filter(|dir| !dir.is_empty())
+        .ok_or_else(|| {
+            "the project has no working directory: set one before dispatching".to_string()
+        })?;
+    if !Path::new(&workdir).is_dir() {
+        return Err(format!(
+            "the working directory {workdir} does not exist or is not a directory"
+        ));
+    }
+    Ok(workdir)
+}
+
+/// Dispatches a task: validates the working directory, creates a session
+/// only when there is none or its mapped one was created elsewhere, persists
+/// the mapping with its directory, then sends the prompt under the per-task
+/// single-flight guard. The prompt carries a fresh idempotency id per
+/// attempt, so the send itself is retry-safe; the board column is never
+/// touched — task status changes come only from the agent's MCP write-back.
+pub(crate) fn dispatch(
+    conn: &Connection,
+    registration_path: &Path,
+    task_id: i64,
+    prompt_text: &str,
+    registry: &InFlight,
+) -> Result<(), String> {
+    // Single-flight: one dispatch in flight per task; a second activation
+    // while the first runs is rejected, never queued into a second prompt.
+    {
+        let mut registry = registry.lock().map_err(|e| e.to_string())?;
+        if !registry.insert(task_id) {
+            return Err("a dispatch for this task is already in progress".to_string());
+        }
+    }
+    let _guard = FlightGuard {
+        registry,
+        task_id,
+    };
+
+    let workdir = dispatch_workdir(conn, task_id)?;
+    let session_id = match read_mapping(conn, task_id)? {
+        // The mapped session was created in the current working directory:
+        // a follow-up reuses it, no new session (spec).
+        Some(mapping) if mapping.directory == workdir => mapping.session_id,
+        // No session, or it was created elsewhere: a fresh session in the
+        // current directory; the mapping is replaced and the old session is
+        // left untouched (spec).
+        _ => {
+            let session =
+                client::create_session(registration_path, &workdir).map_err(describe)?;
+            write_mapping(conn, task_id, &session.id, &workdir)?;
+            session.id
+        }
+    };
+
+    let message_id = client::fresh_message_id();
+    client::send_prompt(registration_path, &session_id, prompt_text, &message_id)
+        .map_err(describe)?;
+    Ok(())
+}
+
+/// Interrupts the mapped session's active run. Interrupting never moves the
+/// task between board columns (spec); the interrupted status arrives through
+/// the event stream, not from this call.
+pub(crate) fn interrupt(
+    conn: &Connection,
+    registration_path: &Path,
+    task_id: i64,
+) -> Result<(), String> {
+    let mapping = read_mapping(conn, task_id)?
+        .ok_or_else(|| "this task has no OpenCode session to interrupt".to_string())?;
+    client::interrupt_session(registration_path, &mapping.session_id).map_err(describe)
+}
+
+/// Sends the user's decision for one of a task's pending permission requests.
+/// A request already resolved in another OpenCode client is stale: an ordinary
+/// outcome the approval view treats as done, never an error (spec). The
+/// decision is `once` or `reject`; "always" is deliberately not offered.
+pub(crate) fn reply_permission(
+    conn: &Connection,
+    registration_path: &Path,
+    task_id: i64,
+    request_id: &str,
+    allow: bool,
+) -> Result<(), String> {
+    let mapping = read_mapping(conn, task_id)?
+        .ok_or_else(|| "this task has no OpenCode session".to_string())?;
+    let decision = if allow {
+        client::PermissionDecision::Once
+    } else {
+        client::PermissionDecision::Reject
+    };
+    // Stale and Applied both resolve as success: the overlay closes either
+    // way and the status resync tells the card what happened.
+    client::reply_permission(registration_path, &mapping.session_id, request_id, decision)
+        .map_err(describe)?;
+    Ok(())
+}
+
+/// Resolves every mapped task's current state from the service: the session
+/// outcome plus the pending permission requests. The event stream is
+/// live-only, so this is the resync source after a gap or a restart.
+/// Per-task failures travel as the row's `error` — one unreachable session
+/// never loses the others.
+pub(crate) fn agent_statuses(
+    conn: &Connection,
+    registration_path: &Path,
+) -> Result<Vec<AgentStatusDto>, String> {
+    let mut stmt = conn
+        .prepare("SELECT task_id, session_id FROM agent_runs ORDER BY task_id")
+        .map_err(|e| e.to_string())?;
+    // The task id travels as the text the table stores; every row was
+    // written from an i64, so the parse cannot fail — an unparseable row
+    // would be a corrupted mapping, skipped rather than fatal.
+    let mappings: Vec<(i64, String)> = stmt
+        .query_map([], |row| Ok((row.get::<_, String>(0)?, row.get::<_, String>(1)?)))
+        .map_err(|e| e.to_string())?
+        .collect::<Result<Vec<_>, _>>()
+        .map_err(|e| e.to_string())?
+        .into_iter()
+        .filter_map(|(task_id, session_id)| Some((task_id.parse().ok()?, session_id)))
+        .collect();
+
+    let mut statuses = Vec::new();
+    for (task_id, session_id) in mappings {
+        let mut outcome = None;
+        let mut permissions = Vec::new();
+        let mut error = None;
+        match client::get_session(registration_path, &session_id) {
+            Ok(session) => outcome = session.outcome,
+            Err(client_error) => error = Some(describe(client_error)),
+        }
+        // Pending approvals are fetched only for a session that answered:
+        // they are what the card shows while the agent waits.
+        if error.is_none() {
+            match client::list_permissions(registration_path, &session_id) {
+                Ok(requests) => {
+                    permissions = requests
+                        .into_iter()
+                        .map(|request| AgentPermissionDto {
+                            id: request.id,
+                            action: request.action,
+                            resources: request.resources,
+                            message: request.message,
+                        })
+                        .collect();
+                }
+                Err(client_error) => error = Some(describe(client_error)),
+            }
+        }
+        statuses.push(AgentStatusDto {
+            task_id,
+            session_id,
+            outcome,
+            permissions,
+            error,
+        });
+    }
+    Ok(statuses)
+}
+
+/// Best-effort hook before a task delete: interrupts the mapped run while
+/// the mapping still exists, so no orphan keeps working on a deleted task.
+/// A failure is reported, never returned — a local board operation must not
+/// be held hostage by an external service; the cascade removes the mapping
+/// either way.
+pub(crate) fn before_task_delete(
+    conn: &Connection,
+    registration_path: &Path,
+    task_id: i64,
+) {
+    match read_mapping(conn, task_id) {
+        Ok(Some(mapping)) => {
+            if let Err(error) = client::interrupt_session(registration_path, &mapping.session_id)
+            {
+                // A session gone from the service has nothing to interrupt;
+                // anything else is worth a line, but never the delete.
+                if !matches!(error, ClientError::Http(404)) {
+                    eprintln!(
+                        "agent_dispatch: could not interrupt the run of task {task_id}: {}",
+                        describe(error)
+                    );
+                }
+            }
+        }
+        Ok(None) => {}
+        Err(error) => eprintln!(
+            "agent_dispatch: could not read the mapping of task {task_id}: {error}"
+        ),
+    }
+}
+
+/// The project variant of [`before_task_delete`]: every mapped run of the
+/// project, before the cascade takes the tasks and their mappings away.
+pub(crate) fn before_project_delete(
+    conn: &Connection,
+    registration_path: &Path,
+    project_id: i64,
+) {
+    let task_ids: Vec<i64> = conn
+        .prepare(
+            "SELECT r.task_id FROM agent_runs r \
+             JOIN tasks t ON r.task_id = t.id WHERE t.project_id = ?1",
+        )
+        .map_err(|e| e.to_string())
+        .and_then(|mut stmt| {
+            stmt.query_map(params![project_id], |row| row.get::<_, String>(0))
+                .map(|rows| {
+                    rows.filter_map(Result::ok)
+                        .filter_map(|task_id| task_id.parse().ok())
+                        .collect()
+                })
+                .map_err(|e| e.to_string())
+        })
+        .unwrap_or_else(|error| {
+            eprintln!(
+                "agent_dispatch: could not list the runs of project {project_id}: {error}"
+            );
+            Vec::new()
+        });
+    for task_id in task_ids {
+        before_task_delete(conn, registration_path, task_id);
+    }
+}
+
+// ---- the event pipeline ----
+
+/// The event name the frontend listens on for agent state. The payload
+/// carries a `kind` discriminator: `"event"` for a stream frame of a mapped
+/// session, `"status"` for a resolved status push (startup and resync).
+pub(crate) const AGENT_EVENT: &str = "agent-event";
+
+/// Somewhere agent events can be emitted: the Tauri window event in
+/// production, a recorder in tests. The fan-out needs the host handle, which
+/// stays out of the client module — this is the seam.
+pub(crate) trait EventSink {
+    fn emit(&self, payload: Value);
+}
+
+/// The production sink: emits [`AGENT_EVENT`] on the Tauri event bus. An
+/// emit failure is logged, never returned — the stream keeps running.
+struct AppSink(AppHandle);
+
+impl EventSink for AppSink {
+    fn emit(&self, payload: Value) {
+        if let Err(error) = self.0.emit(AGENT_EVENT, payload) {
+            eprintln!("agent_dispatch: could not emit {AGENT_EVENT}: {error}");
+        }
+    }
+}
+
+/// The task a session is mapped to: the reverse side of `agent_runs`. An
+/// unparseable stored id is a corrupted mapping, read as no task.
+fn task_id_of_session(conn: &Connection, session_id: &str) -> Result<Option<i64>, String> {
+    let stored: Option<String> = conn
+        .query_row(
+            "SELECT task_id FROM agent_runs WHERE session_id = ?1",
+            params![session_id],
+            |row| row.get(0),
+        )
+        .optional()
+        .map_err(|e| e.to_string())?;
+    Ok(stored.and_then(|task_id| task_id.parse().ok()))
+}
+
+/// Forwards one stream frame to the frontend when it belongs to a mapped
+/// session. Events of unmapped sessions are dropped: they belong to the
+/// user's other OpenCode clients, not to a JustPlan card.
+pub(crate) fn forward_event(sink: &dyn EventSink, conn: &Connection, frame: &EventFrame) {
+    let Some(session_id) = frame.data.get("sessionID").and_then(Value::as_str) else {
+        return;
+    };
+    let Ok(Some(task_id)) = task_id_of_session(conn, session_id) else {
+        return;
+    };
+    sink.emit(json!({
+        "kind": "event",
+        "taskId": task_id,
+        "event": frame.event_type,
+        "data": frame.data,
+    }));
+}
+
+/// Resolves every mapped task's state from the service and pushes it to the
+/// frontend: the startup push and the resync after any connection gap or
+/// reconnect. The stream is live-only with no replay, so this is the only
+/// source of state missed during a gap; every mapped session is resynced —
+/// which events were missed is unknown, and the resolve is cheap.
+pub(crate) fn resync_statuses(
+    sink: &dyn EventSink,
+    conn: &Connection,
+    registration_path: &Path,
+) {
+    match agent_statuses(conn, registration_path) {
+        Ok(statuses) => {
+            for status in statuses {
+                sink.emit(json!({ "kind": "status", "status": status }));
+            }
+        }
+        Err(error) => {
+            eprintln!("agent_dispatch: could not resync agent statuses: {error}");
+        }
+    }
+}
+
+/// Starts the event pipeline for the app lifetime: the client's stream
+/// thread plus a consumer thread that filters frames by mapped session,
+/// emits `agent-event` to the frontend, resyncs after every gap and pushes
+/// the initial statuses at startup. A database switch is picked up because
+/// the consumer re-reads the mappings from the live connection per message;
+/// the pipeline never holds a connection or a mapping across messages.
+pub(crate) fn spawn_event_pipeline(app: AppHandle) {
+    let registration_path = match crate::opencode::service::registration_path() {
+        Ok(path) => path,
+        Err(error) => {
+            // Without a registration path the stream can never connect; the
+            // commands keep resolving it per call, so nothing else breaks.
+            eprintln!("agent_dispatch: no OpenCode service registration ({error}); the event pipeline stays idle");
+            return;
+        }
+    };
+    let (sender, receiver) = mpsc::channel();
+    let stream = EventHandle::spawn(registration_path.clone(), sender);
+    std::thread::spawn(move || {
+        let sink = AppSink(app.clone());
+        // The initial push: the frontend also fetches statuses on board
+        // load; this covers windows and late listeners.
+        let startup = app
+            .state::<AppState>()
+            .with_conn(|conn| Ok(resync_statuses(&sink, conn, &registration_path)));
+        if let Err(error) = startup {
+            eprintln!("agent_dispatch: the startup status push failed: {error}");
+        }
+        for message in receiver {
+            let outcome = app.state::<AppState>().with_conn(|conn| match message {
+                StreamMessage::Event(frame) => {
+                    forward_event(&sink, conn, &frame);
+                    Ok(())
+                }
+                StreamMessage::Gap => {
+                    resync_statuses(&sink, conn, &registration_path);
+                    Ok(())
+                }
+            });
+            if let Err(error) = outcome {
+                eprintln!("agent_dispatch: event handling failed: {error}");
+            }
+        }
+        // The receiver is gone: the stream thread ended; signal it too.
+        stream.stop();
+    });
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::opencode::testutil::{
+        RecordedRequest, read_request, registration_json, status_response, Stub,
+        TempRegistration,
+    };
+    use rusqlite::Connection;
+    use std::io::Write;
+    use std::net::{SocketAddr, TcpListener, TcpStream};
+    use std::sync::Arc;
+    use std::sync::atomic::{AtomicBool, Ordering};
+    use std::sync::mpsc::RecvTimeoutError;
+
+    /// A migrated database in a fresh temp directory, foreign keys on.
+    fn seeded_db(tag: &str) -> Connection {
+        let dir = crate::db::temp_dir(tag);
+        let conn = Connection::open(dir.join("planner.db")).unwrap();
+        conn.pragma_update(None, "foreign_keys", "ON").unwrap();
+        crate::db::migrate(&conn).unwrap();
+        conn
+    }
+
+    /// A project whose working directory is `workdir`, plus one task in it;
+    /// returns the task id.
+    fn task_in_project_with(conn: &Connection, workdir: &str) -> i64 {
+        let project = crate::projects::add_project(conn, "Garden").unwrap();
+        if !workdir.is_empty() {
+            crate::projects::update_project(
+                conn,
+                project.id,
+                "Garden",
+                0,
+                None,
+                Some(workdir),
+            )
+            .unwrap();
+        }
+        crate::tasks::add_task(conn, project.id, "todo", "Water plants", "Morning routine")
+            .unwrap()
+            .id
+    }
+
+    /// A real directory to point a project at.
+    fn real_dir(tag: &str) -> String {
+        crate::db::temp_dir(tag).display().to_string()
+    }
+
+    /// A task id for tests that only need a row the mapping can point at.
+    fn lone_task(conn: &Connection, tag: &str) -> i64 {
+        task_in_project_with(conn, &real_dir(tag))
+    }
+
+    /// A minimal session-create answer: a fresh session, no outcome.
+    const CREATED: &str = r#"{"data":{"id":"ses_new"}}"#;
+    /// A minimal prompt answer: the stored inbox item.
+    const PROMPTED: &str = r#"{"data":{"id":"msg_stored"}}"#;
+    /// An interrupt answer.
+    const INTERRUPTED: &str = r#"{"interrupted":true}"#;
+
+    #[test]
+    fn dispatch_creates_a_session_in_the_workdir_and_sends_the_prompt() {
+        let conn = seeded_db("dispatch-create");
+        let workdir = real_dir("dispatch-create-dir");
+        let task_id = task_in_project_with(&conn, &workdir);
+        let stub = Stub::start(vec![
+            status_response(200, CREATED),
+            status_response(200, PROMPTED),
+        ]);
+        let temp =
+            TempRegistration::new("dispatch-create", &registration_json(&stub.url, "pw"));
+        let registry = Mutex::new(HashSet::new());
+
+        dispatch(&conn, &temp.path, task_id, "Apply task T-42", &registry).unwrap();
+
+        let requests = stub.requests();
+        assert_eq!(requests.len(), 2);
+        // The session is created in the project's working directory.
+        assert_eq!(requests[0].method, "POST");
+        assert_eq!(requests[0].path, "/api/session");
+        let body: serde_json::Value = serde_json::from_slice(&requests[0].body).unwrap();
+        assert_eq!(
+            body,
+            serde_json::json!({ "location": { "directory": workdir } })
+        );
+        // The prompt goes to the new session with the rendered text.
+        assert_eq!(requests[1].path, "/api/session/ses_new/prompt");
+        let body: serde_json::Value = serde_json::from_slice(&requests[1].body).unwrap();
+        assert_eq!(body["text"], serde_json::json!("Apply task T-42"));
+        assert!(body["id"].as_str().unwrap().starts_with("msg_"));
+        // The mapping is persisted with its directory.
+        let mapping = read_mapping(&conn, task_id).unwrap().unwrap();
+        assert_eq!(mapping.session_id, "ses_new");
+        assert_eq!(mapping.directory, workdir);
+        stub.stop();
+    }
+
+    #[test]
+    fn dispatch_without_a_working_directory_fails_and_creates_no_session() {
+        let conn = seeded_db("dispatch-noworkdir");
+        let task_id = task_in_project_with(&conn, "");
+        let stub = Stub::start(vec![]);
+        let temp =
+            TempRegistration::new("dispatch-noworkdir", &registration_json(&stub.url, "pw"));
+        let registry = Mutex::new(HashSet::new());
+
+        let error = dispatch(&conn, &temp.path, task_id, "text", &registry).unwrap_err();
+        assert!(error.contains("working directory"), "unexpected error: {error}");
+        // No session was created: the service was never called.
+        assert_eq!(stub.request_count(), 0);
+        assert!(read_mapping(&conn, task_id).unwrap().is_none());
+        stub.stop();
+    }
+
+    #[test]
+    fn dispatch_with_a_stale_working_directory_fails_and_creates_no_session() {
+        let conn = seeded_db("dispatch-stale");
+        let root = crate::db::temp_dir("dispatch-stale-root");
+        // A path that does not exist, and a path that is a file, not a dir.
+        let missing = root.join("gone").display().to_string();
+        let file = root.join("plain.txt");
+        std::fs::write(&file, b"x").unwrap();
+        let task_id = task_in_project_with(&conn, &missing);
+        let stub = Stub::start(vec![]);
+        let temp =
+            TempRegistration::new("dispatch-stale", &registration_json(&stub.url, "pw"));
+        let registry = Mutex::new(HashSet::new());
+
+        let error = dispatch(&conn, &temp.path, task_id, "text", &registry).unwrap_err();
+        assert!(
+            error.contains("does not exist or is not a directory"),
+            "unexpected error: {error}"
+        );
+        assert_eq!(stub.request_count(), 0);
+
+        // Point the project at the file: still not a directory.
+        crate::projects::update_project(
+            &conn,
+            1,
+            "Garden",
+            0,
+            None,
+            Some(&file.display().to_string()),
+        )
+        .unwrap();
+        let error = dispatch(&conn, &temp.path, task_id, "text", &registry).unwrap_err();
+        assert!(
+            error.contains("does not exist or is not a directory"),
+            "unexpected error: {error}"
+        );
+        assert_eq!(stub.request_count(), 0);
+        stub.stop();
+    }
+
+    #[test]
+    fn dispatch_reuses_the_mapped_session_in_the_same_directory() {
+        let conn = seeded_db("dispatch-reuse");
+        let workdir = real_dir("dispatch-reuse-dir");
+        let task_id = task_in_project_with(&conn, &workdir);
+        // An existing mapping in the current directory: a follow-up.
+        write_mapping(&conn, task_id, "ses_idle", &workdir).unwrap();
+        let stub = Stub::start(vec![status_response(200, PROMPTED)]);
+        let temp =
+            TempRegistration::new("dispatch-reuse", &registration_json(&stub.url, "pw"));
+        let registry = Mutex::new(HashSet::new());
+
+        dispatch(&conn, &temp.path, task_id, "follow-up", &registry).unwrap();
+
+        let requests = stub.requests();
+        // No session create: the prompt goes to the mapped session.
+        assert_eq!(requests.len(), 1);
+        assert_eq!(requests[0].path, "/api/session/ses_idle/prompt");
+        stub.stop();
+    }
+
+    #[test]
+    fn a_changed_working_directory_creates_a_fresh_session_and_replaces_the_mapping() {
+        let conn = seeded_db("dispatch-changed");
+        let old_dir = real_dir("dispatch-changed-old");
+        let new_dir = real_dir("dispatch-changed-new");
+        let task_id = task_in_project_with(&conn, &old_dir);
+        // The mapped session was created in the old directory.
+        write_mapping(&conn, task_id, "ses_old", &old_dir).unwrap();
+        crate::projects::update_project(&conn, 1, "Garden", 0, None, Some(&new_dir)).unwrap();
+        let stub = Stub::start(vec![
+            status_response(200, r#"{"data":{"id":"ses_fresh"}}"#),
+            status_response(200, PROMPTED),
+        ]);
+        let temp = TempRegistration::new(
+            "dispatch-changed",
+            &registration_json(&stub.url, "pw"),
+        );
+        let registry = Mutex::new(HashSet::new());
+
+        dispatch(&conn, &temp.path, task_id, "new directory", &registry).unwrap();
+
+        let requests = stub.requests();
+        assert_eq!(requests.len(), 2);
+        // A fresh session in the new directory...
+        let body: serde_json::Value = serde_json::from_slice(&requests[0].body).unwrap();
+        assert_eq!(
+            body,
+            serde_json::json!({ "location": { "directory": new_dir } })
+        );
+        // ...and the prompt goes to it, not to the old session.
+        assert_eq!(requests[1].path, "/api/session/ses_fresh/prompt");
+        // The mapping is replaced; the old session is left untouched (no
+        // call ever mentions it).
+        let mapping = read_mapping(&conn, task_id).unwrap().unwrap();
+        assert_eq!(mapping.session_id, "ses_fresh");
+        assert_eq!(mapping.directory, new_dir);
+        assert!(!requests
+            .iter()
+            .any(|request| request.path.contains("ses_old")));
+        stub.stop();
+    }
+
+    #[test]
+    fn each_dispatch_carries_a_fresh_message_id() {
+        let conn = seeded_db("dispatch-fresh-id");
+        let workdir = real_dir("dispatch-fresh-id-dir");
+        let task_id = task_in_project_with(&conn, &workdir);
+        write_mapping(&conn, task_id, "ses_idle", &workdir).unwrap();
+        let stub = Stub::start(vec![
+            status_response(200, PROMPTED),
+            status_response(200, PROMPTED),
+        ]);
+        let temp =
+            TempRegistration::new("dispatch-fresh-id", &registration_json(&stub.url, "pw"));
+        let registry = Mutex::new(HashSet::new());
+
+        dispatch(&conn, &temp.path, task_id, "first", &registry).unwrap();
+        dispatch(&conn, &temp.path, task_id, "second", &registry).unwrap();
+
+        let ids: Vec<String> = stub
+            .requests()
+            .iter()
+            .map(|request| {
+                let body: serde_json::Value = serde_json::from_slice(&request.body).unwrap();
+                body["id"].as_str().unwrap().to_string()
+            })
+            .collect();
+        assert_ne!(ids[0], ids[1], "both sends carried the same id: {ids:?}");
+        stub.stop();
+    }
+
+    #[test]
+    fn a_double_activation_sends_one_prompt() {
+        let root = crate::db::temp_dir("dispatch-double");
+        let db_path = root.join("planner.db");
+        let workdir = real_dir("dispatch-double-dir");
+        let task_id = {
+            let conn = Connection::open(&db_path).unwrap();
+            conn.pragma_update(None, "foreign_keys", "ON").unwrap();
+            crate::db::migrate(&conn).unwrap();
+            task_in_project_with(&conn, &workdir)
+        };
+        // Two connections to the same database: the first dispatch holds its
+        // own connection while the stub blocks it inside the HTTP call.
+        let open = |path: &std::path::Path| {
+            let conn = Connection::open(path).unwrap();
+            conn.pragma_update(None, "foreign_keys", "ON").unwrap();
+            conn
+        };
+        let conn_a = open(&db_path);
+        let conn_b = open(&db_path);
+
+        // The stub blocks the first request until the test releases it, so
+        // the second activation lands while the first is still in flight.
+        let (release_tx, release_rx) = std::sync::mpsc::channel::<()>();
+        let release_rx = Mutex::new(Some(release_rx));
+        let stub = Stub::start_with_hook(
+            vec![status_response(200, CREATED), status_response(200, PROMPTED)],
+            Arc::new(move |_count: usize| {
+                let mut slot = release_rx.lock().unwrap();
+                if let Some(receiver) = slot.as_mut() {
+                    let _ = receiver.recv();
+                    *slot = None;
+                }
+            }),
+        );
+        let temp =
+            TempRegistration::new("dispatch-double", &registration_json(&stub.url, "pw"));
+        let registry: Arc<InFlight> = Arc::new(Mutex::new(HashSet::new()));
+
+        let (result_tx, result_rx) = std::sync::mpsc::channel();
+        let handle = {
+            let registration_path = temp.path.clone();
+            let registry = Arc::clone(&registry);
+            std::thread::spawn(move || {
+                let result = dispatch(
+                    &conn_a,
+                    &registration_path,
+                    task_id,
+                    "double",
+                    &registry,
+                );
+                result_tx.send(result).unwrap();
+            })
+        };
+        // Wait until the first dispatch holds the single-flight slot: it is
+        // taken before the first HTTP call, so the stub is about to block.
+        let deadline = std::time::Instant::now() + std::time::Duration::from_secs(10);
+        while !registry.lock().unwrap().contains(&task_id) {
+            assert!(
+                std::time::Instant::now() < deadline,
+                "the first dispatch never took the slot"
+            );
+            std::thread::sleep(std::time::Duration::from_millis(10));
+        }
+
+        // The second activation is rejected, never queued into a prompt.
+        let error =
+            dispatch(&conn_b, &temp.path, task_id, "double", &registry).unwrap_err();
+        assert!(
+            error.contains("already in progress"),
+            "unexpected error: {error}"
+        );
+
+        // Release the stub; the first dispatch completes and frees the slot.
+        release_tx.send(()).unwrap();
+        handle.join().unwrap();
+        let result = result_rx.recv().unwrap();
+        result.unwrap();
+
+        // Exactly one prompt for the dispatch: one create, one prompt.
+        let requests = stub.requests();
+        assert_eq!(requests.len(), 2);
+        assert_eq!(
+            requests
+                .iter()
+                .filter(|request| request.path.ends_with("/prompt"))
+                .count(),
+            1
+        );
+        assert!(!registry.lock().unwrap().contains(&task_id));
+        stub.stop();
+    }
+
+    #[test]
+    fn interrupt_sends_the_interrupt_for_the_mapped_session() {
+        let conn = seeded_db("dispatch-interrupt");
+        let task_id = lone_task(&conn, "dispatch-interrupt-task");
+        write_mapping(&conn, task_id, "ses_run", "C:\\work").unwrap();
+        let stub = Stub::start(vec![status_response(200, INTERRUPTED)]);
+        let temp =
+            TempRegistration::new("dispatch-interrupt", &registration_json(&stub.url, "pw"));
+
+        interrupt(&conn, &temp.path, task_id).unwrap();
+
+        let requests = stub.requests();
+        assert_eq!(requests.len(), 1);
+        assert_eq!(requests[0].method, "POST");
+        assert_eq!(requests[0].path, "/api/session/ses_run/interrupt");
+        stub.stop();
+    }
+
+    #[test]
+    fn interrupt_without_a_session_reports_instead_of_calling() {
+        let conn = seeded_db("dispatch-interrupt-missing");
+        let stub = Stub::start(vec![]);
+        let temp = TempRegistration::new(
+            "dispatch-interrupt-missing",
+            &registration_json(&stub.url, "pw"),
+        );
+
+        let error = interrupt(&conn, &temp.path, 7).unwrap_err();
+        assert!(error.contains("no OpenCode session"), "unexpected error: {error}");
+        assert_eq!(stub.request_count(), 0);
+        stub.stop();
+    }
+
+    #[test]
+    fn reply_once_sends_the_decision_for_the_mapped_request() {
+        let conn = seeded_db("dispatch-reply-once");
+        let task_id = lone_task(&conn, "dispatch-reply-once-task");
+        write_mapping(&conn, task_id, "ses_run", "C:\\work").unwrap();
+        let stub = Stub::start(vec![status_response(204, "")]);
+        let temp =
+            TempRegistration::new("dispatch-reply-once", &registration_json(&stub.url, "pw"));
+
+        reply_permission(&conn, &temp.path, task_id, "pr_1", true).unwrap();
+
+        let requests = stub.requests();
+        assert_eq!(requests.len(), 1);
+        assert_eq!(requests[0].method, "POST");
+        assert_eq!(requests[0].path, "/api/session/ses_run/permission/pr_1/reply");
+        let body: Value = serde_json::from_slice(&requests[0].body).unwrap();
+        assert_eq!(body, json!({ "decision": "once" }));
+        stub.stop();
+    }
+
+    #[test]
+    fn reply_reject_sends_the_reject_decision() {
+        let conn = seeded_db("dispatch-reply-reject");
+        let task_id = lone_task(&conn, "dispatch-reply-reject-task");
+        write_mapping(&conn, task_id, "ses_run", "C:\\work").unwrap();
+        let stub = Stub::start(vec![status_response(204, "")]);
+        let temp =
+            TempRegistration::new("dispatch-reply-reject", &registration_json(&stub.url, "pw"));
+
+        reply_permission(&conn, &temp.path, task_id, "pr_1", false).unwrap();
+
+        let requests = stub.requests();
+        assert_eq!(requests.len(), 1);
+        let body: Value = serde_json::from_slice(&requests[0].body).unwrap();
+        assert_eq!(body, json!({ "decision": "reject" }));
+        stub.stop();
+    }
+
+    #[test]
+    fn a_reply_to_an_already_resolved_request_is_stale_not_an_error() {
+        let conn = seeded_db("dispatch-reply-stale");
+        let task_id = lone_task(&conn, "dispatch-reply-stale-task");
+        write_mapping(&conn, task_id, "ses_run", "C:\\work").unwrap();
+        let stub = Stub::start(vec![status_response(
+            404,
+            r#"{"_tag":"PermissionNotFoundError"}"#,
+        )]);
+        let temp =
+            TempRegistration::new("dispatch-reply-stale", &registration_json(&stub.url, "pw"));
+
+        // The request was answered in another client: an ordinary outcome,
+        // the approval view closes, no error travels.
+        reply_permission(&conn, &temp.path, task_id, "pr_gone", true).unwrap();
+        stub.stop();
+    }
+
+    #[test]
+    fn a_foreign_404_on_a_reply_stays_an_error() {
+        let conn = seeded_db("dispatch-reply-foreign-404");
+        let task_id = lone_task(&conn, "dispatch-reply-foreign-404-task");
+        write_mapping(&conn, task_id, "ses_run", "C:\\work").unwrap();
+        let stub = Stub::start(vec![status_response(404, r#"{"_tag":"SessionNotFoundError"}"#)]);
+        let temp = TempRegistration::new(
+            "dispatch-reply-foreign-404",
+            &registration_json(&stub.url, "pw"),
+        );
+
+        let error = reply_permission(&conn, &temp.path, task_id, "pr_1", true).unwrap_err();
+        assert!(error.contains("HTTP 404"), "unexpected error: {error}");
+        stub.stop();
+    }
+
+    #[test]
+    fn reply_without_a_session_reports_instead_of_calling() {
+        let conn = seeded_db("dispatch-reply-missing");
+        let stub = Stub::start(vec![]);
+        let temp = TempRegistration::new(
+            "dispatch-reply-missing",
+            &registration_json(&stub.url, "pw"),
+        );
+
+        let error = reply_permission(&conn, &temp.path, 7, "pr_1", true).unwrap_err();
+        assert!(error.contains("no OpenCode session"), "unexpected error: {error}");
+        assert_eq!(stub.request_count(), 0);
+        stub.stop();
+    }
+
+    #[test]
+    fn agent_statuses_resolves_outcomes_and_pending_permissions() {
+        let conn = seeded_db("dispatch-statuses");
+        let task_id = lone_task(&conn, "dispatch-statuses-task");
+        write_mapping(&conn, task_id, "ses_run", "C:\\work").unwrap();
+        let stub = Stub::start(vec![
+            status_response(
+                200,
+                r#"{"data":{"id":"ses_run","outcome":"succeeded"}}"#,
+            ),
+            status_response(
+                200,
+                r#"{"data":[{"id":"perm_x","sessionID":"ses_run","action":"bash","resources":["git push"],"message":"Push?"}]}"#,
+            ),
+        ]);
+        let temp =
+            TempRegistration::new("dispatch-statuses", &registration_json(&stub.url, "pw"));
+
+        let statuses = agent_statuses(&conn, &temp.path).unwrap();
+
+        assert_eq!(statuses.len(), 1);
+        assert_eq!(statuses[0].task_id, task_id);
+        assert_eq!(statuses[0].session_id, "ses_run");
+        assert_eq!(statuses[0].outcome.as_deref(), Some("succeeded"));
+        assert_eq!(statuses[0].permissions.len(), 1);
+        assert_eq!(statuses[0].permissions[0].id, "perm_x");
+        assert_eq!(statuses[0].permissions[0].action, "bash");
+        assert_eq!(statuses[0].error, None);
+        stub.stop();
+    }
+
+    #[test]
+    fn agent_statuses_reports_service_failures_per_row() {
+        let conn = seeded_db("dispatch-statuses-error");
+        let task_id = lone_task(&conn, "dispatch-statuses-error-task");
+        write_mapping(&conn, task_id, "ses_gone", "C:\\work").unwrap();
+        // The session is gone from the service: the row keeps its identity
+        // and carries the error, no outcome, no permissions.
+        let stub = Stub::start(vec![status_response(
+            404,
+            r#"{"_tag":"SessionNotFoundError","id":"ses_gone","message":"gone"}"#,
+        )]);
+        let temp = TempRegistration::new(
+            "dispatch-statuses-error",
+            &registration_json(&stub.url, "pw"),
+        );
+
+        let statuses = agent_statuses(&conn, &temp.path).unwrap();
+
+        assert_eq!(statuses.len(), 1);
+        assert_eq!(statuses[0].outcome, None);
+        assert!(statuses[0].permissions.is_empty());
+        let error = statuses[0].error.as_deref().unwrap();
+        assert!(error.contains("HTTP 404"), "unexpected error: {error}");
+        stub.stop();
+    }
+
+    #[test]
+    fn agent_statuses_without_a_registration_names_the_fix() {
+        let conn = seeded_db("dispatch-statuses-noreg");
+        let task_id = lone_task(&conn, "dispatch-statuses-noreg-task");
+        write_mapping(&conn, task_id, "ses_run", "C:\\work").unwrap();
+        let dir = crate::db::temp_dir("dispatch-statuses-noreg-dir");
+        let missing = dir.join("service.json");
+
+        let statuses = agent_statuses(&conn, &missing).unwrap();
+
+        assert_eq!(statuses.len(), 1);
+        let error = statuses[0].error.as_deref().unwrap();
+        assert!(
+            error.contains("start OpenCode"),
+            "the error must name the fix: {error}"
+        );
+    }
+
+    #[test]
+    fn before_task_delete_interrupts_the_mapped_run() {
+        let conn = seeded_db("dispatch-before-task-delete");
+        let workdir = real_dir("dispatch-before-task-delete-dir");
+        let task_id = task_in_project_with(&conn, &workdir);
+        write_mapping(&conn, task_id, "ses_run", &workdir).unwrap();
+        let stub = Stub::start(vec![status_response(200, INTERRUPTED)]);
+        let temp = TempRegistration::new(
+            "dispatch-before-task-delete",
+            &registration_json(&stub.url, "pw"),
+        );
+
+        before_task_delete(&conn, &temp.path, task_id);
+
+        let requests = stub.requests();
+        assert_eq!(requests.len(), 1);
+        assert_eq!(requests[0].path, "/api/session/ses_run/interrupt");
+        // The delete itself still cascades the mapping away.
+        crate::tasks::delete_task(&conn, task_id).unwrap();
+        assert!(read_mapping(&conn, task_id).unwrap().is_none());
+        stub.stop();
+    }
+
+    #[test]
+    fn before_project_delete_interrupts_every_mapped_run_of_the_project() {
+        let conn = seeded_db("dispatch-before-project-delete");
+        let workdir = real_dir("dispatch-before-project-delete-dir");
+        let project = crate::projects::add_project(&conn, "Garden").unwrap();
+        let first =
+            crate::tasks::add_task(&conn, project.id, "todo", "First", "First desc").unwrap().id;
+        let second =
+            crate::tasks::add_task(&conn, project.id, "todo", "Second", "Second desc").unwrap().id;
+        let other = crate::projects::add_project(&conn, "Depot").unwrap();
+        let outsider =
+            crate::tasks::add_task(&conn, other.id, "todo", "Outsider", "Outsider desc").unwrap().id;
+        write_mapping(&conn, first, "ses_a", &workdir).unwrap();
+        write_mapping(&conn, second, "ses_b", &workdir).unwrap();
+        write_mapping(&conn, outsider, "ses_c", &workdir).unwrap();
+        let stub = Stub::start(vec![
+            status_response(200, INTERRUPTED),
+            status_response(200, INTERRUPTED),
+        ]);
+        let temp = TempRegistration::new(
+            "dispatch-before-project-delete",
+            &registration_json(&stub.url, "pw"),
+        );
+
+        before_project_delete(&conn, &temp.path, project.id);
+
+        // Only the project's two runs are interrupted; the other project's
+        // session is untouched.
+        let requests = stub.requests();
+        let paths: Vec<&str> = requests.iter().map(|r| r.path.as_str()).collect();
+        assert_eq!(paths.len(), 2);
+        assert!(paths.contains(&"/api/session/ses_a/interrupt"));
+        assert!(paths.contains(&"/api/session/ses_b/interrupt"));
+        assert!(!paths.contains(&"/api/session/ses_c/interrupt"));
+        stub.stop();
+    }
+
+    #[test]
+    fn a_failed_interrupt_never_blocks_the_delete() {
+        let conn = seeded_db("dispatch-interrupt-fails");
+        let workdir = real_dir("dispatch-interrupt-fails-dir");
+        let task_id = task_in_project_with(&conn, &workdir);
+        write_mapping(&conn, task_id, "ses_run", &workdir).unwrap();
+        // The service is away: the interrupt fails, the hook reports and
+        // returns; the delete proceeds.
+        let port = {
+            let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+            listener.local_addr().unwrap().port()
+        };
+        let temp = TempRegistration::new(
+            "dispatch-interrupt-fails",
+            &format!(
+                r#"{{"id":"x","version":"2.5.0","url":"http://127.0.0.1:{port}","pid":1,"password":"pw"}}"#
+            ),
+        );
+
+        before_task_delete(&conn, &temp.path, task_id);
+
+        crate::tasks::delete_task(&conn, task_id).unwrap();
+        assert!(read_mapping(&conn, task_id).unwrap().is_none());
+    }
+
+    // ---- the event pipeline ----
+
+    /// A stub serving one fake OpenCode service: `/api/event` answers with
+    /// the queued SSE batches — one batch per connection, closed after — and
+    /// every other path answers from the queued REST script, so one service
+    /// drives the stream and the resync together.
+    struct MixedStub {
+        url: String,
+        requests: Arc<Mutex<Vec<RecordedRequest>>>,
+        stop: Arc<AtomicBool>,
+    }
+
+    impl MixedStub {
+        fn start(sse_batches: Vec<Vec<String>>, rest: Vec<Vec<u8>>) -> Self {
+            let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+            let url = format!("http://{}", listener.local_addr().unwrap());
+            let sse = Arc::new(Mutex::new(sse_batches));
+            let rest = Arc::new(Mutex::new(rest));
+            let requests = Arc::new(Mutex::new(Vec::new()));
+            let stop = Arc::new(AtomicBool::new(false));
+            let (sse2, rest2, requests2, stop2) = (
+                sse.clone(),
+                rest.clone(),
+                requests.clone(),
+                stop.clone(),
+            );
+            std::thread::spawn(move || {
+                for stream in listener.incoming() {
+                    if stop2.load(Ordering::SeqCst) {
+                        break;
+                    }
+                    let Ok(mut stream) = stream else { break };
+                    let request = read_request(&mut stream);
+                    requests2.lock().unwrap().push(request.clone());
+                    if request.path == "/api/event" {
+                        let _ = stream.write_all(
+                            b"HTTP/1.1 200 OK\r\ncontent-type: text/event-stream\r\n\r\n",
+                        );
+                        // One queued batch per connection; when the batches
+                        // run out the connection closes at once.
+                        let batch = {
+                            let mut queue = sse2.lock().unwrap();
+                            if queue.is_empty() {
+                                None
+                            } else {
+                                Some(queue.remove(0))
+                            }
+                        };
+                        if let Some(batch) = batch {
+                            for payload in batch {
+                                let _ =
+                                    stream.write_all(format!("data: {payload}\n\n").as_bytes());
+                            }
+                            let _ = stream.flush();
+                        }
+                    } else {
+                        let response = {
+                            let mut queue = rest2.lock().unwrap();
+                            if queue.is_empty() {
+                                status_response(500, "")
+                            } else {
+                                queue.remove(0)
+                            }
+                        };
+                        let _ = stream.write_all(&response);
+                        let _ = stream.flush();
+                    }
+                }
+            });
+            Self {
+                url,
+                requests,
+                stop,
+            }
+        }
+
+        fn requests(&self) -> Vec<RecordedRequest> {
+            self.requests.lock().unwrap().clone()
+        }
+
+        fn stop(self) {
+            self.stop.store(true, Ordering::SeqCst);
+            if let Ok(addr) = self
+                .url
+                .strip_prefix("http://")
+                .unwrap()
+                .parse::<SocketAddr>()
+            {
+                let _ = TcpStream::connect(addr);
+            }
+        }
+    }
+
+    /// The test sink: records every payload instead of emitting it.
+    #[derive(Default)]
+    struct RecorderSink(Arc<Mutex<Vec<Value>>>);
+
+    impl EventSink for RecorderSink {
+        fn emit(&self, payload: Value) {
+            self.0.lock().unwrap().push(payload);
+        }
+    }
+
+    /// Collects stream messages until `count` arrived or the deadline passed.
+    fn collect_stream_messages(
+        receiver: &std::sync::mpsc::Receiver<StreamMessage>,
+        count: usize,
+    ) -> Vec<StreamMessage> {
+        let deadline = std::time::Instant::now() + std::time::Duration::from_secs(10);
+        let mut messages = Vec::new();
+        while messages.len() < count && std::time::Instant::now() < deadline {
+            match receiver.recv_timeout(std::time::Duration::from_millis(100)) {
+                Ok(message) => messages.push(message),
+                Err(RecvTimeoutError::Disconnected) => break,
+                Err(RecvTimeoutError::Timeout) => {}
+            }
+        }
+        messages
+    }
+
+    #[test]
+    fn a_dropped_connection_is_followed_by_a_resync_that_recovers_the_pending_approval() {
+        let conn = seeded_db("events-resync");
+        let task_id = lone_task(&conn, "events-resync-task");
+        write_mapping(&conn, task_id, "ses_x", "C:\\work").unwrap();
+        // One stream batch: the mapped session's frame plus a frame of a
+        // session no card maps to. The REST script answers the resync with
+        // the approval that was raised while the stream was down.
+        let started =
+            r#"{"id":"evt_1","type":"session.execution.started","data":{"sessionID":"ses_x"}}"#;
+        let foreign =
+            r#"{"id":"evt_2","type":"session.execution.succeeded","data":{"sessionID":"ses_other"}}"#;
+        let stub = MixedStub::start(
+            vec![vec![started.to_string(), foreign.to_string()]],
+            vec![
+                status_response(200, r#"{"data":{"id":"ses_x"}}"#),
+                status_response(
+                    200,
+                    r#"{"data":[{"id":"perm_1","sessionID":"ses_x","action":"bash","resources":["git push"],"message":"Push branch?"}]}"#,
+                ),
+            ],
+        );
+        let temp =
+            TempRegistration::new("events-resync", &registration_json(&stub.url, "pw"));
+        let recorder = RecorderSink::default();
+        let (sender, receiver) = std::sync::mpsc::channel();
+        let handle = EventHandle::spawn(temp.path.clone(), sender);
+
+        // The stream delivers the mapped frame and the foreign frame, then
+        // drops: the consumer sees Event, Event, Gap.
+        let messages = collect_stream_messages(&receiver, 3);
+        assert_eq!(messages.len(), 3, "the stream never delivered");
+        let mut events = 0;
+        for message in &messages {
+            match message {
+                StreamMessage::Event(frame) => {
+                    events += 1;
+                    forward_event(&recorder, &conn, frame);
+                }
+                StreamMessage::Gap => resync_statuses(&recorder, &conn, &temp.path),
+            }
+        }
+        assert_eq!(events, 2);
+
+        // The sink carries the mapped frame — and only it — plus the resync
+        // status that recovered the pending approval.
+        let payloads = recorder.0.lock().unwrap();
+        assert_eq!(payloads.len(), 2, "unexpected payloads: {payloads:?}");
+        assert_eq!(
+            payloads[0],
+            json!({
+                "kind": "event",
+                "taskId": task_id,
+                "event": "session.execution.started",
+                "data": { "sessionID": "ses_x" },
+            })
+        );
+        assert_eq!(payloads[1]["kind"], json!("status"));
+        assert_eq!(payloads[1]["status"]["taskId"], json!(task_id));
+        assert_eq!(payloads[1]["status"]["sessionId"], json!("ses_x"));
+        assert_eq!(payloads[1]["status"]["outcome"], json!(null));
+        // The approval raised while the stream was down: recovered by the
+        // resync, waiting on the card.
+        assert_eq!(payloads[1]["status"]["permissions"], json!([
+            {
+                "id": "perm_1",
+                "action": "bash",
+                "resources": ["git push"],
+                "message": "Push branch?",
+            }
+        ]));
+        assert_eq!(payloads[1]["status"]["error"], json!(null));
+        // The resync went through the REST contract: the session state and
+        // its pending approvals.
+        let requests = stub.requests();
+        let paths: Vec<&str> = requests.iter().map(|r| r.path.as_str()).collect();
+        assert!(paths.contains(&"/api/session/ses_x"));
+        assert!(paths.contains(&"/api/session/ses_x/permission"));
+        handle.stop();
+        stub.stop();
+    }
+
+    #[test]
+    fn the_startup_push_emits_every_mapped_status() {
+        let conn = seeded_db("events-startup");
+        let task_id = lone_task(&conn, "events-startup-task");
+        write_mapping(&conn, task_id, "ses_x", "C:\\work").unwrap();
+        let stub = Stub::start(vec![
+            status_response(200, r#"{"data":{"id":"ses_x","outcome":"succeeded"}}"#),
+            status_response(200, r#"{"data":[]}"#),
+        ]);
+        let temp =
+            TempRegistration::new("events-startup", &registration_json(&stub.url, "pw"));
+        let recorder = RecorderSink::default();
+
+        resync_statuses(&recorder, &conn, &temp.path);
+
+        let payloads = recorder.0.lock().unwrap();
+        assert_eq!(payloads.len(), 1);
+        assert_eq!(payloads[0]["kind"], json!("status"));
+        assert_eq!(payloads[0]["status"]["taskId"], json!(task_id));
+        assert_eq!(payloads[0]["status"]["outcome"], json!("succeeded"));
+        assert_eq!(payloads[0]["status"]["permissions"], json!([]));
+        stub.stop();
+    }
+
+    #[test]
+    fn events_of_unmapped_sessions_never_reach_the_frontend() {
+        let conn = seeded_db("events-filter");
+        let task_id = lone_task(&conn, "events-filter-task");
+        write_mapping(&conn, task_id, "ses_x", "C:\\work").unwrap();
+        let recorder = RecorderSink::default();
+
+        // A frame of a session no card maps to, and a frame without a
+        // session at all: both dropped.
+        let foreign = EventFrame::parse(
+            r#"{"id":"evt_1","type":"session.execution.succeeded","data":{"sessionID":"ses_other"}}"#,
+        )
+        .unwrap();
+        forward_event(&recorder, &conn, &foreign);
+        let anonymous =
+            EventFrame::parse(r#"{"id":"evt_2","type":"global.disposed"}"#).unwrap();
+        forward_event(&recorder, &conn, &anonymous);
+        assert!(recorder.0.lock().unwrap().is_empty());
+
+        // The mapped session's frame gets through, tagged with its task.
+        let mapped = EventFrame::parse(
+            r#"{"id":"evt_3","type":"permission.asked","data":{"id":"pr_1","sessionID":"ses_x","permission":"bash"}}"#,
+        )
+        .unwrap();
+        forward_event(&recorder, &conn, &mapped);
+        let payloads = recorder.0.lock().unwrap();
+        assert_eq!(payloads.len(), 1);
+        assert_eq!(payloads[0]["kind"], json!("event"));
+        assert_eq!(payloads[0]["taskId"], json!(task_id));
+        assert_eq!(payloads[0]["event"], json!("permission.asked"));
+    }
+}

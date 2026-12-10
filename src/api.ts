@@ -2,6 +2,8 @@ import { invoke } from "@tauri-apps/api/core";
 import { listen } from "@tauri-apps/api/event";
 import { downscaleImage, pickImageFile } from "./image";
 import type {
+  AgentEventPayload,
+  AgentStatusDto,
   BoardDto,
   DatabaseInfoDto,
   McpChangedEvent,
@@ -20,12 +22,23 @@ export const SETTINGS_KEYS = {
   clampEnabled: "board.clamp.enabled",
   clampLines: "board.clamp.lines",
   agentPrompt: "board.agent.prompt",
+  agentDispatchPrompt: "board.agent.dispatch.prompt",
 } as const;
 
 // Built-in fallback for the agent prompt template: used whenever the stored
 // value is missing or empty, so a fresh database still copies a useful command.
 export const DEFAULT_AGENT_PROMPT =
   "Execute the task with task_id: [task_id] from JustPlan, project [project_name]";
+
+// Built-in fallback for the dispatch prompt template: the task fields plus the
+// write-back instruction. The agent reads the board with `task_list` and moves
+// the task with `task_move`; no specific status key or column count is named,
+// so the default stays valid on every board.
+export const DEFAULT_AGENT_DISPATCH_PROMPT =
+  "Execute the task with task_id: [task_id] from JustPlan, project [project_name]. " +
+  "Title: [title]. Description: [description]. Current status: [status]. " +
+  "When the work is done, write the outcome back to JustPlan: read the board with task_list, " +
+  "then move the task to the status matching its result with task_move.";
 
 // Browser test harness: without the Tauri IPC the command layer is served by
 // the in-memory mock (src/mockApi.ts). Under Tauri - dev or release - the mock
@@ -46,10 +59,16 @@ export const api = {
     hasTauriIpc
       ? invoke<ProjectDto>("add_project", { name })
       : (mock(m => m.addProject(name)) as Promise<ProjectDto>),
-  updateProject: (id: number, name: string, colorIndex: number, iconImage: string | null) =>
+  updateProject: (
+    id: number,
+    name: string,
+    colorIndex: number,
+    iconImage: string | null,
+    workdir: string | null = null,
+  ) =>
     hasTauriIpc
-      ? invoke<ProjectDto>("update_project", { id, name, colorIndex, iconImage })
-      : (mock(m => m.updateProject(id, name, colorIndex, iconImage)) as Promise<ProjectDto>),
+      ? invoke<ProjectDto>("update_project", { id, name, colorIndex, iconImage, workdir })
+      : (mock(m => m.updateProject(id, name, colorIndex, iconImage, workdir)) as Promise<ProjectDto>),
   readProjectImage: (path: string) =>
     hasTauriIpc
       ? invoke<string>("read_project_image", { path })
@@ -77,6 +96,16 @@ export const api = {
     hasTauriIpc
       ? invoke<void>("delete_project", { id })
       : (mock(m => m.deleteProject(id)) as Promise<void>),
+  // Native folder picker under Tauri: returns the chosen directory or null
+  // when the user cancels; the harness prompts for a simulated path instead.
+  pickDirectory: async (): Promise<string | null> => {
+    if (!hasTauriIpc) {
+      return (await mock(m => m.pickDirectory())) as string | null;
+    }
+    const { open } = await import("@tauri-apps/plugin-dialog");
+    const selected = await open({ directory: true, multiple: false });
+    return typeof selected === "string" ? selected : null;
+  },
   addTask: (projectId: number, status: string, title: string, description: string) =>
     hasTauriIpc
       ? invoke<TaskDto>("add_task", { projectId, status, title, description })
@@ -159,21 +188,64 @@ export const api = {
     });
     return typeof selected === "string" ? selected : null;
   },
+  // The agent commands: dispatch renders nothing here — the caller renders
+  // the prompt and sends the text; the backend owns the session lifecycle.
+  agentDispatch: (taskId: number, promptText: string) =>
+    hasTauriIpc
+      ? invoke<void>("agent_dispatch", { taskId, promptText })
+      : (mock(m => m.agentDispatch(taskId, promptText)) as Promise<void>),
+  agentInterrupt: (taskId: number) =>
+    hasTauriIpc
+      ? invoke<void>("agent_interrupt", { taskId })
+      : (mock(m => m.agentInterrupt(taskId)) as Promise<void>),
+  agentStatuses: () =>
+    hasTauriIpc
+      ? invoke<AgentStatusDto[]>("agent_statuses")
+      : (mock(m => m.agentStatuses()) as Promise<AgentStatusDto[]>),
+  // The approval overlay's decision: `allow` maps to `once`/`reject`. A
+  // request already resolved elsewhere resolves silently (stale, not an
+  // error); the status resync tells the card what happened.
+  agentReplyPermission: (taskId: number, requestId: string, allow: boolean) =>
+    hasTauriIpc
+      ? invoke<void>("agent_reply_permission", { taskId, requestId, allow })
+      : mock(m => {
+          m.agentReplyPermission(requestId, allow ? "once" : "reject");
+        }),
 };
 
-// Subscribes to agent-driven changes and returns the unsubscribe function.
-// The browser harness has no agent, so the subscription is inert there.
-export function onMcpChanged(handler: (event: McpChangedEvent) => void): () => void {
-  if (!hasTauriIpc) return () => {};
+// Subscribes to the agent event stream — stream frames of mapped sessions
+// and resolved status pushes — and returns the unsubscribe function. The
+// browser harness serves it from the fake OpenCode service.
+export function onAgentEvent(handler: (payload: AgentEventPayload) => void): () => void {
   let cancelled = false;
   let unlisten: (() => void) | undefined;
-  void listen<McpChangedEvent>("mcp:changed", (event) => handler(event.payload)).then(
-    (fn) => {
-      // The subscription may resolve after an immediate unmount.
-      if (cancelled) fn();
-      else unlisten = fn;
-    },
-  );
+  const subscribe: Promise<() => void> = hasTauriIpc
+    ? listen<AgentEventPayload>("agent-event", (event) => handler(event.payload))
+    : (mock(m => m.onAgentEvent(handler)) as Promise<() => void>);
+  void subscribe.then((fn) => {
+    // The subscription may resolve after an immediate unmount.
+    if (cancelled) fn();
+    else unlisten = fn;
+  });
+  return () => {
+    cancelled = true;
+    unlisten?.();
+  };
+}
+
+// Subscribes to agent-driven changes and returns the unsubscribe function.
+// The browser harness serves it from the fake service's scripted write-backs.
+export function onMcpChanged(handler: (event: McpChangedEvent) => void): () => void {
+  let cancelled = false;
+  let unlisten: (() => void) | undefined;
+  const subscribe: Promise<() => void> = hasTauriIpc
+    ? listen<McpChangedEvent>("mcp:changed", (event) => handler(event.payload))
+    : (mock(m => m.onMcpChanged(handler)) as Promise<() => void>);
+  void subscribe.then((fn) => {
+    // The subscription may resolve after an immediate unmount.
+    if (cancelled) fn();
+    else unlisten = fn;
+  });
   return () => {
     cancelled = true;
     unlisten?.();

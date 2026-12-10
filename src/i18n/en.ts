@@ -13,6 +13,18 @@ const catalog = {
   "board.menu.create": "Create task",
   "board.menu.delete": "Delete task",
   "board.agent.copy": "Copy agent prompt",
+  "board.agent.dispatch": "Dispatch to OpenCode",
+  "board.agent.interrupt": "Interrupt the run",
+  "agent.status.running": "Running",
+  "agent.status.waiting": "Waiting for approval",
+  "agent.status.succeeded": "Succeeded",
+  "agent.status.failed": "Failed",
+  "agent.status.interrupted": "Interrupted",
+  "agent.approval.title": "Permission request",
+  "agent.approval.action": "Action",
+  "agent.approval.resources": "Resources",
+  "agent.approval.allowOnce": "Allow once",
+  "agent.approval.reject": "Reject",
   "empty.title": "No projects yet",
   "empty.hint": "Add your first project with the “+” button at the top of the rail.",
   "week.collapse": "Collapse week strip",
@@ -39,6 +51,10 @@ const catalog = {
   "detail.delete": "Delete task",
   "projectSettings.title": "Project settings",
   "projectSettings.nameLabel": "Name",
+  "projectSettings.workdirLabel": "Working directory",
+  "projectSettings.workdirChoose": "Choose folder",
+  "projectSettings.workdirHint":
+    "The folder OpenCode runs dispatched tasks in. Leave empty to disable dispatching for this project.",
   "projectSettings.colorLabel": "Color",
   "projectSettings.imageLabel": "Image",
   "projectSettings.imageChoose": "Choose image",
@@ -74,6 +90,9 @@ const catalog = {
   "settings.mcp.promptLabel": "Agent prompt template",
   "settings.mcp.promptHint":
     "Available placeholders: [task_id], [project_id], [title], [description], [status], [project_name].",
+  "settings.mcp.dispatchPromptLabel": "Dispatch prompt template",
+  "settings.mcp.dispatchPromptHint":
+    "Sent to the agent when you dispatch a task from a card. Available placeholders: [task_id], [project_id], [title], [description], [status], [project_name].",
   "settings.mcp.changeFailed": "The change could not be saved. Try again.",
 } as const;
 

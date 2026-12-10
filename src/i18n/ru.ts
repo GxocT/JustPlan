@@ -16,6 +16,18 @@ export const ru: Catalog = {
   "board.menu.create": "Создать задачу",
   "board.menu.delete": "Удалить задачу",
   "board.agent.copy": "Скопировать промпт для агента",
+  "board.agent.dispatch": "Запустить в OpenCode",
+  "board.agent.interrupt": "Прервать выполнение",
+  "agent.status.running": "Выполняется",
+  "agent.status.waiting": "Ожидает решения",
+  "agent.status.succeeded": "Успешно завершено",
+  "agent.status.failed": "Завершено с ошибкой",
+  "agent.status.interrupted": "Прервано",
+  "agent.approval.title": "Запрос разрешения",
+  "agent.approval.action": "Действие",
+  "agent.approval.resources": "Ресурсы",
+  "agent.approval.allowOnce": "Разрешить один раз",
+  "agent.approval.reject": "Отклонить",
   "empty.title": "Пока нет проектов",
   "empty.hint": "Добавьте первый проект кнопкой «+» в верхней части панели.",
   "week.collapse": "Свернуть неделю",
@@ -47,6 +59,10 @@ export const ru: Catalog = {
   "detail.delete": "Удалить задачу",
   "projectSettings.title": "Настройки проекта",
   "projectSettings.nameLabel": "Название",
+  "projectSettings.workdirLabel": "Рабочая папка",
+  "projectSettings.workdirChoose": "Выбрать папку",
+  "projectSettings.workdirHint":
+    "Папка, в которой OpenCode выполняет запущенные задачи. Оставьте пустым, чтобы отключить запуск задач для этого проекта.",
   "projectSettings.colorLabel": "Цвет",
   "projectSettings.imageLabel": "Изображение",
   "projectSettings.imageChoose": "Выбрать изображение",
@@ -82,5 +98,8 @@ export const ru: Catalog = {
   "settings.mcp.promptLabel": "Шаблон промпта для агента",
   "settings.mcp.promptHint":
     "Доступные плейсхолдеры: [task_id], [project_id], [title], [description], [status], [project_name].",
+  "settings.mcp.dispatchPromptLabel": "Шаблон промпта для запуска задачи",
+  "settings.mcp.dispatchPromptHint":
+    "Отправляется агенту при запуске задачи с карточки. Доступные плейсхолдеры: [task_id], [project_id], [title], [description], [status], [project_name].",
   "settings.mcp.changeFailed": "Не удалось сохранить изменение. Попробуйте снова.",
 };

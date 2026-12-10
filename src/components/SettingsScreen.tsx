@@ -19,6 +19,8 @@ interface SettingsScreenProps {
   onClampChange(enabled: boolean, lines: number): void;
   agentPrompt: string;
   onAgentPromptChange(value: string): void;
+  agentDispatchPrompt: string;
+  onAgentDispatchPromptChange(value: string): void;
 }
 
 // Application settings replaces the dashboard in the main area; the rail stays
@@ -33,6 +35,8 @@ export function SettingsScreen({
   onClampChange,
   agentPrompt,
   onAgentPromptChange,
+  agentDispatchPrompt,
+  onAgentDispatchPromptChange,
 }: SettingsScreenProps) {
   const t = useT();
   const [section, setSection] = useState<Section>("general");
@@ -383,6 +387,26 @@ export function SettingsScreen({
                 />
                 <p id="agent-prompt-hint" className="mt-1 text-xs text-muted">
                   {t("settings.mcp.promptHint")}
+                </p>
+              </div>
+              <div className="min-w-0">
+                <label
+                  htmlFor="agent-dispatch-prompt"
+                  className="mb-2 block text-xs font-medium text-muted"
+                >
+                  {t("settings.mcp.dispatchPromptLabel")}
+                </label>
+                {/* The dispatch template persists immediately like the copy
+                    template; the card's dispatch button renders from it. */}
+                <textarea
+                  id="agent-dispatch-prompt"
+                  value={agentDispatchPrompt}
+                  aria-describedby="agent-dispatch-prompt-hint"
+                  onChange={(e) => onAgentDispatchPromptChange(e.target.value)}
+                  className="w-full resize-y rounded-lg border border-line bg-input px-3 py-2 text-sm text-ink"
+                />
+                <p id="agent-dispatch-prompt-hint" className="mt-1 text-xs text-muted">
+                  {t("settings.mcp.dispatchPromptHint")}
                 </p>
               </div>
             </div>

@@ -10,7 +10,7 @@ mod tests {
         crate::db::migrate(&conn).unwrap();
 
         let version = current_version(&conn).unwrap();
-        assert_eq!(version, 3);
+        assert_eq!(version, 4);
 
         let names: Vec<String> = conn
             .prepare("SELECT name FROM sqlite_master WHERE type='table' ORDER BY name")
@@ -22,6 +22,7 @@ mod tests {
         assert_eq!(
             names,
             vec![
+                "agent_runs",
                 "projects",
                 "schema_version",
                 "settings",
@@ -38,6 +39,7 @@ mod tests {
             .collect::<Result<Vec<_>, _>>()
             .unwrap();
         assert!(columns.contains(&"icon_image".to_string()));
+        assert!(columns.contains(&"workdir".to_string()));
         assert!(dir.join("planner.db").exists());
     }
 
@@ -53,7 +55,7 @@ mod tests {
 
         migrate(&conn).unwrap();
 
-        assert_eq!(current_version(&conn).unwrap(), 3);
+        assert_eq!(current_version(&conn).unwrap(), 4);
         let columns: Vec<String> = conn
             .prepare("SELECT name FROM pragma_table_info('projects') ORDER BY cid")
             .unwrap()
@@ -70,6 +72,6 @@ mod tests {
         let conn = Connection::open(dir.join("planner.db")).unwrap();
         migrate(&conn).unwrap();
         migrate(&conn).unwrap();
-        assert_eq!(current_version(&conn).unwrap(), 3);
+        assert_eq!(current_version(&conn).unwrap(), 4);
     }
 }

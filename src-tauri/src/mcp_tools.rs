@@ -472,6 +472,7 @@ fn project_update(
         name.unwrap_or(&current.name),
         color_index.unwrap_or(current.color_index),
         current.icon_image.as_deref(),
+        current.workdir.as_deref(),
     )?;
     Ok((
         project_json(&updated),
@@ -490,6 +491,11 @@ fn project_delete(
     // Existence pre-check: the UI delete is intentionally idempotent, the
     // MCP wrapper is not.
     projects::get_project(conn, id)?;
+    // Interrupt the project's active runs before the cascade takes the
+    // tasks and their mappings away; best-effort, like the UI delete.
+    if let Ok(registration) = crate::opencode::service::registration_path() {
+        crate::agent_dispatch::before_project_delete(conn, &registration, id);
+    }
     projects::delete_project(conn, id)?;
     Ok((
         json!({ "deleted": true, "id": id }),
@@ -531,6 +537,7 @@ fn project_set_avatar(
         &current.name,
         current.color_index,
         Some(&data_url),
+        current.workdir.as_deref(),
     )?;
     Ok((
         json!({ "id": id, "has_image": true }),
@@ -633,6 +640,11 @@ fn task_delete(
     // Read first: the pre-check makes a missing id an error, and the row
     // carries the project id the change event needs.
     let task = tasks::get_task(conn, id)?;
+    // Interrupt the task's active run before the delete cascades its
+    // mapping away; best-effort, like the UI delete.
+    if let Ok(registration) = crate::opencode::service::registration_path() {
+        crate::agent_dispatch::before_task_delete(conn, &registration, id);
+    }
     tasks::delete_task(conn, id)?;
     Ok((
         json!({ "deleted": true, "id": id }),

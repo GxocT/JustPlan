@@ -160,19 +160,21 @@ pub fn read_project_image(path: &Path) -> Result<String, String> {
 
 fn project_row(conn: &Connection, id: i64) -> Result<ProjectDto, String> {
     conn.query_row(
-        "SELECT id, name, color_index, icon_image FROM projects WHERE id = ?1",
+        "SELECT id, name, color_index, icon_image, workdir FROM projects WHERE id = ?1",
         params![id],
         |row| {
             let id: i64 = row.get(0)?;
             let name: String = row.get(1)?;
             let color_index: i64 = row.get(2)?;
             let icon_image: Option<String> = row.get(3)?;
+            let workdir: Option<String> = row.get(4)?;
             Ok(ProjectDto {
                 label: chip_label(&name),
                 id,
                 name,
                 color_index,
                 icon_image,
+                workdir,
             })
         },
     )
@@ -196,6 +198,7 @@ pub fn update_project(
     name: &str,
     color_index: i64,
     icon_image: Option<&str>,
+    workdir: Option<&str>,
 ) -> Result<ProjectDto, String> {
     let name = validate_name(name)?;
     if !(0..PALETTE_LEN).contains(&color_index) {
@@ -204,10 +207,14 @@ pub fn update_project(
     if let Some(icon) = icon_image {
         validate_image_data_url(icon)?;
     }
+    // The working directory travels as given: blank counts as unset, and
+    // existence is validated at dispatch time, not here — the editor may
+    // point at a directory that does not exist yet.
+    let workdir = workdir.map(str::trim).filter(|dir| !dir.is_empty());
     let changed = conn
         .execute(
-            "UPDATE projects SET name = ?1, color_index = ?2, icon_image = ?3 WHERE id = ?4",
-            params![name, color_index, icon_image, id],
+            "UPDATE projects SET name = ?1, color_index = ?2, icon_image = ?3, workdir = ?4 WHERE id = ?5",
+            params![name, color_index, icon_image, workdir, id],
         )
         .map_err(|e| e.to_string())?;
     if changed == 0 {
@@ -224,7 +231,7 @@ pub fn get_project(conn: &Connection, id: i64) -> Result<ProjectDto, String> {
 
 pub fn list_projects(conn: &Connection) -> Result<Vec<ProjectDto>, String> {
     let mut stmt = conn
-        .prepare("SELECT id, name, color_index, icon_image FROM projects ORDER BY id")
+        .prepare("SELECT id, name, color_index, icon_image, workdir FROM projects ORDER BY id")
         .map_err(|e| e.to_string())?;
     let rows = stmt
         .query_map([], |row| {
@@ -232,12 +239,14 @@ pub fn list_projects(conn: &Connection) -> Result<Vec<ProjectDto>, String> {
             let name: String = row.get(1)?;
             let color_index: i64 = row.get(2)?;
             let icon_image: Option<String> = row.get(3)?;
+            let workdir: Option<String> = row.get(4)?;
             Ok(ProjectDto {
                 label: chip_label(&name),
                 id,
                 name,
                 color_index,
                 icon_image,
+                workdir,
             })
         })
         .map_err(|e| e.to_string())?;
@@ -280,6 +289,7 @@ mod tests {
             "Home Renovation",
             created.color_index,
             None,
+            None,
         )
         .unwrap();
         assert_eq!(renamed.name, "Home Renovation");
@@ -300,7 +310,7 @@ mod tests {
         for bad in ["", "   ", "A", "👍"] {
             assert!(add_project(&conn, bad).is_err(), "accepted {bad:?}");
             assert!(
-                update_project(&conn, 1, bad, 0, None).is_err(),
+                update_project(&conn, 1, bad, 0, None, None).is_err(),
                 "renamed to {bad:?}"
             );
         }
@@ -334,6 +344,7 @@ mod tests {
             created.id,
             "Home Renovation",
             created.color_index,
+            None,
             None,
         )
         .unwrap();
@@ -401,13 +412,31 @@ mod tests {
         let image = "data:image/png;base64,iVBORw0KGgo=";
 
         for index in [0, 15] {
-            let updated = update_project(&conn, project.id, "Garden", index, Some(image)).unwrap();
+            let updated =
+                update_project(&conn, project.id, "Garden", index, Some(image), None).unwrap();
             assert_eq!(updated.color_index, index);
             assert_eq!(updated.icon_image.as_deref(), Some(image));
         }
 
-        let cleared = update_project(&conn, project.id, "Garden", 0, None).unwrap();
+        let cleared = update_project(&conn, project.id, "Garden", 0, None, None).unwrap();
         assert_eq!(cleared.icon_image, None);
+    }
+
+    #[test]
+    fn update_project_sets_and_clears_the_working_directory() {
+        let conn = seeded_db("projects-workdir");
+        let project = add_project(&conn, "Garden").unwrap();
+        assert_eq!(project.workdir, None);
+
+        let set = update_project(&conn, project.id, "Garden", 0, None, Some("C:\\Projects\\Garden")).unwrap();
+        assert_eq!(set.workdir.as_deref(), Some("C:\\Projects\\Garden"));
+
+        // Blank counts as unset, like an absent value.
+        let blanked = update_project(&conn, project.id, "Garden", 0, None, Some("   ")).unwrap();
+        assert_eq!(blanked.workdir, None);
+
+        let cleared = update_project(&conn, project.id, "Garden", 0, None, None).unwrap();
+        assert_eq!(cleared.workdir, None);
     }
 
     #[test]
@@ -416,7 +445,8 @@ mod tests {
         let project = add_project(&conn, "Garden").unwrap();
 
         for index in [-1, 16] {
-            let error = update_project(&conn, project.id, "Garden", index, None).unwrap_err();
+            let error =
+                update_project(&conn, project.id, "Garden", index, None, None).unwrap_err();
             assert!(error.contains("out of range"), "unexpected error: {error}");
         }
     }
@@ -426,7 +456,7 @@ mod tests {
         let conn = seeded_db("projects-update-invalid-image");
         let project = add_project(&conn, "Garden").unwrap();
         let valid = "data:image/png;base64,iVBORw0KGgo=";
-        update_project(&conn, project.id, "Garden", 3, Some(valid)).unwrap();
+        update_project(&conn, project.id, "Garden", 3, Some(valid), None).unwrap();
 
         let oversized = format!("data:image/png;base64,{}", "A".repeat(700_000));
         let cases = [
@@ -437,7 +467,8 @@ mod tests {
             oversized,
         ];
         for image in cases {
-            let error = update_project(&conn, project.id, "Garden", 3, Some(&image)).unwrap_err();
+            let error =
+                update_project(&conn, project.id, "Garden", 3, Some(&image), None).unwrap_err();
             assert!(!error.is_empty());
             let stored = project_row(&conn, project.id).unwrap();
             assert_eq!(stored.icon_image.as_deref(), Some(valid));

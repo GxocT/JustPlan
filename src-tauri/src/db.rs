@@ -9,7 +9,7 @@ pub const LOG_FILE_NAME: &str = "planner.log";
 
 /// Highest schema version this build understands. Databases above it are
 /// rejected instead of being opened by an older build.
-pub const CURRENT_SCHEMA_VERSION: i64 = 3;
+pub const CURRENT_SCHEMA_VERSION: i64 = 4;
 
 #[derive(Debug)]
 pub struct DbHandle {
@@ -202,6 +202,22 @@ DROP TABLE tasks;
 ALTER TABLE tasks_new RENAME TO tasks;
 ";
 
+/// V3 → V4: the agent dispatch mapping. `agent_runs` links each dispatched
+/// task to its OpenCode session and the directory that session was created
+/// in; the project's working directory becomes the dispatch target.
+/// Additive only — no existing row changes — and inert without the feature.
+/// `tasks.id` survived the V3 rebuild unchanged, so the foreign key still
+/// targets it; deleting a task cascades its mapping away.
+pub(crate) const SCHEMA_V3_TO_V4: &str = "
+CREATE TABLE agent_runs (
+    task_id TEXT PRIMARY KEY REFERENCES tasks(id) ON DELETE CASCADE,
+    session_id TEXT NOT NULL,
+    directory TEXT NOT NULL,
+    created_at INTEGER NOT NULL
+);
+ALTER TABLE projects ADD COLUMN workdir TEXT;
+";
+
 pub(crate) fn current_version(conn: &Connection) -> rusqlite::Result<i64> {
     conn.execute_batch("CREATE TABLE IF NOT EXISTS schema_version (version INTEGER NOT NULL);")?;
     let mut stmt = conn.prepare("SELECT version FROM schema_version")?;
@@ -241,6 +257,13 @@ pub fn migrate(conn: &Connection) -> Result<(), String> {
         tx.execute("INSERT INTO schema_version (version) VALUES (3)", [])
             .map_err(|e| e.to_string())?;
         tx.commit().map_err(|e| e.to_string())?;
+    }
+    if version < 4 {
+        // Additive step: the agent_runs mapping table and the projects
+        // workdir column. Both are inert without the dispatch feature.
+        conn.execute_batch(SCHEMA_V3_TO_V4).map_err(|e| e.to_string())?;
+        conn.execute("INSERT INTO schema_version (version) VALUES (4)", [])
+            .map_err(|e| e.to_string())?;
     }
     Ok(())
 }
@@ -355,6 +378,25 @@ mod tests {
         conn.execute("INSERT INTO schema_version (version) VALUES (1)", [])
             .unwrap();
         conn.execute("INSERT INTO schema_version (version) VALUES (2)", [])
+            .unwrap();
+    }
+
+    /// A database at version 3, exactly what the previous build left: the
+    /// V1 tables, the icon column, the statuses seed and the rebuilt tasks.
+    fn write_v3_database_at(path: &Path) {
+        fs::create_dir_all(path.parent().unwrap()).unwrap();
+        let conn = Connection::open(path).unwrap();
+        conn.execute_batch(SCHEMA_V1).unwrap();
+        conn.execute_batch("CREATE TABLE schema_version (version INTEGER NOT NULL);")
+            .unwrap();
+        conn.execute("INSERT INTO schema_version (version) VALUES (1)", [])
+            .unwrap();
+        conn.execute_batch("ALTER TABLE projects ADD COLUMN icon_image TEXT NULL;")
+            .unwrap();
+        conn.execute("INSERT INTO schema_version (version) VALUES (2)", [])
+            .unwrap();
+        conn.execute_batch(SCHEMA_V2_TO_V3).unwrap();
+        conn.execute("INSERT INTO schema_version (version) VALUES (3)", [])
             .unwrap();
     }
 
@@ -888,5 +930,114 @@ mod tests {
             .query_row("SELECT COUNT(*) FROM tasks", [], |row| row.get(0))
             .unwrap();
         assert_eq!(task_count, 1);
+    }
+
+    #[test]
+    fn v4_migration_upgrades_a_v3_database_in_place() {
+        let root = temp_dir("v4-upgrade");
+        let path = root.join("data").join(DB_FILE_NAME);
+        write_v3_database_at(&path);
+        {
+            let conn = Connection::open(&path).unwrap();
+            seed_v2_board(&conn);
+        }
+
+        let handle = open_existing(&path).unwrap();
+
+        assert_eq!(
+            current_version(&handle.conn).unwrap(),
+            CURRENT_SCHEMA_VERSION
+        );
+        // The tasks survived the upgrade untouched.
+        let tasks: Vec<(i64, String)> = handle
+            .conn
+            .prepare("SELECT id, status FROM tasks ORDER BY id")
+            .unwrap()
+            .query_map([], |row| Ok((row.get(0)?, row.get(1)?)))
+            .unwrap()
+            .collect::<Result<Vec<_>, _>>()
+            .unwrap();
+        assert_eq!(
+            tasks,
+            vec![
+                (10, "backlog".to_string()),
+                (11, "todo".to_string()),
+                (12, "in_progress".to_string()),
+                (13, "done".to_string()),
+            ]
+        );
+        // The projects table gained the working-directory column.
+        let columns: Vec<String> = handle
+            .conn
+            .prepare("SELECT name FROM pragma_table_info('projects') ORDER BY cid")
+            .unwrap()
+            .query_map([], |row| row.get::<_, String>(0))
+            .unwrap()
+            .collect::<Result<Vec<_>, _>>()
+            .unwrap();
+        assert!(columns.contains(&"workdir".to_string()));
+        // The mapping table exists and starts empty.
+        let runs: i64 = handle
+            .conn
+            .query_row("SELECT COUNT(*) FROM agent_runs", [], |row| row.get(0))
+            .unwrap();
+        assert_eq!(runs, 0);
+    }
+
+    #[test]
+    fn deleting_a_task_removes_its_agent_run_mapping() {
+        let root = temp_dir("v4-cascade");
+        let handle = open_database(&root.join("data"), &root.join("appdata")).unwrap();
+        let conn = &handle.conn;
+        conn.execute_batch(
+            "INSERT INTO projects (id, name, color_index, created_at)
+             VALUES (1, 'P', 0, '2026-01-01T00:00:00+00:00');
+             INSERT INTO tasks (id, project_id, title, description, status, position, created_at)
+             VALUES (10, 1, 'T', NULL, 'todo', 0, '2026-01-02T00:00:00+00:00');",
+        )
+        .unwrap();
+        conn.execute(
+            "INSERT INTO agent_runs (task_id, session_id, directory, created_at)
+             VALUES ('10', 'ses_x', 'C:\\work', 1700000000)",
+            [],
+        )
+        .unwrap();
+
+        // The mapping resolves through the foreign key: the TEXT task id
+        // matches the INTEGER tasks row.
+        let joined: i64 = conn
+            .query_row(
+                "SELECT COUNT(*) FROM agent_runs r JOIN tasks t ON r.task_id = t.id",
+                [],
+                |row| row.get(0),
+            )
+            .unwrap();
+        assert_eq!(joined, 1);
+
+        // Deleting the task cascades the mapping away.
+        conn.execute("DELETE FROM tasks WHERE id = 10", []).unwrap();
+        let left: i64 = conn
+            .query_row("SELECT COUNT(*) FROM agent_runs", [], |row| row.get(0))
+            .unwrap();
+        assert_eq!(left, 0);
+    }
+
+    #[test]
+    fn an_agent_run_mapping_requires_an_existing_task() {
+        let root = temp_dir("v4-fk");
+        let handle = open_database(&root.join("data"), &root.join("appdata")).unwrap();
+        let conn = &handle.conn;
+
+        let error = conn
+            .execute(
+                "INSERT INTO agent_runs (task_id, session_id, directory, created_at)
+                 VALUES ('999', 'ses_x', 'C:\\work', 1700000000)",
+                [],
+            )
+            .unwrap_err();
+        assert!(
+            error.to_string().contains("FOREIGN KEY constraint failed"),
+            "unexpected error: {error}"
+        );
     }
 }

@@ -13,48 +13,93 @@ import {
 } from "@dnd-kit/core";
 import { SortableContext, useSortable, verticalListSortingStrategy } from "@dnd-kit/sortable";
 import { CSS } from "@dnd-kit/utilities";
-import { DEFAULT_AGENT_PROMPT } from "../api";
+import { DEFAULT_AGENT_DISPATCH_PROMPT, DEFAULT_AGENT_PROMPT } from "../api";
+import { renderAgentPrompt } from "../agentPrompt";
 import { hasMessageKey, t } from "../i18n";
-import type { BoardColumnDto, BoardDto, TaskDto } from "../types";
+import type {
+  AgentStatusDto,
+  BoardColumnDto,
+  BoardDto,
+  TaskDto,
+} from "../types";
 import { cn } from "../utils";
-import { CheckIcon, PlusIcon, RobotIcon } from "./Icons";
-
-// Known placeholder keys of the agent prompt template; bracketed text outside
-// this set is copied literally.
-const AGENT_PLACEHOLDER = /\[(task_id|project_id|title|description|status|project_name)\]/g;
-
-// Renders the agent command for one task: every known key is replaced with the
-// task's or project's value, a missing description substitutes an empty string,
-// and an empty template falls back to the built-in default. The command is user
-// data, so the interface language never enters it.
-function renderAgentPrompt(
-  template: string,
-  task: TaskDto,
-  projectName: string,
-): string {
-  const values: Record<string, string> = {
-    "[task_id]": String(task.id),
-    "[project_id]": String(task.projectId),
-    "[title]": task.title,
-    "[description]": task.description ?? "",
-    "[status]": task.status,
-    "[project_name]": projectName,
-  };
-  const source = template === "" ? DEFAULT_AGENT_PROMPT : template;
-  return source.replaceAll(AGENT_PLACEHOLDER, (match) => values[match]);
-}
+import { AntennaRobotIcon, CheckIcon, PlusIcon, RobotIcon, StopIcon } from "./Icons";
 
 interface BoardProps {
   board: BoardDto;
   projectName: string;
   agentPrompt: string;
+  agentDispatchPrompt: string;
+  // The resolved agent state of every mapped task, keyed by task id; the
+  // cards read their own entry. Fed by `agent_statuses` on board load and
+  // kept live by the `agent-event` stream.
+  agentStatuses: Record<number, AgentStatusDto>;
+  // Transient dispatch/interrupt failures of the current attempt, keyed by
+  // task id; the service's own answers replace them.
+  agentErrors: Record<number, string>;
   onAddTask(status: string): void;
   onOpenTask(taskId: number): void;
   onMove(taskId: number, targetStatus: string, targetIndex: number): void;
   onMenuDelete(taskId: number): void;
+  onAgentDispatch(taskId: number, promptText: string): void;
+  onAgentInterrupt(taskId: number): void;
   clampEnabled: boolean;
   clampLines: number;
 }
+
+// The busy rule: a running session or pending approvals — dispatch does
+// nothing there (spec). A resolution error is not busy: the next attempt is
+// the retry. The in-flight guard for the request window itself lives in App.
+function agentBusy(status: AgentStatusDto | undefined): boolean {
+  if (!status || status.error !== null) return false;
+  if (status.permissions.length > 0) return true;
+  return status.outcome === null;
+}
+
+// The card's execution display, derived from the resolved status; the
+// transient command error wins while it stands, then the service's answer.
+type AgentViewState =
+  | "running"
+  | "waiting"
+  | "succeeded"
+  | "failed"
+  | "interrupted"
+  | "error";
+
+function agentView(
+  status: AgentStatusDto | undefined,
+  error: string | undefined,
+): { state: AgentViewState; label: string } | null {
+  if (error) return { state: "error", label: error };
+  if (!status) return null;
+  if (status.error !== null) return { state: "error", label: status.error };
+  if (status.permissions.length > 0) {
+    return { state: "waiting", label: t("agent.status.waiting") };
+  }
+  switch (status.outcome) {
+    case "succeeded":
+      return { state: "succeeded", label: t("agent.status.succeeded") };
+    case "failed":
+      return { state: "failed", label: t("agent.status.failed") };
+    case "interrupted":
+      return { state: "interrupted", label: t("agent.status.interrupted") };
+    // No outcome yet: the session runs. An unknown outcome string stays on
+    // the running display rather than inventing a state.
+    default:
+      return { state: "running", label: t("agent.status.running") };
+  }
+}
+
+// The status dot tone per state; the label text stays muted except the two
+// failure states, which read in the danger tone.
+const AGENT_DOT_CLASSES: Record<AgentViewState, string> = {
+  running: "bg-accent",
+  waiting: "bg-warning",
+  succeeded: "bg-success",
+  failed: "bg-danger",
+  interrupted: "bg-muted",
+  error: "bg-danger",
+};
 
 // Pointer-based collisions for cross-column drops: prefer the card under the
 // pointer, otherwise the column; the dragged card itself never wins.
@@ -77,10 +122,15 @@ export function Board({
   board,
   projectName,
   agentPrompt,
+  agentDispatchPrompt,
+  agentStatuses,
+  agentErrors,
   onAddTask,
   onOpenTask,
   onMove,
   onMenuDelete,
+  onAgentDispatch,
+  onAgentInterrupt,
   clampEnabled,
   clampLines,
 }: BoardProps) {
@@ -113,7 +163,7 @@ export function Board({
   useEffect(() => () => window.clearTimeout(copyTimer.current), []);
 
   function copyAgentPrompt(task: TaskDto) {
-    const command = renderAgentPrompt(agentPrompt, task, projectName);
+    const command = renderAgentPrompt(agentPrompt, DEFAULT_AGENT_PROMPT, task, projectName);
     navigator.clipboard.writeText(command).then(
       () => {
         window.clearTimeout(copyTimer.current);
@@ -125,6 +175,20 @@ export function Board({
         console.error("agent prompt copy rejected", error);
       },
     );
+  }
+
+  // The dispatch button's activation: a busy session ignores it (spec), and
+  // the in-flight guard for the request window itself lives in App. The
+  // prompt renders from the dispatch template by the same rule as the copy.
+  function dispatchAgent(task: TaskDto) {
+    if (agentBusy(agentStatuses[task.id])) return;
+    const promptText = renderAgentPrompt(
+      agentDispatchPrompt,
+      DEFAULT_AGENT_DISPATCH_PROMPT,
+      task,
+      projectName,
+    );
+    onAgentDispatch(task.id, promptText);
   }
 
   function openMenu(e: React.MouseEvent, status: string, taskId: number | null) {
@@ -267,9 +331,13 @@ export function Board({
             canAdd={index === 0}
             landingId={landingId}
             copiedTaskId={copiedTaskId}
+            agentStatuses={agentStatuses}
+            agentErrors={agentErrors}
             onAddTask={onAddTask}
             onOpenTask={guardedOpen}
             onAgentCopy={copyAgentPrompt}
+            onAgentDispatch={dispatchAgent}
+            onAgentInterrupt={onAgentInterrupt}
             onColumnMenu={(e) => openMenu(e, column.status, null)}
             onCardMenu={(e, taskId) => openMenu(e, column.status, taskId)}
           />
@@ -339,7 +407,13 @@ export function Board({
               } as React.CSSProperties
             }
           >
-            <TaskCardSurface task={activeTask} />
+            {/* The preview carries the status display for visual parity; its
+                buttons render inert because the handlers are omitted. */}
+            <TaskCardSurface
+              task={activeTask}
+              agentStatus={agentStatuses[activeTask.id]}
+              agentError={agentErrors[activeTask.id]}
+            />
           </div>
         )}
       </DragOverlay>
@@ -354,9 +428,13 @@ interface ColumnProps {
   canAdd: boolean;
   landingId: number | null;
   copiedTaskId: number | null;
+  agentStatuses: Record<number, AgentStatusDto>;
+  agentErrors: Record<number, string>;
   onAddTask(status: string): void;
   onOpenTask(taskId: number): void;
   onAgentCopy(task: TaskDto): void;
+  onAgentDispatch(task: TaskDto): void;
+  onAgentInterrupt(taskId: number): void;
   onColumnMenu(e: React.MouseEvent): void;
   onCardMenu(e: React.MouseEvent, taskId: number): void;
 }
@@ -368,9 +446,13 @@ function BoardColumn({
   canAdd,
   landingId,
   copiedTaskId,
+  agentStatuses,
+  agentErrors,
   onAddTask,
   onOpenTask,
   onAgentCopy,
+  onAgentDispatch,
+  onAgentInterrupt,
   onColumnMenu,
   onCardMenu,
 }: ColumnProps) {
@@ -410,7 +492,11 @@ function BoardColumn({
               task={task}
               isLanding={task.id === landingId}
               agentChecked={task.id === copiedTaskId}
+              agentStatus={agentStatuses[task.id]}
+              agentError={agentErrors[task.id]}
               onAgentCopy={() => onAgentCopy(task)}
+              onAgentDispatch={() => onAgentDispatch(task)}
+              onAgentInterrupt={onAgentInterrupt}
               onOpen={() => onOpenTask(task.id)}
               onMenu={(e) => onCardMenu(e, task.id)}
             />
@@ -426,7 +512,11 @@ interface CardProps {
   // Hidden (but still laid out) while the drag preview flies into its slot.
   isLanding?: boolean;
   agentChecked: boolean;
+  agentStatus?: AgentStatusDto;
+  agentError?: string;
   onAgentCopy(): void;
+  onAgentDispatch(): void;
+  onAgentInterrupt(taskId: number): void;
   onOpen(): void;
   onMenu(e: React.MouseEvent): void;
 }
@@ -437,13 +527,28 @@ interface CardProps {
 // the line breaks the user entered.
 interface TaskCardSurfaceProps {
   task: TaskDto;
-  // Agent button wiring; the drag preview copy omits both, so its button
-  // renders for visual parity but stays inert.
+  // Agent button wiring; the drag preview copy omits the handlers, so the
+  // buttons render for visual parity but stay inert.
   agentChecked?: boolean;
   onAgentCopy?(): void;
+  onAgentDispatch?(): void;
+  onAgentInterrupt?(taskId: number): void;
+  // The execution display; the preview passes it for parity without handlers.
+  agentStatus?: AgentStatusDto;
+  agentError?: string;
 }
 
-function TaskCardSurface({ task, agentChecked = false, onAgentCopy }: TaskCardSurfaceProps) {
+function TaskCardSurface({
+  task,
+  agentChecked = false,
+  onAgentCopy,
+  onAgentDispatch,
+  onAgentInterrupt,
+  agentStatus,
+  agentError,
+}: TaskCardSurfaceProps) {
+  const view = agentView(agentStatus, agentError);
+  const running = view?.state === "running";
   return (
     <>
       <div
@@ -471,7 +576,59 @@ function TaskCardSurface({ task, agentChecked = false, onAgentCopy }: TaskCardSu
             <RobotIcon className="size-3.5" />
           )}
         </button>
+        <button
+          type="button"
+          aria-label={t("board.agent.dispatch")}
+          // Same guards as the copy button: no drag pickup, no detail open.
+          // A busy session ignores the activation inside the handler.
+          onPointerDown={(e) => e.stopPropagation()}
+          onClick={(e) => {
+            e.stopPropagation();
+            onAgentDispatch?.();
+          }}
+          className="grid size-6 shrink-0 cursor-pointer place-items-center rounded-lg text-muted hover:bg-raised hover:text-ink"
+        >
+          <AntennaRobotIcon className="size-3.5" />
+        </button>
+        {running && onAgentInterrupt && (
+          <button
+            type="button"
+            aria-label={t("board.agent.interrupt")}
+            onPointerDown={(e) => e.stopPropagation()}
+            onClick={(e) => {
+              e.stopPropagation();
+              onAgentInterrupt(task.id);
+            }}
+            className="grid size-6 shrink-0 cursor-pointer place-items-center rounded-lg text-danger hover:bg-raised"
+          >
+            <StopIcon className="size-3.5" />
+          </button>
+        )}
       </div>
+      {view && (
+        <div
+          className={cn(
+            "flex items-center gap-1.5 px-3 pt-1.5 pb-1",
+            task.description && "border-b border-line pb-1.5",
+          )}
+        >
+          <span
+            aria-hidden="true"
+            className={cn("size-1.5 shrink-0 rounded-full", AGENT_DOT_CLASSES[view.state])}
+          />
+          <span
+            title={view.label}
+            className={cn(
+              "truncate text-xs",
+              view.state === "failed" || view.state === "error"
+                ? "text-danger"
+                : "text-muted",
+            )}
+          >
+            {view.label}
+          </span>
+        </div>
+      )}
       {task.description && (
         <div className="card-clamp px-3 pt-2 pb-3 text-xs whitespace-pre-wrap break-words text-muted">
           {task.description}
@@ -485,7 +642,11 @@ function TaskCard({
   task,
   isLanding = false,
   agentChecked,
+  agentStatus,
+  agentError,
   onAgentCopy,
+  onAgentDispatch,
+  onAgentInterrupt,
   onOpen,
   onMenu,
 }: CardProps) {
@@ -519,7 +680,15 @@ function TaskCard({
         isLanding && "opacity-0",
       )}
     >
-      <TaskCardSurface task={task} agentChecked={agentChecked} onAgentCopy={onAgentCopy} />
+      <TaskCardSurface
+        task={task}
+        agentChecked={agentChecked}
+        agentStatus={agentStatus}
+        agentError={agentError}
+        onAgentCopy={onAgentCopy}
+        onAgentDispatch={onAgentDispatch}
+        onAgentInterrupt={onAgentInterrupt}
+      />
     </article>
   );
 }

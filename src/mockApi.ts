@@ -7,10 +7,16 @@
 // status rows, column order and settings; `?mockreset` on the URL or
 // window.__tpMock.reset() drops it back to the fresh-install empty state, and
 // window.__tpMock.addStatus()/removeStatus() insert and remove status rows.
+// The module also carries a fake OpenCode service (see the agent section):
+// the dispatch command mirrors, the session lifecycle, the event fan-out and
+// the scripted transitions window.__tpMock.agent drives.
 
 import type {
+  AgentEventPayload,
+  AgentStatusDto,
   BoardDto,
   DatabaseInfoDto,
+  McpChangedEvent,
   McpStatusDto,
   ProjectDto,
   StatusDto,
@@ -29,6 +35,7 @@ interface ProjectRow {
   name: string;
   colorIndex: number;
   iconImage: string | null;
+  workdir: string | null;
 }
 
 interface TaskRow {
@@ -52,10 +59,72 @@ function seedStatuses(): StatusDto[] {
   ];
 }
 
+// ---- the fake OpenCode service ----
+// Mirrors the backend's agent_dispatch rules against in-memory state instead
+// of a real service: the registration presence, the session lifecycle bound
+// to its directory, the prompt echo and the event fan-out. The scripted part
+// (permissions, outcomes, the agent's MCP write-back) is driven through
+// window.__tpMock.agent, so every card transition is deterministic.
+
+interface AgentPermissionReq {
+  id: string;
+  action: string;
+  resources: string[];
+  message: string | null;
+}
+
+interface AgentSessionRow {
+  id: string;
+  directory: string;
+  // The terminal result once the run reached one; null while it has not.
+  outcome: string | null;
+  running: boolean;
+  permissions: AgentPermissionReq[];
+}
+
+// The agent_runs mirror: the task-to-session mapping with the directory the
+// session was created in.
+interface AgentRunRow {
+  taskId: number;
+  sessionId: string;
+  directory: string;
+}
+
+interface AgentPromptEcho {
+  sessionId: string;
+  text: string;
+  messageId: string;
+}
+
+interface AgentServiceState {
+  // The registration file's presence: false mirrors "OpenCode is not
+  // running", which the backend reports instead of a service failure.
+  serviceRunning: boolean;
+  sessions: AgentSessionRow[];
+  runs: AgentRunRow[];
+  prompts: AgentPromptEcho[];
+  nextSessionId: number;
+  nextRequestId: number;
+  nextMessageId: number;
+}
+
+function seedAgentService(): AgentServiceState {
+  return {
+    serviceRunning: true,
+    sessions: [],
+    runs: [],
+    prompts: [],
+    nextSessionId: 1,
+    nextRequestId: 1,
+    nextMessageId: 1,
+  };
+}
+
 interface MockState {
   projects: ProjectRow[];
   tasks: TaskRow[];
   statuses: StatusDto[];
+  agent: AgentServiceState;
   nextProjectId: number;
   nextTaskId: number;
   colorCursor: number;
@@ -67,6 +136,7 @@ function emptyState(): MockState {
     projects: [],
     tasks: [],
     statuses: seedStatuses(),
+    agent: seedAgentService(),
     nextProjectId: 1,
     nextTaskId: 1,
     colorCursor: 0,
@@ -89,6 +159,11 @@ function hydrate(): MockState {
       // Harness state written before the status rows existed: seed them like
       // the migration does instead of breaking the board.
       if (!Array.isArray(parsed.statuses)) parsed.statuses = seedStatuses();
+      // Harness state written before the fake service existed: seed it like
+      // the migration does, so a reload never breaks the agent commands.
+      if (!parsed.agent || !Array.isArray(parsed.agent.sessions)) {
+        parsed.agent = seedAgentService();
+      }
       return parsed;
     } catch {
       // A corrupt entry is treated like no stored state.
@@ -116,10 +191,81 @@ declare global {
       reset(): void;
       addStatus(key: string, labelKey?: string): StatusDto;
       removeStatus(key: string): void;
+      agent: {
+        // The registration presence: false makes the agent commands report
+        // "OpenCode is not running", like the backend without a registration.
+        setServiceRunning(running: boolean): void;
+        // Raises a permission request on the mapped session mid-run.
+        raisePermission(
+          taskId: number,
+          request: { action: string; resources: string[]; message?: string | null },
+        ): AgentPermissionReq;
+        // Ends the run with the scripted terminal outcome.
+        finishRun(taskId: number, outcome: "succeeded" | "failed"): void;
+        // Removes the session from the service; the mapping stays, so the
+        // next resolve reports the gone session as the row's error.
+        dropSession(taskId: number): void;
+        // The agent's MCP write-back: a scripted move through the mirrored
+        // status rows, with the same invalidation a real mutation triggers.
+        moveTaskAsAgent(taskId: number, status: string): TaskDto;
+        // A snapshot of the fake service for assertions.
+        state(): AgentServiceState;
+      };
     };
   }
 }
-window.__tpMock = { reset, addStatus, removeStatus };
+window.__tpMock = {
+  reset,
+  addStatus,
+  removeStatus,
+  agent: {
+    setServiceRunning,
+    raisePermission,
+    finishRun,
+    dropSession,
+    moveTaskAsAgent,
+    state: agentStateSnapshot,
+  },
+};
+
+// The event channels the real backend emits: `agent-event` (stream frames of
+// mapped sessions and resolved status pushes) and `mcp:changed`
+// (agent-driven mutations). The browser harness subscribes through the same
+// wrappers api.ts uses, so a scripted transition invalidates the UI exactly
+// like the real pipeline does.
+// Listeners are stored as unique wrapper objects, not bare handlers: React
+// StrictMode mounts, unmounts and remounts with the same stable callback,
+// and a Set keyed by the handler would deduplicate the second subscription
+// onto the first one's entry — then the first mount's late cleanup (the
+// subscribe promise resolves after the effect cycle) would delete the entry
+// the surviving subscription still needs. A per-call entry keeps each
+// subscription independent.
+const agentListeners = new Set<{ handler: (payload: AgentEventPayload) => void }>();
+const mcpListeners = new Set<{ handler: (event: McpChangedEvent) => void }>();
+
+export function onAgentEvent(handler: (payload: AgentEventPayload) => void): () => void {
+  const entry = { handler };
+  agentListeners.add(entry);
+  return () => {
+    agentListeners.delete(entry);
+  };
+}
+
+export function onMcpChanged(handler: (event: McpChangedEvent) => void): () => void {
+  const entry = { handler };
+  mcpListeners.add(entry);
+  return () => {
+    mcpListeners.delete(entry);
+  };
+}
+
+function emitAgentEvent(payload: AgentEventPayload): void {
+  for (const entry of [...agentListeners]) entry.handler(payload);
+}
+
+function emitMcpChanged(event: McpChangedEvent): void {
+  for (const entry of [...mcpListeners]) entry.handler(event);
+}
 
 // Port of projects.rs::validate_name.
 function validateName(raw: string): string {
@@ -217,6 +363,7 @@ function projectRow(p: ProjectRow): ProjectDto {
     label: chipLabel(p.name),
     colorIndex: p.colorIndex,
     iconImage: p.iconImage ?? null,
+    workdir: p.workdir ?? null,
   };
 }
 
@@ -245,7 +392,7 @@ export function addProject(name: string): ProjectDto {
   // Divergence from the backend's random palette pick: the harness assigns
   // colors round-robin from the persisted cursor so screenshots stay
   // reproducible across reloads.
-  const project = { id: state.nextProjectId++, name: trimmed, colorIndex: state.colorCursor++ % PALETTE_LEN, iconImage: null };
+  const project = { id: state.nextProjectId++, name: trimmed, colorIndex: state.colorCursor++ % PALETTE_LEN, iconImage: null, workdir: null };
   state.projects.push(project);
   persist();
   return projectRow(project);
@@ -256,6 +403,7 @@ export function updateProject(
   name: string,
   colorIndex: number,
   iconImage: string | null,
+  workdir: string | null,
 ): ProjectDto {
   const trimmed = validateName(name);
   if (!Number.isInteger(colorIndex) || colorIndex < 0 || colorIndex >= PALETTE_LEN) {
@@ -267,14 +415,22 @@ export function updateProject(
   project.name = trimmed;
   project.colorIndex = colorIndex;
   project.iconImage = iconImage;
+  // Port of the backend's rule: null clears, a blank string clears, anything
+  // else stores trimmed. The path itself is validated at dispatch, not here.
+  const dir = workdir?.trim() ?? "";
+  project.workdir = dir === "" ? null : dir;
   persist();
   return projectRow(project);
 }
 
 export function deleteProject(id: number): void {
-  // Mirrors the FK ON DELETE CASCADE: tasks of the project go with it.
+  const taskIds = state.tasks.filter((t) => t.projectId === id).map((t) => t.id);
+  // Mirrors the FK ON DELETE CASCADE: tasks of the project go with it, and
+  // with them their agent mappings. The sessions stay in the service, like
+  // the real OpenCode history.
   state.projects = state.projects.filter((p) => p.id !== id);
   state.tasks = state.tasks.filter((t) => t.projectId !== id);
+  state.agent.runs = state.agent.runs.filter((r) => !taskIds.includes(r.taskId));
   persist();
 }
 
@@ -321,6 +477,8 @@ export function updateTask(id: number, title: string, description: string): Task
 
 export function deleteTask(id: number): void {
   state.tasks = state.tasks.filter((t) => t.id !== id);
+  // The mapping cascades with the task; the session stays in the service.
+  state.agent.runs = state.agent.runs.filter((r) => r.taskId !== id);
   persist();
 }
 
@@ -438,6 +596,12 @@ export function pickDatabaseFile(): string | null {
   return trimmed === "" ? null : trimmed;
 }
 
+export function pickDirectory(): string | null {
+  const next = window.prompt("Simulated working directory");
+  const trimmed = next?.trim() ?? "";
+  return trimmed === "" ? null : trimmed;
+}
+
 // MCP lifecycle mirror (ports.rs settings rules): there is no real listener in
 // the browser harness, so `running` simply tracks the stored preference. The
 // port range and the defaults match the backend commands.
@@ -472,4 +636,248 @@ export function setMcpPort(port: number): McpStatusDto {
   state.settings[MCP_PORT_KEY] = String(port);
   persist();
   return mcpStatus();
+}
+
+// ---- the fake service's command mirrors and scripted transitions ----
+
+// Port of agent_dispatch::describe for the unavailable service: the message
+// names starting OpenCode as the fix.
+const SERVICE_DOWN = "OpenCode is not running: start OpenCode and try again";
+
+function requireService(): void {
+  if (!state.agent.serviceRunning) throw new Error(SERVICE_DOWN);
+}
+
+// The per-task single-flight guard, mirroring the backend's registry: the
+// mock's dispatch holds the flight across its short simulated round trip, so
+// an overlapping activation is rejected just like the backend's.
+const dispatchInFlight = new Set<number>();
+
+// Port of agent_dispatch::dispatch: the workdir rule, the session create-or-
+// reuse bound to its directory, the mapping written before the prompt and
+// the prompt echo under a fresh idempotency id. The browser has no
+// filesystem, so the path-existence check stays the backend's; the
+// set/unset rule is mirrored. The run starts here: the started event and
+// the status push follow the prompt, like the real pipeline's first frames.
+// The small delay mirrors the real command's IPC+HTTP round trip: a second
+// activation inside the flight window hits the single-flight guard, the same
+// window the backend's registry holds.
+export async function agentDispatch(taskId: number, promptText: string): Promise<void> {
+  if (dispatchInFlight.has(taskId)) {
+    throw new Error("a dispatch for this task is already in progress");
+  }
+  dispatchInFlight.add(taskId);
+  try {
+    await new Promise((resolve) => setTimeout(resolve, 40));
+    requireService();
+    const task = state.tasks.find((t) => t.id === taskId);
+    if (!task) throw new Error(`task ${taskId} not found`);
+    const project = state.projects.find((p) => p.id === task.projectId);
+    if (!project) throw new Error(`project ${task.projectId} not found`);
+    const workdir = project.workdir?.trim() ?? "";
+    if (workdir === "") {
+      throw new Error(
+        "the project has no working directory: set one before dispatching",
+      );
+    }
+    const run = state.agent.runs.find((r) => r.taskId === taskId);
+    let session = run
+      ? state.agent.sessions.find((s) => s.id === run.sessionId)
+      : undefined;
+    if (!session || session.directory !== workdir) {
+      // No session, or it was created elsewhere: a fresh session in the
+      // current directory; the old session stays in the service untouched.
+      session = {
+        id: `ses_${state.agent.nextSessionId++}`,
+        directory: workdir,
+        outcome: null,
+        running: false,
+        permissions: [],
+      };
+      state.agent.sessions.push(session);
+      if (run) {
+        run.sessionId = session.id;
+        run.directory = workdir;
+      } else {
+        state.agent.runs.push({ taskId, sessionId: session.id, directory: workdir });
+      }
+    }
+    const messageId = `msg_${String(state.agent.nextMessageId++).padStart(16, "0")}`;
+    // Idempotent by message id: a retry never echoes twice.
+    if (!state.agent.prompts.some((p) => p.messageId === messageId)) {
+      state.agent.prompts.push({ sessionId: session.id, text: promptText, messageId });
+    }
+    session.running = true;
+    session.outcome = null;
+    persist();
+    emitSessionEvent(taskId, session.id, "session.execution.started", {});
+    pushStatus(taskId);
+  } finally {
+    dispatchInFlight.delete(taskId);
+  }
+}
+
+// Port of agent_dispatch::interrupt: the mapped run stops, the interrupted
+// outcome arrives through the event stream, and the board column never moves.
+export function agentInterrupt(taskId: number): void {
+  requireService();
+  const run = state.agent.runs.find((r) => r.taskId === taskId);
+  if (!run) {
+    throw new Error("this task has no OpenCode session to interrupt");
+  }
+  const session = state.agent.sessions.find((s) => s.id === run.sessionId);
+  // Interrupting an idle or gone session cancels nothing, like the service.
+  if (!session || !session.running) return;
+  session.running = false;
+  session.outcome = "interrupted";
+  persist();
+  emitSessionEvent(taskId, session.id, "session.execution.interrupted", {});
+  pushStatus(taskId);
+}
+
+// Port of agent_dispatch::agent_statuses: every mapped task's resolved
+// state, ordered by task id. Without a service the whole command fails like
+// the backend's registration check; one gone session only colors its own row.
+export function agentStatuses(): AgentStatusDto[] {
+  requireService();
+  return [...state.agent.runs]
+    .toSorted((a, b) => a.taskId - b.taskId)
+    .map((run) => statusForTask(run.taskId));
+}
+
+// Port of agent_dispatch::statusForTask: the session outcome plus its
+// pending approvals. A session gone from the service surfaces as the row's
+// error, mirroring the backend's HTTP 404 describe.
+function statusForTask(taskId: number): AgentStatusDto {
+  const run = state.agent.runs.find((r) => r.taskId === taskId);
+  const session = run
+    ? state.agent.sessions.find((s) => s.id === run.sessionId)
+    : undefined;
+  if (!run || !session) {
+    return {
+      taskId,
+      sessionId: run?.sessionId ?? "",
+      outcome: null,
+      permissions: [],
+      error: "OpenCode answered with HTTP 404",
+    };
+  }
+  return {
+    taskId,
+    sessionId: session.id,
+    outcome: session.outcome,
+    permissions: session.permissions.map((p) => ({
+      ...p,
+      resources: [...p.resources],
+    })),
+    error: null,
+  };
+}
+
+function pushStatus(taskId: number): void {
+  emitAgentEvent({ kind: "status", status: statusForTask(taskId) });
+}
+
+function emitSessionEvent(
+  taskId: number,
+  sessionId: string,
+  event: string,
+  data: Record<string, unknown>,
+): void {
+  emitAgentEvent({ kind: "event", taskId, event, data: { sessionID: sessionId, ...data } });
+}
+
+// The permission reply the approval overlay sends: `once` or `reject`. A
+// request already answered elsewhere is stale — it resolves silently like
+// the backend's Stale, never as an error. The run keeps going; the scripted
+// outcome finishes it.
+export function agentReplyPermission(
+  requestId: string,
+  decision: "once" | "reject",
+): "applied" | "stale" {
+  requireService();
+  for (const session of state.agent.sessions) {
+    if (!session.permissions.some((p) => p.id === requestId)) continue;
+    session.permissions = session.permissions.filter((p) => p.id !== requestId);
+    const run = state.agent.runs.find((r) => r.sessionId === session.id);
+    persist();
+    if (run) {
+      emitSessionEvent(run.taskId, session.id, "permission.replied", {
+        id: requestId,
+        decision,
+      });
+      pushStatus(run.taskId);
+    }
+    return "applied";
+  }
+  return "stale";
+}
+
+// ---- the scripted transitions (window.__tpMock.agent) ----
+
+function setServiceRunning(running: boolean): void {
+  state.agent.serviceRunning = running;
+  persist();
+}
+
+function mappedSession(taskId: number): AgentSessionRow {
+  const run = state.agent.runs.find((r) => r.taskId === taskId);
+  const session = run
+    ? state.agent.sessions.find((s) => s.id === run.sessionId)
+    : undefined;
+  if (!session) throw new Error(`task ${taskId} has no OpenCode session`);
+  return session;
+}
+
+function raisePermission(
+  taskId: number,
+  request: { action: string; resources: string[]; message?: string | null },
+): AgentPermissionReq {
+  const session = mappedSession(taskId);
+  const permission: AgentPermissionReq = {
+    id: `pr_${state.agent.nextRequestId++}`,
+    action: request.action,
+    resources: [...request.resources],
+    message: request.message ?? null,
+  };
+  session.permissions.push(permission);
+  persist();
+  // mappedSession resolved a run, so the task is mapped and the status push
+  // reaches a card.
+  emitSessionEvent(taskId, session.id, "permission.asked", { id: permission.id });
+  pushStatus(taskId);
+  return { ...permission };
+}
+
+function finishRun(taskId: number, outcome: "succeeded" | "failed"): void {
+  const session = mappedSession(taskId);
+  session.running = false;
+  session.outcome = outcome;
+  persist();
+  emitSessionEvent(taskId, session.id, `session.execution.${outcome}`, {});
+  pushStatus(taskId);
+}
+
+function dropSession(taskId: number): void {
+  const run = state.agent.runs.find((r) => r.taskId === taskId);
+  if (!run) throw new Error(`task ${taskId} has no OpenCode session`);
+  state.agent.sessions = state.agent.sessions.filter((s) => s.id !== run.sessionId);
+  persist();
+  // The mapping stays on purpose: the next resolve reports the gone session
+  // as the row's error, which is how the card's error state gets exercised.
+}
+
+function moveTaskAsAgent(taskId: number, status: string): TaskDto {
+  const task = state.tasks.find((t) => t.id === taskId);
+  if (!task) throw new Error(`task ${taskId} not found`);
+  // The agent's write-back: the mirrored moveTask through the status rows
+  // (appended at the end of the target column), then the same invalidation
+  // the real MCP mutation triggers.
+  const moved = moveTask(taskId, status, Number.MAX_SAFE_INTEGER);
+  emitMcpChanged({ kind: "task-move", projectId: task.projectId });
+  return moved;
+}
+
+function agentStateSnapshot(): AgentServiceState {
+  return structuredClone(state.agent);
 }

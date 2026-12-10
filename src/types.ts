@@ -4,6 +4,10 @@ export interface ProjectDto {
   label: string;
   colorIndex: number;
   iconImage: string | null;
+  // The project's working directory for agent dispatch: where the OpenCode
+  // session is created. Unset until configured; the backend validates the
+  // path on dispatch, never on save.
+  workdir: string | null;
 }
 
 export interface TaskDto {
@@ -71,3 +75,35 @@ export interface McpStatusDto {
   endpoint: string;
   error: string | null;
 }
+
+// One pending permission request on a dispatched session, as the card and
+// the approval view see it.
+export interface AgentPermissionDto {
+  // The service's request id, needed to reply.
+  id: string;
+  // What the agent wants to do, e.g. `bash`.
+  action: string;
+  // The resources the action touches.
+  resources: string[];
+  // The service's human-readable explanation, when it carries one.
+  message: string | null;
+}
+
+// One mapped task's current agent state, resolved from the service. The
+// execution state is derived, never stored: `outcome` is the session's
+// terminal result once it reached one (`succeeded`, `failed` or
+// `interrupted`), `permissions` the requests the session is waiting on, and
+// `error` why the state could not be resolved.
+export interface AgentStatusDto {
+  taskId: number;
+  sessionId: string;
+  outcome: string | null;
+  permissions: AgentPermissionDto[];
+  error: string | null;
+}
+
+// Payload of the `agent-event` stream the backend fans out: a stream frame
+// of a mapped session, or a resolved status push (startup and resync).
+export type AgentEventPayload =
+  | { kind: "event"; taskId: number; event: string; data: Record<string, unknown> }
+  | { kind: "status"; status: AgentStatusDto };
