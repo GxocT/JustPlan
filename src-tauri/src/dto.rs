@@ -138,6 +138,33 @@ pub struct AgentStatusDto {
     pub error: Option<String>,
 }
 
+/// The agent integration state as the settings screen sees it: the stored
+/// preference pair behind the Agent Integration group.
+#[derive(Serialize, Deserialize, Clone, Debug, PartialEq)]
+#[serde(rename_all = "camelCase")]
+pub struct AgentIntegrationDto {
+    /// The stored `agent_integration_enabled` preference; off by default.
+    pub enabled: bool,
+    /// The selected provider; OpenCode is the only implemented one today.
+    pub provider: String,
+}
+
+/// The outcome of one connection test. `reason` is a stable machine code
+/// (`not-running`, `invalid-registration`, `unreachable`, `auth-failed`,
+/// `unsupported-version`, `service-rejected`) which the frontend maps to its
+/// catalog; `version` carries the service version on success and, for an
+/// unsupported version, the answer's version so the failure can name it.
+#[derive(Serialize, Deserialize, Clone, Debug, PartialEq)]
+#[serde(rename_all = "camelCase")]
+pub struct AgentConnectionDto {
+    /// Whether the test succeeded.
+    pub ok: bool,
+    /// The service version, when the test reached one.
+    pub version: Option<String>,
+    /// The machine failure code, when the test failed.
+    pub reason: Option<String>,
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -202,5 +229,49 @@ mod tests {
         );
         let back: StatusDto = serde_json::from_value(value).unwrap();
         assert_eq!(back, status);
+    }
+
+    #[test]
+    fn the_integration_dtos_travel_as_camel_case_and_round_trip() {
+        let integration = AgentIntegrationDto {
+            enabled: true,
+            provider: "opencode".to_string(),
+        };
+        let value = serde_json::to_value(&integration).unwrap();
+        assert_eq!(
+            value,
+            serde_json::json!({ "enabled": true, "provider": "opencode" })
+        );
+        let back: AgentIntegrationDto = serde_json::from_value(value).unwrap();
+        assert_eq!(back, integration);
+
+        // The success shape: the version travels, the reason stays null.
+        let connected = AgentConnectionDto {
+            ok: true,
+            version: Some("2.5.0".to_string()),
+            reason: None,
+        };
+        let value = serde_json::to_value(&connected).unwrap();
+        assert_eq!(
+            value,
+            serde_json::json!({ "ok": true, "version": "2.5.0", "reason": null })
+        );
+        let back: AgentConnectionDto = serde_json::from_value(value).unwrap();
+        assert_eq!(back, connected);
+
+        // The failure shape: the machine code travels, the version stays
+        // null unless the failure was an unsupported version.
+        let failed = AgentConnectionDto {
+            ok: false,
+            version: None,
+            reason: Some("not-running".to_string()),
+        };
+        let value = serde_json::to_value(&failed).unwrap();
+        assert_eq!(
+            value,
+            serde_json::json!({ "ok": false, "version": null, "reason": "not-running" })
+        );
+        let back: AgentConnectionDto = serde_json::from_value(value).unwrap();
+        assert_eq!(back, failed);
     }
 }

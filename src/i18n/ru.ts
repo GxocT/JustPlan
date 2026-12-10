@@ -15,9 +15,10 @@ export const ru: Catalog = {
   "board.menu.label": "Действия",
   "board.menu.create": "Создать задачу",
   "board.menu.delete": "Удалить задачу",
-  "board.agent.copy": "Скопировать промпт для агента",
-  "board.agent.dispatch": "Запустить в OpenCode",
   "board.agent.interrupt": "Прервать выполнение",
+  "board.agent.menu.label": "Действия агента",
+  "board.agent.menu.copy": "Копировать",
+  "board.agent.menu.execute": "Выполнить",
   "agent.status.running": "Выполняется",
   "agent.status.waiting": "Ожидает решения",
   "agent.status.succeeded": "Успешно завершено",
@@ -102,4 +103,21 @@ export const ru: Catalog = {
   "settings.mcp.dispatchPromptHint":
     "Отправляется агенту при запуске задачи с карточки. Доступные плейсхолдеры: [task_id], [project_id], [title], [description], [status], [project_name].",
   "settings.mcp.changeFailed": "Не удалось сохранить изменение. Попробуйте снова.",
+  "settings.integration.title": "Интеграция с агентом",
+  "settings.integration.enable": "Включить интеграцию с агентом",
+  "settings.integration.provider": "Провайдер",
+  "settings.integration.providerOpenCode": "OpenCode",
+  "settings.integration.connect": "Подключить",
+  "settings.integration.connected": (version: string) => `Подключено (${version})`,
+  "settings.integration.testing": "Проверка…",
+  "settings.integration.off": "Выключено",
+  "settings.integration.reason.notRunning":
+    "OpenCode не запущен: запустите OpenCode и повторите попытку",
+  "settings.integration.reason.invalidRegistration":
+    "Регистрация OpenCode некорректна; перезапустите OpenCode",
+  "settings.integration.reason.unreachable": "Сервис недоступен",
+  "settings.integration.reason.authFailed": "Сервис отклонил учётные данные",
+  "settings.integration.reason.unsupportedVersion":
+    (version: string) => `Неподдерживаемая версия сервиса: ${version}`,
+  "settings.integration.reason.serviceRejected": "Сервис отклонил запрос",
 };

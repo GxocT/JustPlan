@@ -17,7 +17,9 @@ import { TaskDetail, type DetailState } from "./components/TaskDetail";
 import { WeekStrip } from "./components/WeekStrip";
 import { setLanguage, useI18n, useT, type Language } from "./i18n";
 import type {
+  AgentConnectionDto,
   AgentEventPayload,
+  AgentIntegrationDto,
   AgentStatusDto,
   BoardDto,
   DatabaseInfoDto,
@@ -118,6 +120,17 @@ export default function App() {
   // The tasks with a dispatch request in flight; a second activation is
   // ignored until the first settles, mirroring the backend's single-flight.
   const dispatchInFlight = useRef(new Set<number>());
+  // The agent integration preference pair and the most recent connection
+  // test result; `testing` is the busy state of the one-shot test. The
+  // preference belongs to the active database and reloads with it; the
+  // connection result reflects the provider service, not the database.
+  const [integration, setIntegration] = useState<AgentIntegrationDto>({
+    enabled: false,
+    provider: "opencode",
+  });
+  const [connection, setConnection] = useState<AgentConnectionDto | null>(null);
+  const [testing, setTesting] = useState(false);
+  const testInFlight = useRef(false);
 
   const selectProject = useCallback((id: number) => {
     setActiveProjectId(id);
@@ -141,11 +154,66 @@ export default function App() {
     void api.setSetting(SETTINGS_KEYS.agentPrompt, value);
   }, []);
 
-  // The dispatch template persists the same way; the card's dispatch button
-  // renders from it.
+  // The dispatch template persists the same way; the card agent menu's
+  // Execute item renders from it.
   const changeAgentDispatchPrompt = useCallback((value: string) => {
     setAgentDispatchPrompt(value);
     void api.setSetting(SETTINGS_KEYS.agentDispatchPrompt, value);
+  }, []);
+
+  // The one-shot connection test: a second activation while a test runs is
+  // ignored, mirroring the backend's single-flight. The result is the most
+  // recent one the settings indicator reflects.
+  const runAgentTest = useCallback(() => {
+    if (testInFlight.current) return;
+    testInFlight.current = true;
+    setTesting(true);
+    void api
+      .agentTestConnection()
+      .then((result) => setConnection(result))
+      .catch((error: unknown) => {
+        // The test command itself rejected (an unimplemented provider): the
+        // stale result clears and the indicator stays neutral.
+        console.error("agent connection test rejected", error);
+        setConnection(null);
+      })
+      .finally(() => {
+        testInFlight.current = false;
+        setTesting(false);
+      });
+  }, []);
+
+  // The integration switch: persists immediately, and turning it on runs the
+  // test once so the indicator reflects reality without an extra activation.
+  // Turning it off sends no interrupt — sessions already running on the
+  // provider keep running untracked — and clears the connection claim.
+  const changeIntegrationEnabled = useCallback(
+    (enabled: boolean) => {
+      void api
+        .agentSetIntegrationEnabled(enabled)
+        .then((next) => {
+          setIntegration(next);
+          if (enabled) {
+            runAgentTest();
+          } else {
+            setConnection(null);
+          }
+        })
+        .catch((error: unknown) => {
+          console.error("integration toggle rejected", error);
+        });
+    },
+    [runAgentTest],
+  );
+
+  // The provider selector persists immediately, like every other setting.
+  const changeProvider = useCallback((provider: string) => {
+    void api
+      .agentSetProvider(provider)
+      .then(setIntegration)
+      .catch((error: unknown) => {
+        console.error("provider change rejected", error);
+      });
   }, []);
 
   // Startup load: the stored language, projects, persisted UI state and the
@@ -163,6 +231,7 @@ export default function App() {
         clampLinesStored,
         agentPromptStored,
         agentDispatchPromptStored,
+        integrationStored,
       ] = await Promise.all([
         api.listProjects(),
         api.getSetting(SETTINGS_KEYS.weekCollapsed),
@@ -174,6 +243,7 @@ export default function App() {
         api.getSetting(SETTINGS_KEYS.clampLines),
         api.getSetting(SETTINGS_KEYS.agentPrompt),
         api.getSetting(SETTINGS_KEYS.agentDispatchPrompt),
+        api.agentIntegrationStatus(),
       ]);
       if (storedLanguage === "en" || storedLanguage === "ru") {
         setLanguage(storedLanguage);
@@ -196,12 +266,18 @@ export default function App() {
       );
       setAgentPrompt(storedAgentPrompt(agentPromptStored));
       setAgentDispatchPrompt(storedAgentDispatchPrompt(agentDispatchPromptStored));
+      setIntegration(integrationStored);
+      // Starting with the integration on runs the connection test once, so
+      // the indicator reflects reality without an extra activation.
+      if (integrationStored.enabled) {
+        runAgentTest();
+      }
       const stored = list.find((p) => p.id === Number(lastActive));
       const initial = stored ?? list[0] ?? null;
       if (initial) setActiveProjectId(initial.id);
       setReady(true);
     })();
-  }, []);
+  }, [runAgentTest]);
 
   useEffect(() => {
     document.documentElement.lang = language;
@@ -250,8 +326,14 @@ export default function App() {
   // The agent statuses ride along with the project selection: the board load
   // is the resync point after a restart or a database switch — the stream is
   // live-only, and the startup push may have landed before the listener —
-  // and the event stream keeps the record live afterwards.
-  const refreshAgentStatuses = useCallback(() => {
+  // and the event stream keeps the record live afterwards. Off sends no
+  // request at all: the backend would refuse it, and the record clears —
+  // sessions already running keep running untracked.
+  const loadAgentStatuses = useCallback((enabled: boolean) => {
+    if (!enabled) {
+      setAgentStatuses({});
+      return;
+    }
     void api.agentStatuses().then(
       (statuses) => {
         setAgentStatuses(Object.fromEntries(statuses.map((s) => [s.taskId, s])));
@@ -264,6 +346,10 @@ export default function App() {
       },
     );
   }, []);
+
+  const refreshAgentStatuses = useCallback(() => {
+    loadAgentStatuses(integration.enabled);
+  }, [integration.enabled, loadAgentStatuses]);
 
   useEffect(() => {
     if (activeProjectId === null) return;
@@ -464,6 +550,7 @@ export default function App() {
       storedTheme,
       agentPromptStored,
       agentDispatchPromptStored,
+      integrationStored,
     ] = await Promise.all([
       api.getDatabaseInfo(),
       api.listProjects(),
@@ -474,6 +561,7 @@ export default function App() {
       api.getSetting(SETTINGS_KEYS.theme),
       api.getSetting(SETTINGS_KEYS.agentPrompt),
       api.getSetting(SETTINGS_KEYS.agentDispatchPrompt),
+      api.agentIntegrationStatus(),
     ]);
     setDbInfo(info);
     setProjects(list);
@@ -481,6 +569,15 @@ export default function App() {
     setWeekView(week);
     setAgentPrompt(storedAgentPrompt(agentPromptStored));
     setAgentDispatchPrompt(storedAgentDispatchPrompt(agentDispatchPromptStored));
+    // The integration choice belongs to the database just loaded: the new
+    // one's stored preference replaces the old, and the indicator follows —
+    // on runs the test once like startup does, off clears the stale claim.
+    setIntegration(integrationStored);
+    if (integrationStored.enabled) {
+      runAgentTest();
+    } else {
+      setConnection(null);
+    }
     if (storedLanguage === "en" || storedLanguage === "ru") {
       setLanguage(storedLanguage);
     }
@@ -497,11 +594,11 @@ export default function App() {
     setDataEpoch((epoch) => epoch + 1);
     // The agent record belongs to the database just left — task ids could
     // overlap with the new one — so it clears and re-resolves from the
-    // newly active database.
+    // newly active database, gated by the new database's stored preference.
     setAgentStatuses({});
     setAgentErrors({});
-    refreshAgentStatuses();
-  }, [refreshAgentStatuses]);
+    loadAgentStatuses(integrationStored.enabled);
+  }, [loadAgentStatuses, runAgentTest]);
 
   async function submitNameDialog(name: string) {
     try {
@@ -679,6 +776,12 @@ export default function App() {
             onAgentPromptChange={changeAgentPrompt}
             agentDispatchPrompt={agentDispatchPrompt}
             onAgentDispatchPromptChange={changeAgentDispatchPrompt}
+            integration={integration}
+            connection={connection}
+            testing={testing}
+            onIntegrationToggle={changeIntegrationEnabled}
+            onProviderChange={changeProvider}
+            onTestConnection={runAgentTest}
           />
         ) : (
           <>
@@ -697,6 +800,7 @@ export default function App() {
                 projectName={activeProjectName}
                 agentPrompt={agentPrompt}
                 agentDispatchPrompt={agentDispatchPrompt}
+                agentIntegrationEnabled={integration.enabled}
                 agentStatuses={agentStatuses}
                 agentErrors={agentErrors}
                 onAddTask={(status) => setDetail({ mode: "create", targetStatus: status })}
@@ -747,7 +851,9 @@ export default function App() {
           onDelete={deleteDetailTask}
         />
       )}
-      {approvalStatus && (
+      {/* Off omits the approval control: no session is tracked, so no request
+          can be presented. */}
+      {integration.enabled && approvalStatus && (
         <AgentApprovalDialog
           // One request at a time: the key remounts the dialog when the
           // target moves to the next request, resetting its focus.

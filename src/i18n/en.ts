@@ -12,9 +12,10 @@ const catalog = {
   "board.menu.label": "Actions",
   "board.menu.create": "Create task",
   "board.menu.delete": "Delete task",
-  "board.agent.copy": "Copy agent prompt",
-  "board.agent.dispatch": "Dispatch to OpenCode",
   "board.agent.interrupt": "Interrupt the run",
+  "board.agent.menu.label": "Agent actions",
+  "board.agent.menu.copy": "Copy",
+  "board.agent.menu.execute": "Execute",
   "agent.status.running": "Running",
   "agent.status.waiting": "Waiting for approval",
   "agent.status.succeeded": "Succeeded",
@@ -94,6 +95,23 @@ const catalog = {
   "settings.mcp.dispatchPromptHint":
     "Sent to the agent when you dispatch a task from a card. Available placeholders: [task_id], [project_id], [title], [description], [status], [project_name].",
   "settings.mcp.changeFailed": "The change could not be saved. Try again.",
+  "settings.integration.title": "Agent integration",
+  "settings.integration.enable": "Enable agent integration",
+  "settings.integration.provider": "Provider",
+  "settings.integration.providerOpenCode": "OpenCode",
+  "settings.integration.connect": "Connect",
+  "settings.integration.connected": (version: string) => `Connected (${version})`,
+  "settings.integration.testing": "Testing…",
+  "settings.integration.off": "Off",
+  "settings.integration.reason.notRunning":
+    "OpenCode is not running: start OpenCode and try again",
+  "settings.integration.reason.invalidRegistration":
+    "The OpenCode registration is not valid; restart OpenCode",
+  "settings.integration.reason.unreachable": "The service is not reachable",
+  "settings.integration.reason.authFailed": "The service rejected the credentials",
+  "settings.integration.reason.unsupportedVersion":
+    (version: string) => `Unsupported service version: ${version}`,
+  "settings.integration.reason.serviceRejected": "The service rejected the request",
 } as const;
 
 export type MessageKey = keyof typeof catalog;

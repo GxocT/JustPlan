@@ -2,7 +2,9 @@ import { invoke } from "@tauri-apps/api/core";
 import { listen } from "@tauri-apps/api/event";
 import { downscaleImage, pickImageFile } from "./image";
 import type {
+  AgentConnectionDto,
   AgentEventPayload,
+  AgentIntegrationDto,
   AgentStatusDto,
   BoardDto,
   DatabaseInfoDto,
@@ -211,6 +213,25 @@ export const api = {
       : mock(m => {
           m.agentReplyPermission(requestId, allow ? "once" : "reject");
         }),
+  // The integration settings: the stored preference pair behind the Agent
+  // Integration group, and the one-shot connection test whose failure
+  // travels as a machine code the UI maps to its catalog.
+  agentIntegrationStatus: () =>
+    hasTauriIpc
+      ? invoke<AgentIntegrationDto>("agent_integration_status")
+      : (mock(m => m.agentIntegrationStatus()) as Promise<AgentIntegrationDto>),
+  agentSetIntegrationEnabled: (enabled: boolean) =>
+    hasTauriIpc
+      ? invoke<AgentIntegrationDto>("agent_set_integration_enabled", { enabled })
+      : (mock(m => m.agentSetIntegrationEnabled(enabled)) as Promise<AgentIntegrationDto>),
+  agentSetProvider: (provider: string) =>
+    hasTauriIpc
+      ? invoke<AgentIntegrationDto>("agent_set_provider", { provider })
+      : (mock(m => m.agentSetProvider(provider)) as Promise<AgentIntegrationDto>),
+  agentTestConnection: () =>
+    hasTauriIpc
+      ? invoke<AgentConnectionDto>("agent_test_connection")
+      : (mock(m => m.agentTestConnection()) as Promise<AgentConnectionDto>),
 };
 
 // Subscribes to the agent event stream — stream frames of mapped sessions

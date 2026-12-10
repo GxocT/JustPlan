@@ -12,7 +12,9 @@
 // the scripted transitions window.__tpMock.agent drives.
 
 import type {
+  AgentConnectionDto,
   AgentEventPayload,
+  AgentIntegrationDto,
   AgentStatusDto,
   BoardDto,
   DatabaseInfoDto,
@@ -638,7 +640,59 @@ export function setMcpPort(port: number): McpStatusDto {
   return mcpStatus();
 }
 
+// Agent integration settings mirror (ports the backend's settings rules):
+// the enabled flag defaults to off, the provider to OpenCode; the choice
+// lives in the same settings map, so it persists with the rest and belongs
+// to the mock's single database.
+const INTEGRATION_ENABLED_KEY = "agent_integration_enabled";
+const PROVIDER_KEY = "agent_provider";
+const DEFAULT_PROVIDER = "opencode";
+
+export function agentIntegrationStatus(): AgentIntegrationDto {
+  return {
+    enabled: state.settings[INTEGRATION_ENABLED_KEY] === "1",
+    provider: state.settings[PROVIDER_KEY] || DEFAULT_PROVIDER,
+  };
+}
+
+export function agentSetIntegrationEnabled(enabled: boolean): AgentIntegrationDto {
+  state.settings[INTEGRATION_ENABLED_KEY] = enabled ? "1" : "0";
+  persist();
+  return agentIntegrationStatus();
+}
+
+export function agentSetProvider(provider: string): AgentIntegrationDto {
+  state.settings[PROVIDER_KEY] = provider;
+  persist();
+  return agentIntegrationStatus();
+}
+
+// Port of the connection test against the fake service: the registration
+// presence decides — down mirrors "not running", up reports the version the
+// fake service publishes. The small delay mirrors the real command's IPC+HTTP
+// round trip, so the busy state is observable in the harness.
+export async function agentTestConnection(): Promise<AgentConnectionDto> {
+  await new Promise((resolve) => setTimeout(resolve, 40));
+  if (!state.agent.serviceRunning) {
+    return { ok: false, version: null, reason: "not-running" };
+  }
+  return { ok: true, version: "2.5.0", reason: null };
+}
+
 // ---- the fake service's command mirrors and scripted transitions ----
+
+// The gate the real backend applies FIRST to the four agent commands: off
+// refuses with the exact backend message. The settings reads and the
+// connection test stay ungated — testing is how the integration gets turned
+// on. The frontend skips its status fetch when off, so the gate is the
+// mirror that keeps a direct call honest, not a path the UI relies on.
+const INTEGRATION_DISABLED = "agent integration is disabled";
+
+function requireIntegrationEnabled(): void {
+  if (!agentIntegrationStatus().enabled) {
+    throw new Error(INTEGRATION_DISABLED);
+  }
+}
 
 // Port of agent_dispatch::describe for the unavailable service: the message
 // names starting OpenCode as the fix.
@@ -663,6 +717,7 @@ const dispatchInFlight = new Set<number>();
 // activation inside the flight window hits the single-flight guard, the same
 // window the backend's registry holds.
 export async function agentDispatch(taskId: number, promptText: string): Promise<void> {
+  requireIntegrationEnabled();
   if (dispatchInFlight.has(taskId)) {
     throw new Error("a dispatch for this task is already in progress");
   }
@@ -720,6 +775,7 @@ export async function agentDispatch(taskId: number, promptText: string): Promise
 // Port of agent_dispatch::interrupt: the mapped run stops, the interrupted
 // outcome arrives through the event stream, and the board column never moves.
 export function agentInterrupt(taskId: number): void {
+  requireIntegrationEnabled();
   requireService();
   const run = state.agent.runs.find((r) => r.taskId === taskId);
   if (!run) {
@@ -739,6 +795,7 @@ export function agentInterrupt(taskId: number): void {
 // state, ordered by task id. Without a service the whole command fails like
 // the backend's registration check; one gone session only colors its own row.
 export function agentStatuses(): AgentStatusDto[] {
+  requireIntegrationEnabled();
   requireService();
   return [...state.agent.runs]
     .toSorted((a, b) => a.taskId - b.taskId)
@@ -795,6 +852,7 @@ export function agentReplyPermission(
   requestId: string,
   decision: "once" | "reject",
 ): "applied" | "stale" {
+  requireIntegrationEnabled();
   requireService();
   for (const session of state.agent.sessions) {
     if (!session.permissions.some((p) => p.id === requestId)) continue;

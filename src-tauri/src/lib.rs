@@ -21,10 +21,11 @@ use tauri::{AppHandle, Manager, State};
 
 use crate::config::{AppConfig, ConfigPaths};
 use crate::dto::{
-    AgentStatusDto, BoardDto, DatabaseInfoDto, McpStatusDto, ProjectDto, StatusDto, TaskDto,
-    WeekViewDto,
+    AgentConnectionDto, AgentIntegrationDto, AgentStatusDto, BoardDto, DatabaseInfoDto,
+    McpStatusDto, ProjectDto, StatusDto, TaskDto, WeekViewDto,
 };
 use crate::mcp::McpRuntime;
+use crate::opencode::events::EventHandle;
 
 /// The live database connection and the file it belongs to. Swapped as a unit
 /// when the user loads another database.
@@ -273,18 +274,84 @@ fn mcp_set_port(
     mcp_justplan::set_mcp_port(&state, &runtime, handler, port)
 }
 
+/// The agent integration state: the stored preference pair the settings
+/// screen renders.
+#[tauri::command]
+fn agent_integration_status(state: State<AppState>) -> Result<AgentIntegrationDto, String> {
+    state.with_conn(|conn| {
+        let (enabled, provider) = agent_dispatch::read_integration(conn)?;
+        Ok(AgentIntegrationDto { enabled, provider })
+    })
+}
+
+/// Persists the integration switch and syncs the event pipeline with it
+/// (design D4): turning it on spawns the pipeline when none runs, turning it
+/// off stops it. No interrupt is sent either way — sessions already running
+/// on the provider keep running untracked until the switch is back on.
+#[tauri::command]
+fn agent_set_integration_enabled(
+    app: AppHandle,
+    state: State<AppState>,
+    pipeline: State<Mutex<Option<EventHandle>>>,
+    enabled: bool,
+) -> Result<AgentIntegrationDto, String> {
+    state.with_conn(|conn| agent_dispatch::set_integration_enabled(conn, enabled))?;
+    let mut slot = pipeline.lock().map_err(|e| e.to_string())?;
+    agent_dispatch::sync_pipeline_slot(&mut slot, enabled, || {
+        agent_dispatch::spawn_event_pipeline(app.clone())
+    });
+    state.with_conn(|conn| {
+        let (enabled, provider) = agent_dispatch::read_integration(conn)?;
+        Ok(AgentIntegrationDto { enabled, provider })
+    })
+}
+
+/// Persists the selected provider. The selector offers the implemented
+/// providers only; the value is stored as chosen and used for dispatch,
+/// connection test and status.
+#[tauri::command]
+fn agent_set_provider(
+    state: State<AppState>,
+    provider: String,
+) -> Result<AgentIntegrationDto, String> {
+    state.with_conn(|conn| {
+        agent_dispatch::set_provider(conn, &provider)?;
+        let (enabled, provider) = agent_dispatch::read_integration(conn)?;
+        Ok(AgentIntegrationDto { enabled, provider })
+    })
+}
+
+/// Runs the one-shot connection test for the selected provider and reports
+/// the outcome as machine codes; the frontend maps them to its catalog
+/// (design D5). The registration is re-read fresh per test, and the test
+/// never starts, stops or supervises the provider (spec).
+#[tauri::command]
+fn agent_test_connection(state: State<AppState>) -> Result<AgentConnectionDto, String> {
+    let provider = state.with_conn(|conn| {
+        agent_dispatch::read_integration(conn).map(|(_, provider)| provider)
+    })?;
+    if provider != agent_dispatch::DEFAULT_PROVIDER {
+        return Err(format!("the agent provider {provider} is not implemented"));
+    }
+    Ok(agent_dispatch::connection_result(
+        crate::opencode::service::verify(),
+    ))
+}
+
 /// Dispatches a task into its OpenCode session: the frontend renders the
 /// prompt and sends the text; the backend owns the session lifecycle and the
-/// mapping. The board column is never moved by the outcome.
+/// mapping. The board column is never moved by the outcome. Refused while
+/// the integration is off (design D3).
 #[tauri::command]
 fn agent_dispatch(
     state: State<AppState>,
     task_id: i64,
     prompt_text: String,
 ) -> Result<(), String> {
-    let registration = crate::opencode::service::registration_path()
-        .map_err(|error| error.to_string())?;
     state.with_conn(|conn| {
+        agent_dispatch::require_integration_enabled(conn)?;
+        let registration = crate::opencode::service::registration_path()
+            .map_err(|error| error.to_string())?;
         agent_dispatch::dispatch(
             conn,
             &registration,
@@ -296,16 +363,21 @@ fn agent_dispatch(
 }
 
 /// Interrupts the running session of a task; the task stays in its column.
+/// Refused while the integration is off (design D3).
 #[tauri::command]
 fn agent_interrupt(state: State<AppState>, task_id: i64) -> Result<(), String> {
-    let registration = crate::opencode::service::registration_path()
-        .map_err(|error| error.to_string())?;
-    state.with_conn(|conn| agent_dispatch::interrupt(conn, &registration, task_id))
+    state.with_conn(|conn| {
+        agent_dispatch::require_integration_enabled(conn)?;
+        let registration = crate::opencode::service::registration_path()
+            .map_err(|error| error.to_string())?;
+        agent_dispatch::interrupt(conn, &registration, task_id)
+    })
 }
 
 /// Sends the user's decision for one of a task's pending permission requests.
 /// A request already resolved elsewhere resolves silently — stale, not an
-/// error — and the status resync tells the card what happened.
+/// error — and the status resync tells the card what happened. Refused while
+/// the integration is off (design D3).
 #[tauri::command]
 fn agent_reply_permission(
     state: State<AppState>,
@@ -313,20 +385,25 @@ fn agent_reply_permission(
     request_id: String,
     allow: bool,
 ) -> Result<(), String> {
-    let registration = crate::opencode::service::registration_path()
-        .map_err(|error| error.to_string())?;
     state.with_conn(|conn| {
+        agent_dispatch::require_integration_enabled(conn)?;
+        let registration = crate::opencode::service::registration_path()
+            .map_err(|error| error.to_string())?;
         agent_dispatch::reply_permission(conn, &registration, task_id, &request_id, allow)
     })
 }
 
 /// Resolves every mapped task's current agent state from the service — the
-/// resync source after a restart or a connection gap.
+/// resync source after a restart or a connection gap. Refused while the
+/// integration is off (design D3).
 #[tauri::command]
 fn agent_statuses(state: State<AppState>) -> Result<Vec<AgentStatusDto>, String> {
-    let registration = crate::opencode::service::registration_path()
-        .map_err(|error| error.to_string())?;
-    state.with_conn(|conn| agent_dispatch::agent_statuses(conn, &registration))
+    state.with_conn(|conn| {
+        agent_dispatch::require_integration_enabled(conn)?;
+        let registration = crate::opencode::service::registration_path()
+            .map_err(|error| error.to_string())?;
+        agent_dispatch::agent_statuses(conn, &registration)
+    })
 }
 
 #[cfg_attr(mobile, tauri::mobile_entry_point)]
@@ -391,11 +468,18 @@ pub fn run() {
                     let _ = mcp_justplan::persist_mcp_disabled(&state);
                 }
             }
-            // The agent event pipeline: the `/api/event` stream filtered by
-            // mapped sessions, `agent-event` fan-out, resync after gaps and
-            // the initial status push. It runs for the app lifetime; with no
-            // registration it stays idle and the commands keep working.
-            agent_dispatch::spawn_event_pipeline(app.handle().clone());
+            // The agent event pipeline (design D4): it runs only while the
+            // integration is enabled — the stored preference spawns it at
+            // startup, the switch spawns and stops it while the app runs.
+            // The managed slot holds the stop handle; with no registration
+            // the pipeline stays idle and the commands keep working.
+            app.manage(Mutex::new(None::<EventHandle>));
+            let (integration_enabled, _) = state.with_conn(agent_dispatch::read_integration)?;
+            let pipeline_state = app.state::<Mutex<Option<EventHandle>>>();
+            let mut pipeline = pipeline_state.lock().map_err(|e| e.to_string())?;
+            agent_dispatch::sync_pipeline_slot(&mut pipeline, integration_enabled, || {
+                agent_dispatch::spawn_event_pipeline(app.handle().clone())
+            });
             Ok(())
         })
         .invoke_handler(tauri::generate_handler![
@@ -422,7 +506,11 @@ pub fn run() {
             agent_dispatch,
             agent_interrupt,
             agent_reply_permission,
-            agent_statuses
+            agent_statuses,
+            agent_integration_status,
+            agent_set_integration_enabled,
+            agent_set_provider,
+            agent_test_connection
         ])
         .run(tauri::generate_context!())
         .expect("error while running tauri application");
@@ -1161,5 +1249,76 @@ mod tests {
         );
 
         runtime.stop();
+    }
+
+    // ---- agent integration wiring (tasks 1.2, 3.1) ----
+
+    #[test]
+    fn every_agent_command_is_registered_in_the_invoke_handler() {
+        // The handler list is the only wiring that makes a command
+        // reachable from the frontend: a defined-but-unregistered command
+        // is invisible to the app.
+        let source = include_str!("lib.rs");
+        let start = source
+            .find("tauri::generate_handler![")
+            .expect("the invoke handler");
+        let end = source[start..]
+            .find("])")
+            .map(|end| start + end)
+            .expect("the handler list");
+        let list = &source[start..end];
+        for command in [
+            "agent_dispatch",
+            "agent_interrupt",
+            "agent_reply_permission",
+            "agent_statuses",
+            "agent_integration_status",
+            "agent_set_integration_enabled",
+            "agent_set_provider",
+            "agent_test_connection",
+        ] {
+            assert!(
+                list.contains(command),
+                "{command} is defined but not registered in the invoke handler"
+            );
+        }
+    }
+
+    #[test]
+    fn every_gated_agent_command_runs_the_gate_before_any_service_call() {
+        // `State` cannot be built outside the Tauri runtime, so the wiring
+        // is what this covers: each gated command runs the integration gate
+        // first and resolves the registration only after it passed. The
+        // gate's refusal (the exact "agent integration is disabled" error)
+        // is covered in agent_dispatch, and the on-mode behaviour of the
+        // underlying calls by the stub-server tests there.
+        let source = include_str!("lib.rs");
+        for command in [
+            "fn agent_dispatch(",
+            "fn agent_interrupt(",
+            "fn agent_reply_permission(",
+            "fn agent_statuses(",
+        ] {
+            let start = source
+                .find(command)
+                .unwrap_or_else(|| panic!("{command} is missing"));
+            // The body ends at the first column-0 brace: the inner
+            // closures keep their braces indented.
+            let end = source[start..]
+                .find("\n}")
+                .map(|end| start + end)
+                .unwrap_or_else(|| panic!("the body of {command} is unterminated"));
+            let body = &source[start..end];
+            let gate = body
+                .find("require_integration_enabled")
+                .unwrap_or_else(|| panic!("{command} does not run the integration gate"));
+            let registration = body
+                .find("registration_path")
+                .unwrap_or_else(|| panic!("{command} does not resolve the registration"));
+            assert!(
+                gate < registration,
+                "{command} must refuse before it resolves the registration"
+            );
+        }
     }
 }

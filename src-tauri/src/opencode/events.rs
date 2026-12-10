@@ -46,7 +46,9 @@ pub(crate) enum StreamMessage {
 
 /// A running `/api/event` connection handle. The stream thread ends when the
 /// channel receiver is dropped or [`EventHandle::stop`] is signalled; the
-/// handle itself can be dropped freely.
+/// handle itself can be dropped freely. Cloning is cheap — every clone
+/// carries the same stop flag.
+#[derive(Clone)]
 pub(crate) struct EventHandle {
     stop: Arc<AtomicBool>,
 }
@@ -70,6 +72,23 @@ impl EventHandle {
     /// stream read ends when that connection ends or the process exits.
     pub fn stop(&self) {
         self.stop.store(true, Ordering::SeqCst);
+    }
+}
+
+#[cfg(test)]
+impl EventHandle {
+    /// A handle with no stream thread behind it: the pipeline-lifecycle tests
+    /// put it in the slot and observe [`EventHandle::is_stopped`] without
+    /// racing a real thread.
+    pub fn detached() -> Self {
+        Self {
+            stop: Arc::new(AtomicBool::new(false)),
+        }
+    }
+
+    /// Whether [`EventHandle::stop`] has been signalled on this handle.
+    pub fn is_stopped(&self) -> bool {
+        self.stop.load(Ordering::SeqCst)
     }
 }
 
