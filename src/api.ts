@@ -2,6 +2,8 @@ import { invoke } from "@tauri-apps/api/core";
 import { listen } from "@tauri-apps/api/event";
 import { downscaleImage, pickImageFile } from "./image";
 import type {
+  AgentEventPayload,
+  AgentStatusDto,
   BoardDto,
   DatabaseInfoDto,
   McpChangedEvent,
@@ -46,10 +48,16 @@ export const api = {
     hasTauriIpc
       ? invoke<ProjectDto>("add_project", { name })
       : (mock(m => m.addProject(name)) as Promise<ProjectDto>),
-  updateProject: (id: number, name: string, colorIndex: number, iconImage: string | null) =>
+  updateProject: (
+    id: number,
+    name: string,
+    colorIndex: number,
+    iconImage: string | null,
+    workdir: string | null = null,
+  ) =>
     hasTauriIpc
-      ? invoke<ProjectDto>("update_project", { id, name, colorIndex, iconImage })
-      : (mock(m => m.updateProject(id, name, colorIndex, iconImage)) as Promise<ProjectDto>),
+      ? invoke<ProjectDto>("update_project", { id, name, colorIndex, iconImage, workdir })
+      : (mock(m => m.updateProject(id, name, colorIndex, iconImage, workdir)) as Promise<ProjectDto>),
   readProjectImage: (path: string) =>
     hasTauriIpc
       ? invoke<string>("read_project_image", { path })
@@ -159,21 +167,55 @@ export const api = {
     });
     return typeof selected === "string" ? selected : null;
   },
+  // The agent commands: dispatch renders nothing here — the caller renders
+  // the prompt and sends the text; the backend owns the session lifecycle.
+  agentDispatch: (taskId: number, promptText: string) =>
+    hasTauriIpc
+      ? invoke<void>("agent_dispatch", { taskId, promptText })
+      : (mock(m => m.agentDispatch(taskId, promptText)) as Promise<void>),
+  agentInterrupt: (taskId: number) =>
+    hasTauriIpc
+      ? invoke<void>("agent_interrupt", { taskId })
+      : (mock(m => m.agentInterrupt(taskId)) as Promise<void>),
+  agentStatuses: () =>
+    hasTauriIpc
+      ? invoke<AgentStatusDto[]>("agent_statuses")
+      : (mock(m => m.agentStatuses()) as Promise<AgentStatusDto[]>),
 };
 
-// Subscribes to agent-driven changes and returns the unsubscribe function.
-// The browser harness has no agent, so the subscription is inert there.
-export function onMcpChanged(handler: (event: McpChangedEvent) => void): () => void {
-  if (!hasTauriIpc) return () => {};
+// Subscribes to the agent event stream — stream frames of mapped sessions
+// and resolved status pushes — and returns the unsubscribe function. The
+// browser harness serves it from the fake OpenCode service.
+export function onAgentEvent(handler: (payload: AgentEventPayload) => void): () => void {
   let cancelled = false;
   let unlisten: (() => void) | undefined;
-  void listen<McpChangedEvent>("mcp:changed", (event) => handler(event.payload)).then(
-    (fn) => {
-      // The subscription may resolve after an immediate unmount.
-      if (cancelled) fn();
-      else unlisten = fn;
-    },
-  );
+  const subscribe: Promise<() => void> = hasTauriIpc
+    ? listen<AgentEventPayload>("agent-event", (event) => handler(event.payload))
+    : (mock(m => m.onAgentEvent(handler)) as Promise<() => void>);
+  void subscribe.then((fn) => {
+    // The subscription may resolve after an immediate unmount.
+    if (cancelled) fn();
+    else unlisten = fn;
+  });
+  return () => {
+    cancelled = true;
+    unlisten?.();
+  };
+}
+
+// Subscribes to agent-driven changes and returns the unsubscribe function.
+// The browser harness serves it from the fake service's scripted write-backs.
+export function onMcpChanged(handler: (event: McpChangedEvent) => void): () => void {
+  let cancelled = false;
+  let unlisten: (() => void) | undefined;
+  const subscribe: Promise<() => void> = hasTauriIpc
+    ? listen<McpChangedEvent>("mcp:changed", (event) => handler(event.payload))
+    : (mock(m => m.onMcpChanged(handler)) as Promise<() => void>);
+  void subscribe.then((fn) => {
+    // The subscription may resolve after an immediate unmount.
+    if (cancelled) fn();
+    else unlisten = fn;
+  });
   return () => {
     cancelled = true;
     unlisten?.();
