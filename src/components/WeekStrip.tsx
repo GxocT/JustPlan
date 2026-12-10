@@ -89,11 +89,12 @@ export function WeekStrip({ view, projects, collapsed, onToggleCollapse, onOpenT
                 {headerFormat.format(date)}
               </div>
               {/* Collapsed summary: the day's color-dot stack on the left,
-                  the day's counter on the right of the same row. An empty day
-                  keeps the area with no content, so every card stays the same
-                  height. */}
+                  the day's counter on the right of the same row (medium
+                  weight, tabular figures, muted tone so it stays quiet next
+                  to the date header). An empty day keeps the area with no
+                  content, so every card stays the same height. */}
               {collapsed ? (
-                <div className="flex min-h-11 items-center justify-between gap-1 px-2">
+                <div className="flex min-h-11 items-center justify-between px-2">
                   {summary.stack.length > 0 && (
                     <div className="flex" aria-hidden="true">
                       {summary.stack.map(({ project }, index) => (
@@ -112,7 +113,7 @@ export function WeekStrip({ view, projects, collapsed, onToggleCollapse, onOpenT
                   {summary.total > 0 && (
                     <span
                       aria-label={t("week.summary.toDoCount", String(summary.total))}
-                      className="text-xs font-semibold text-ink"
+                      className="text-xs font-medium tabular-nums text-[#8b919e]"
                     >
                       {summary.total}
                     </span>
