@@ -661,7 +661,11 @@ function BoardColumn({
             type="button"
             aria-label={t("column.addTask")}
             onClick={() => onAddTask(status)}
-            className="grid size-7 place-items-center rounded-lg text-muted hover:bg-raised hover:text-ink"
+            // The 28px control keeps its hit area but borrows the header's
+            // vertical padding (negative margins), so the first column's
+            // header is exactly as tall as every other header; it stays
+            // vertically centered.
+            className="grid size-7 -my-1 shrink-0 place-items-center rounded-lg text-muted hover:bg-raised hover:text-ink"
           >
             <PlusIcon className="size-3.5" />
           </button>
