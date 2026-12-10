@@ -23,7 +23,7 @@ import type {
   TaskDto,
 } from "../types";
 import { cn } from "../utils";
-import { AntennaRobotIcon, CheckIcon, PlusIcon, RobotIcon, StopIcon } from "./Icons";
+import { CheckIcon, PlusIcon, RobotIcon, StopIcon } from "./Icons";
 
 interface BoardProps {
   board: BoardDto;
@@ -113,9 +113,12 @@ const collisionDetection: CollisionDetection = (args) => {
 
 // The open board context menu: which column it belongs to and, for the card
 // variant, which card. Null while closed; the popover itself stays mounted.
+// `agent` marks the card robot-button variant: one popover, two item sets —
+// Copy/Execute for the agent menu, Create/Delete for the right-click menu.
 interface MenuState {
   status: string;
   taskId: number | null;
+  agent: boolean;
 }
 
 export function Board({
@@ -177,8 +180,8 @@ export function Board({
     );
   }
 
-  // The dispatch button's activation: a busy session ignores it (spec), and
-  // the in-flight guard for the request window itself lives in App. The
+  // The Execute menu item's activation: a busy session ignores it (spec),
+  // and the in-flight guard for the request window itself lives in App. The
   // prompt renders from the dispatch template by the same rule as the copy.
   function dispatchAgent(task: TaskDto) {
     if (agentBusy(agentStatuses[task.id])) return;
@@ -191,7 +194,21 @@ export function Board({
     onAgentDispatch(task.id, promptText);
   }
 
-  function openMenu(e: React.MouseEvent, status: string, taskId: number | null) {
+  // The task the open menu points to; undefined while the menu is closed or
+  // the card is gone from the board.
+  function findMenuTask(menu: MenuState | null): TaskDto | undefined {
+    if (menu?.taskId == null) return undefined;
+    return board.columns
+      .flatMap((column) => column.tasks)
+      .find((task) => task.id === menu.taskId);
+  }
+
+  function openMenu(
+    e: React.MouseEvent,
+    status: string,
+    taskId: number | null,
+    agent = false,
+  ) {
     e.preventDefault();
     // Suppress while a card is in flight: menu and drag would fight the pointer.
     if (activeTask !== null) return;
@@ -200,7 +217,7 @@ export function Board({
     if (!anchor || !popover) return;
     anchor.style.left = `${e.clientX}px`;
     anchor.style.top = `${e.clientY}px`;
-    setMenu({ status, taskId });
+    setMenu({ status, taskId, agent });
     if (popover.matches(":popover-open")) popover.hidePopover();
     popover.showPopover({ source: anchor });
   }
@@ -335,8 +352,7 @@ export function Board({
             agentErrors={agentErrors}
             onAddTask={onAddTask}
             onOpenTask={guardedOpen}
-            onAgentCopy={copyAgentPrompt}
-            onAgentDispatch={dispatchAgent}
+            onAgentMenu={(task, e) => openMenu(e, task.status, task.id, true)}
             onAgentInterrupt={onAgentInterrupt}
             onColumnMenu={(e) => openMenu(e, column.status, null)}
             onCardMenu={(e, taskId) => openMenu(e, column.status, taskId)}
@@ -353,32 +369,67 @@ export function Board({
         <div
           {...({ focusgroup: "menu nomemory" } as object)}
           role="menu"
-          aria-label={t("board.menu.label")}
+          aria-label={t(menu?.agent ? "board.agent.menu.label" : "board.menu.label")}
         >
-          <button
-            type="button"
-            role="menuitem"
-            className="block w-full rounded-lg px-3 py-1.5 text-left text-sm text-ink hover:bg-sunken"
-            onClick={() => {
-              if (!menu) return;
-              closeMenu();
-              onAddTask(menu.status);
-            }}
-          >
-            {t("board.menu.create")}
-          </button>
-          {menu?.taskId != null && (
-            <button
-              type="button"
-              role="menuitem"
-              className="block w-full rounded-lg px-3 py-1.5 text-left text-sm font-medium text-danger hover:bg-sunken"
-              onClick={() => {
-                closeMenu();
-                onMenuDelete(menu.taskId as number);
-              }}
-            >
-              {t("board.menu.delete")}
-            </button>
+          {menu?.agent ? (
+            <>
+              {/* The agent menu: Copy first, Execute second, on the same
+                  popover machinery as the right-click menu. The click closes
+                  the menu before the action runs; a busy session ignores
+                  Execute inside the handler. */}
+              <button
+                type="button"
+                role="menuitem"
+                className="block w-full rounded-lg px-3 py-1.5 text-left text-sm text-ink hover:bg-sunken"
+                onClick={() => {
+                  const task = findMenuTask(menu);
+                  closeMenu();
+                  if (task) copyAgentPrompt(task);
+                }}
+              >
+                {t("board.agent.menu.copy")}
+              </button>
+              <button
+                type="button"
+                role="menuitem"
+                className="block w-full rounded-lg px-3 py-1.5 text-left text-sm text-ink hover:bg-sunken"
+                onClick={() => {
+                  const task = findMenuTask(menu);
+                  closeMenu();
+                  if (task) dispatchAgent(task);
+                }}
+              >
+                {t("board.agent.menu.execute")}
+              </button>
+            </>
+          ) : (
+            <>
+              <button
+                type="button"
+                role="menuitem"
+                className="block w-full rounded-lg px-3 py-1.5 text-left text-sm text-ink hover:bg-sunken"
+                onClick={() => {
+                  if (!menu) return;
+                  closeMenu();
+                  onAddTask(menu.status);
+                }}
+              >
+                {t("board.menu.create")}
+              </button>
+              {menu?.taskId != null && (
+                <button
+                  type="button"
+                  role="menuitem"
+                  className="block w-full rounded-lg px-3 py-1.5 text-left text-sm font-medium text-danger hover:bg-sunken"
+                  onClick={() => {
+                    closeMenu();
+                    onMenuDelete(menu.taskId as number);
+                  }}
+                >
+                  {t("board.menu.delete")}
+                </button>
+              )}
+            </>
           )}
         </div>
       </div>
@@ -432,8 +483,7 @@ interface ColumnProps {
   agentErrors: Record<number, string>;
   onAddTask(status: string): void;
   onOpenTask(taskId: number): void;
-  onAgentCopy(task: TaskDto): void;
-  onAgentDispatch(task: TaskDto): void;
+  onAgentMenu(task: TaskDto, e: React.MouseEvent): void;
   onAgentInterrupt(taskId: number): void;
   onColumnMenu(e: React.MouseEvent): void;
   onCardMenu(e: React.MouseEvent, taskId: number): void;
@@ -450,8 +500,7 @@ function BoardColumn({
   agentErrors,
   onAddTask,
   onOpenTask,
-  onAgentCopy,
-  onAgentDispatch,
+  onAgentMenu,
   onAgentInterrupt,
   onColumnMenu,
   onCardMenu,
@@ -494,8 +543,7 @@ function BoardColumn({
               agentChecked={task.id === copiedTaskId}
               agentStatus={agentStatuses[task.id]}
               agentError={agentErrors[task.id]}
-              onAgentCopy={() => onAgentCopy(task)}
-              onAgentDispatch={() => onAgentDispatch(task)}
+              onAgentMenu={(e) => onAgentMenu(task, e)}
               onAgentInterrupt={onAgentInterrupt}
               onOpen={() => onOpenTask(task.id)}
               onMenu={(e) => onCardMenu(e, task.id)}
@@ -514,8 +562,7 @@ interface CardProps {
   agentChecked: boolean;
   agentStatus?: AgentStatusDto;
   agentError?: string;
-  onAgentCopy(): void;
-  onAgentDispatch(): void;
+  onAgentMenu(e: React.MouseEvent): void;
   onAgentInterrupt(taskId: number): void;
   onOpen(): void;
   onMenu(e: React.MouseEvent): void;
@@ -527,11 +574,10 @@ interface CardProps {
 // the line breaks the user entered.
 interface TaskCardSurfaceProps {
   task: TaskDto;
-  // Agent button wiring; the drag preview copy omits the handlers, so the
-  // buttons render for visual parity but stay inert.
+  // Agent wiring; the drag preview copy omits the handlers, so the button
+  // renders for visual parity but stays inert.
   agentChecked?: boolean;
-  onAgentCopy?(): void;
-  onAgentDispatch?(): void;
+  onAgentMenu?(e: React.MouseEvent): void;
   onAgentInterrupt?(taskId: number): void;
   // The execution display; the preview passes it for parity without handlers.
   agentStatus?: AgentStatusDto;
@@ -541,8 +587,7 @@ interface TaskCardSurfaceProps {
 function TaskCardSurface({
   task,
   agentChecked = false,
-  onAgentCopy,
-  onAgentDispatch,
+  onAgentMenu,
   onAgentInterrupt,
   agentStatus,
   agentError,
@@ -558,15 +603,18 @@ function TaskCardSurface({
         )}
       >
         <span className="min-w-0 flex-1 break-words">{task.title}</span>
+        {/* The one agent control: the robot button opens the board's context
+            menu popover with Copy and Execute. The check-mark confirms a
+            copy for the same 1000ms window the old copy button used. */}
         <button
           type="button"
-          aria-label={t("board.agent.copy")}
+          aria-label={t("board.agent.menu.label")}
           // The pointer press must not reach the card's drag listeners, and the
           // click must not open the task detail.
           onPointerDown={(e) => e.stopPropagation()}
           onClick={(e) => {
             e.stopPropagation();
-            onAgentCopy?.();
+            onAgentMenu?.(e);
           }}
           className="grid size-6 shrink-0 cursor-pointer place-items-center rounded-lg text-muted hover:bg-raised hover:text-ink"
         >
@@ -575,20 +623,6 @@ function TaskCardSurface({
           ) : (
             <RobotIcon className="size-3.5" />
           )}
-        </button>
-        <button
-          type="button"
-          aria-label={t("board.agent.dispatch")}
-          // Same guards as the copy button: no drag pickup, no detail open.
-          // A busy session ignores the activation inside the handler.
-          onPointerDown={(e) => e.stopPropagation()}
-          onClick={(e) => {
-            e.stopPropagation();
-            onAgentDispatch?.();
-          }}
-          className="grid size-6 shrink-0 cursor-pointer place-items-center rounded-lg text-muted hover:bg-raised hover:text-ink"
-        >
-          <AntennaRobotIcon className="size-3.5" />
         </button>
         {running && onAgentInterrupt && (
           <button
@@ -644,8 +678,7 @@ function TaskCard({
   agentChecked,
   agentStatus,
   agentError,
-  onAgentCopy,
-  onAgentDispatch,
+  onAgentMenu,
   onAgentInterrupt,
   onOpen,
   onMenu,
@@ -685,8 +718,7 @@ function TaskCard({
         agentChecked={agentChecked}
         agentStatus={agentStatus}
         agentError={agentError}
-        onAgentCopy={onAgentCopy}
-        onAgentDispatch={onAgentDispatch}
+        onAgentMenu={onAgentMenu}
         onAgentInterrupt={onAgentInterrupt}
       />
     </article>

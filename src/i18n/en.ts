@@ -12,8 +12,6 @@ const catalog = {
   "board.menu.label": "Actions",
   "board.menu.create": "Create task",
   "board.menu.delete": "Delete task",
-  "board.agent.copy": "Copy agent prompt",
-  "board.agent.dispatch": "Dispatch to OpenCode",
   "board.agent.interrupt": "Interrupt the run",
   "board.agent.menu.label": "Agent actions",
   "board.agent.menu.copy": "Copy",

@@ -154,8 +154,8 @@ export default function App() {
     void api.setSetting(SETTINGS_KEYS.agentPrompt, value);
   }, []);
 
-  // The dispatch template persists the same way; the card's dispatch button
-  // renders from it.
+  // The dispatch template persists the same way; the card agent menu's
+  // Execute item renders from it.
   const changeAgentDispatchPrompt = useCallback((value: string) => {
     setAgentDispatchPrompt(value);
     void api.setSetting(SETTINGS_KEYS.agentDispatchPrompt, value);

@@ -15,8 +15,6 @@ export const ru: Catalog = {
   "board.menu.label": "Действия",
   "board.menu.create": "Создать задачу",
   "board.menu.delete": "Удалить задачу",
-  "board.agent.copy": "Скопировать промпт для агента",
-  "board.agent.dispatch": "Запустить в OpenCode",
   "board.agent.interrupt": "Прервать выполнение",
   "board.agent.menu.label": "Действия агента",
   "board.agent.menu.copy": "Копировать",
