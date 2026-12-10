@@ -279,6 +279,148 @@ pub(crate) fn interrupt_session(
     Ok(())
 }
 
+// ---- permissions ----
+
+/// A permission request the session is waiting on, as the REST list
+/// reports it: the action and the resources it touches, plus the message
+/// shown to the user. (`GET /api/session/{id}/permission`.)
+#[derive(Debug, PartialEq)]
+pub(crate) struct PermissionRequest {
+    pub id: String,
+    pub session_id: String,
+    pub action: String,
+    pub resources: Vec<String>,
+    pub message: Option<String>,
+}
+
+/// The decision sent with a permission reply. The service also knows
+/// `always`, which this change deliberately does not offer.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) enum PermissionDecision {
+    Once,
+    Reject,
+}
+
+impl PermissionDecision {
+    fn as_str(self) -> &'static str {
+        match self {
+            PermissionDecision::Once => "once",
+            PermissionDecision::Reject => "reject",
+        }
+    }
+}
+
+/// The outcome of a permission reply. `Applied` means the service took the
+/// decision; `Stale` means the request was already resolved elsewhere —
+/// treated as an ordinary outcome, not an error (spec: a decision made
+/// elsewhere is respected).
+#[derive(Debug, PartialEq, Eq)]
+pub(crate) enum PermissionReply {
+    Applied,
+    Stale,
+}
+
+/// Lists the permission requests a session is waiting on (`GET
+/// /api/session/{id}/permission`), the resync source for pending approvals
+/// after a connection gap.
+pub(crate) fn list_permissions(
+    registration_path: &Path,
+    session_id: &str,
+) -> Result<Vec<PermissionRequest>, ClientError> {
+    let reply = send(
+        registration_path,
+        "GET",
+        &format!("/api/session/{session_id}/permission"),
+        None,
+    )?;
+    if reply.status != 200 {
+        return Err(ClientError::Http(reply.status));
+    }
+    let body = reply.json().map_err(|_| ClientError::Malformed)?;
+    let items = body
+        .get("data")
+        .and_then(Value::as_array)
+        .ok_or(ClientError::Malformed)?;
+    items
+        .iter()
+        .map(|item| {
+            let id = item
+                .get("id")
+                .and_then(Value::as_str)
+                .filter(|id| !id.is_empty())
+                .ok_or(ClientError::Malformed)?;
+            let session_id = item
+                .get("sessionID")
+                .and_then(Value::as_str)
+                .ok_or(ClientError::Malformed)?;
+            let action = item
+                .get("action")
+                .and_then(Value::as_str)
+                .ok_or(ClientError::Malformed)?;
+            let resources = item
+                .get("resources")
+                .and_then(Value::as_array)
+                .map(|array| {
+                    array
+                        .iter()
+                        .filter_map(Value::as_str)
+                        .map(str::to_string)
+                        .collect()
+                })
+                .unwrap_or_default();
+            let message = item
+                .get("message")
+                .and_then(Value::as_str)
+                .map(str::to_string);
+            Ok(PermissionRequest {
+                id: id.to_string(),
+                session_id: session_id.to_string(),
+                action: action.to_string(),
+                resources,
+                message,
+            })
+        })
+        .collect()
+}
+
+/// Sends the user's decision for a permission request (`POST
+/// /api/session/{id}/permission/{requestID}/reply`). A 404 — the request
+/// is already resolved — maps to [`PermissionReply::Stale`], never an
+/// error.
+pub(crate) fn reply_permission(
+    registration_path: &Path,
+    session_id: &str,
+    request_id: &str,
+    decision: PermissionDecision,
+) -> Result<PermissionReply, ClientError> {
+    let body = serde_json::json!({ "decision": decision.as_str() });
+    let reply = send(
+        registration_path,
+        "POST",
+        &format!(
+            "/api/session/{session_id}/permission/{request_id}/reply"
+        ),
+        Some(&body),
+    )?;
+    match reply.status {
+        204 => Ok(PermissionReply::Applied),
+        // A 404 carries three error shapes; only a missing permission
+        // request means "already resolved", the others stay errors.
+        404 => {
+            let tag = reply
+                .json()
+                .ok()
+                .and_then(|body| body.get("_tag").and_then(Value::as_str).map(str::to_string));
+            if tag.as_deref() == Some("PermissionNotFoundError") {
+                Ok(PermissionReply::Stale)
+            } else {
+                Err(ClientError::Http(404))
+            }
+        }
+        other => Err(ClientError::Http(other)),
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -725,6 +867,148 @@ mod tests {
                 TempRegistration::new(&format!("interrupt-http-{status}"), &registration_json(&stub.url, "pw"));
             assert_eq!(
                 interrupt_session(&temp.path, "ses_x").unwrap_err(),
+                ClientError::Http(status)
+            );
+            stub.stop();
+        }
+    }
+
+    // ---- the typed API: permissions ----
+
+    /// A recorded v2.5.0 permission-list answer: one pending request in
+    /// the `data` array, in the REST `Permission.Request` shape.
+    const PERMISSION_LIST: &str = r#"{"data":[{"id":"perm_018f3c2a7b9d0e1f","sessionID":"ses_da0e46a46ffeEie2Edk9k5urdm","action":"bash","resources":["git push"],"save":[],"metadata":{},"message":"Push branch feature/x to origin?"}]}"#;
+
+    #[test]
+    fn list_permissions_reads_the_recorded_answer() {
+        let stub = Stub::start(vec![status_response(200, PERMISSION_LIST)]);
+        let temp =
+            TempRegistration::new("perm-list", &registration_json(&stub.url, "pw1"));
+        let requests = list_permissions(&temp.path, "ses_da0e46a46ffeEie2Edk9k5urdm").unwrap();
+        assert_eq!(requests.len(), 1);
+        assert_eq!(requests[0].id, "perm_018f3c2a7b9d0e1f");
+        assert_eq!(requests[0].session_id, "ses_da0e46a46ffeEie2Edk9k5urdm");
+        assert_eq!(requests[0].action, "bash");
+        assert_eq!(requests[0].resources, vec!["git push".to_string()]);
+        assert_eq!(
+            requests[0].message.as_deref(),
+            Some("Push branch feature/x to origin?")
+        );
+        let wire = stub.requests();
+        assert_eq!(wire.len(), 1);
+        assert_eq!(wire[0].method, "GET");
+        assert_eq!(
+            wire[0].path,
+            "/api/session/ses_da0e46a46ffeEie2Edk9k5urdm/permission"
+        );
+        assert!(wire[0].body.is_empty());
+        stub.stop();
+    }
+
+    #[test]
+    fn a_permission_without_a_message_still_parses() {
+        let stub = Stub::start(vec![status_response(
+            200,
+            r#"{"data":[{"id":"perm_x","sessionID":"ses_x","action":"edit","resources":["src/a.rs"]}]}"#,
+        )]);
+        let temp = TempRegistration::new("perm-nomsg", &registration_json(&stub.url, "pw"));
+        let requests = list_permissions(&temp.path, "ses_x").unwrap();
+        assert_eq!(requests[0].message, None);
+        assert_eq!(requests[0].resources, vec!["src/a.rs".to_string()]);
+        stub.stop();
+    }
+
+    #[test]
+    fn a_malformed_permission_list_is_malformed() {
+        for body in [
+            "not json",
+            "{}",
+            r#"{"data":"nope"}"#,
+            r#"{"data":[{"sessionID":"ses_x","action":"bash","resources":[]}]}"#,
+            r#"{"data":[{"id":"perm_x","action":"bash","resources":[]}]}"#,
+        ] {
+            let stub = Stub::start(vec![status_response(200, body)]);
+            let temp = TempRegistration::new(
+                &format!("perm-malformed-{}", body.len()),
+                &registration_json(&stub.url, "pw"),
+            );
+            assert_eq!(
+                list_permissions(&temp.path, "ses_x").unwrap_err(),
+                ClientError::Malformed,
+                "accepted {body}"
+            );
+            stub.stop();
+        }
+    }
+
+    #[test]
+    fn reply_permission_carries_the_decision() {
+        for (decision, expected) in [
+            (PermissionDecision::Once, "once"),
+            (PermissionDecision::Reject, "reject"),
+        ] {
+            let stub = Stub::start(vec![status_response(204, "")]);
+            let temp = TempRegistration::new(
+                &format!("perm-reply-{expected}"),
+                &registration_json(&stub.url, "pw"),
+            );
+            let outcome = reply_permission(&temp.path, "ses_x", "perm_x", decision).unwrap();
+            assert_eq!(outcome, PermissionReply::Applied);
+            let wire = stub.requests();
+            assert_eq!(wire.len(), 1);
+            assert_eq!(wire[0].method, "POST");
+            assert_eq!(
+                wire[0].path,
+                "/api/session/ses_x/permission/perm_x/reply"
+            );
+            let body: Value = serde_json::from_slice(&wire[0].body).unwrap();
+            assert_eq!(body, serde_json::json!({ "decision": expected }));
+            stub.stop();
+        }
+    }
+
+    #[test]
+    fn an_already_resolved_request_is_stale_not_an_error() {
+        // The service answers a reply to a resolved request with 404 and
+        // the PermissionNotFoundError tag: stale, the view closes.
+        let stub = Stub::start(vec![status_response(
+            404,
+            r#"{"_tag":"PermissionNotFoundError","requestID":"perm_x","message":"already resolved"}"#,
+        )]);
+        let temp = TempRegistration::new("perm-stale", &registration_json(&stub.url, "pw"));
+        let outcome = reply_permission(&temp.path, "ses_x", "perm_x", PermissionDecision::Once).unwrap();
+        assert_eq!(outcome, PermissionReply::Stale);
+        stub.stop();
+    }
+
+    #[test]
+    fn a_404_that_is_not_a_resolved_request_stays_an_error() {
+        // The same 404 status with a different tag (the session is gone)
+        // is not the "decided elsewhere" case.
+        let stub = Stub::start(vec![status_response(
+            404,
+            r#"{"_tag":"SessionNotFoundError","id":"ses_x","message":"session not found"}"#,
+        )]);
+        let temp = TempRegistration::new("perm-404-other", &registration_json(&stub.url, "pw"));
+        assert_eq!(
+            reply_permission(&temp.path, "ses_x", "perm_x", PermissionDecision::Once).unwrap_err(),
+            ClientError::Http(404)
+        );
+        stub.stop();
+    }
+
+    #[test]
+    fn a_reply_error_status_is_an_http_error() {
+        // 401 is covered by the retry policy (one re-read, then the fresh
+        // attempt's status); other non-2xx statuses surface directly.
+        for status in [400u16, 409, 500] {
+            let stub = Stub::start(vec![status_response(status, "")]);
+            let temp = TempRegistration::new(
+                &format!("perm-reply-http-{status}"),
+                &registration_json(&stub.url, "pw"),
+            );
+            assert_eq!(
+                reply_permission(&temp.path, "ses_x", "perm_x", PermissionDecision::Reject).unwrap_err(),
                 ClientError::Http(status)
             );
             stub.stop();
