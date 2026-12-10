@@ -41,7 +41,6 @@ const catalog = {
   "dialog.deleteTask.title": "Delete task?",
   "dialog.deleteTask.body": "This permanently deletes the task from its board and from the week strip.",
   "dialog.deleteTask.confirm": "Delete task",
-  "detail.createTitle": "New task",
   "detail.titleField": "Title",
   "detail.descriptionField": "Description",
   "detail.save": "Save",
@@ -81,8 +80,7 @@ const catalog = {
     "Could not load that database. The current database is still active.",
   "settings.section.mcp": "Agent",
   "settings.mcp.title": "Agent access (MCP)",
-  "settings.mcp.hint":
-    "Serves an MCP v2 endpoint for local agents. It listens on this computer only and is never reachable from other machines.",
+  "settings.mcp.hint": "Local MCP v2 endpoint — reachable only from this computer.",
   "settings.mcp.enable": "Enable MCP server",
   "settings.mcp.port": "Port",
   "settings.mcp.portHint": "Any free port between 1024 and 65535.",

@@ -61,15 +61,9 @@ export function TaskDetail({ detail, onClose, onSave, onDelete }: TaskDetailProp
       onClose={onClose}
       // Light dismiss: backdrop clicks close the dialog natively.
       {...({ closedby: "any" } as object)}
-      aria-labelledby="detail-title"
-      className="m-auto w-[26rem] rounded-2xl border border-line bg-sunken p-4 text-ink shadow-xl backdrop:bg-black/40"
+      aria-labelledby="detail-title-label"
+      className="m-auto w-[39rem] max-w-[90vw] rounded-2xl border border-line bg-sunken p-4 text-ink shadow-xl backdrop:bg-black/40"
     >
-      <div className="mb-3">
-        <h1 id="detail-title" className="text-base font-semibold">
-          {editing ? detail.task.title : t("detail.createTitle")}
-        </h1>
-      </div>
-
       <form
         onSubmit={handleSubmit}
         // Ctrl+Enter saves from either field: requestSubmit keeps the existing
@@ -82,7 +76,11 @@ export function TaskDetail({ detail, onClose, onSave, onDelete }: TaskDetailProp
           }
         }}
       >
-        <label className="mb-1 block text-xs font-medium text-muted" htmlFor="detail-title-field">
+        <label
+          id="detail-title-label"
+          className="mb-1 block text-xs font-medium text-muted"
+          htmlFor="detail-title-field"
+        >
           {t("detail.titleField")}
         </label>
         <input
@@ -113,13 +111,13 @@ export function TaskDetail({ detail, onClose, onSave, onDelete }: TaskDetailProp
             (p-0.5): the same gap between the scrollbar and the content card.
             Left stays flush (no padding) so the field aligns with the other
             fields, like the dashboard cards align with the column header. */}
-        <div className="max-h-48 overflow-y-auto rounded-lg bg-sunken py-0.5 pr-0.5">
+        <div className="max-h-72 overflow-y-auto rounded-lg bg-sunken py-0.5 pr-0.5">
           <textarea
             ref={descRef}
             id="detail-description-field"
             value={description}
             onChange={(e) => setDescription(e.target.value)}
-            className="detail-focus block min-h-20 w-full resize-none rounded-lg border border-line bg-raised px-3 py-2 text-sm text-ink field-sizing-content"
+            className="detail-focus block min-h-30 w-full resize-none rounded-lg border border-line bg-raised px-3 py-2 text-sm text-ink field-sizing-content"
           />
         </div>
 

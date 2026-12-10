@@ -460,7 +460,7 @@ export function Board({
       >
         {activeTask && (
           <div
-            className="overflow-hidden rounded-xl border border-line bg-raised p-3 text-sm shadow-xl scale-[1.03]"
+            className="overflow-hidden rounded-xl border border-line bg-raised p-3 pb-1.5 text-sm shadow-xl scale-[1.03]"
             // Same clamp var as the board root: the preview must match the
             // landing card, not the CSS fallback.
             style={
@@ -677,7 +677,9 @@ function TaskCardSurface({
         </div>
       )}
       {task.description && (
-        <div className="card-clamp px-3 pt-2 pb-3 text-xs whitespace-pre-wrap break-words text-muted">
+        // The clamp box must stay exactly N × --card-desc-leading tall, so the
+        // vertical spacing lives in margins, not padding (see .card-clamp).
+        <div className="card-clamp px-1.5 mt-2 mb-1.5 text-[13px] leading-[var(--card-desc-leading)] whitespace-pre-wrap break-words text-muted">
           {task.description}
         </div>
       )}
@@ -719,7 +721,7 @@ function TaskCard({
         // without it the `overflow-hidden` below (which zeroes the automatic
         // min-height) lets flex shrink the card instead of overflowing, killing
         // the column scroll.
-        "shrink-0 cursor-grab touch-none overflow-hidden rounded-xl border border-line bg-raised p-3 text-sm active:cursor-grabbing",
+        "shrink-0 cursor-grab touch-none overflow-hidden rounded-xl border border-line bg-raised p-3 pb-1.5 text-sm active:cursor-grabbing",
         isDragging && "opacity-40",
         // Invisible, not removed: dnd-kit still measures this rect as the drop
         // animation's landing point, but only the preview should be visible.

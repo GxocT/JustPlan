@@ -146,6 +146,18 @@ dialog :where(input, textarea, select, button):focus-visible {
   outline-offset: 2px;
 }
 
+/* The same thin tonal edge for every control OUTSIDE a floating dialog: the
+   board column "+", the card robot/interrupt buttons, context-menu items, the
+   rail buttons, the week-strip controls and the settings screen. Unlayered so
+   it outranks the browser's default ring everywhere, :where()-scoped so
+   component classes keep override rights (.select-base, .clamp-slider and the
+   project swatches keep their accent focus styles); dialog-internal controls
+   stay with the rule above. */
+:where(button, input, textarea, select, [role="menuitem"], a):not(dialog *):focus-visible {
+  outline: 1px solid var(--color-line);
+  outline-offset: 2px;
+}
+
 /* Native modal dialogs: keep scrolling from chaining to the page behind. */
 dialog:modal {
   overscroll-behavior: contain;
@@ -155,14 +167,28 @@ dialog::backdrop {
   overscroll-behavior: contain;
 }
 
+/* Card description typography token: the fixed 18px line box the 13px
+   description type sits on. A fixed leading keeps the clamp box a whole
+   multiple of the line height (see .card-clamp below). */
+:root {
+  --card-desc-leading: 18px;
+}
+
 /* Board card descriptions clamp to the configured line count; the board root
    carries `--card-clamp-lines` (`none` when the setting is off). The fixed
-   line-height of `text-xs` keeps whole lines, never half-line slivers. */
+   `--card-desc-leading` line-height keeps whole lines, never half-line slivers. */
 .card-clamp {
   display: -webkit-box;
   -webkit-box-orient: vertical;
   -webkit-line-clamp: var(--card-clamp-lines, 4);
   overflow: hidden;
+  /* Exact-height backstop: the box caps at exactly N line boxes, so the clip
+     edge lands on the line-N boundary whichever edge the engine cuts at. The
+     element carries no vertical padding (the spacing lives in margins), so
+     the cap equals N whole lines. `none` makes the calc invalid at
+     computed-value time, dropping max-height to `none` — clamping off, full
+     description. */
+  max-height: calc(var(--card-clamp-lines, 4) * var(--card-desc-leading));
 }
 
 /* Clamp lines slider: theme tokens, WebKit pseudo-elements only — the target
