@@ -11,6 +11,10 @@ pub struct ProjectDto {
     /// Optional downscaled raster image as a data URL; replaces the label and
     /// background on the chip when set.
     pub icon_image: Option<String>,
+    /// The project's working directory — where dispatched agent sessions are
+    /// created. `None` until the user configures it; dispatch refuses
+    /// without it.
+    pub workdir: Option<String>,
 }
 
 #[derive(Serialize, Deserialize, Clone, Debug, PartialEq)]
@@ -97,6 +101,40 @@ pub struct McpStatusDto {
     /// The endpoint URL shown in settings, e.g. `http://127.0.0.1:47821/mcp`.
     pub endpoint: String,
     /// The last bind failure message, when there is one.
+    pub error: Option<String>,
+}
+
+/// One pending permission request on a dispatched session, as the card and
+/// the approval view see it.
+#[derive(Serialize, Deserialize, Clone, Debug, PartialEq)]
+#[serde(rename_all = "camelCase")]
+pub struct AgentPermissionDto {
+    /// The service's request id, needed to reply.
+    pub id: String,
+    /// What the agent wants to do, e.g. `bash`.
+    pub action: String,
+    /// The resources the action touches.
+    pub resources: Vec<String>,
+    /// The service's human-readable explanation, when it carries one.
+    pub message: Option<String>,
+}
+
+/// One mapped task's current agent state, resolved from the service. The
+/// execution state is derived here and never stored: `outcome` is the
+/// session's terminal result once it reached one, `permissions` the requests
+/// the session is waiting on, and `error` why the state could not be
+/// resolved (an unreachable service, a session gone from it).
+#[derive(Serialize, Deserialize, Clone, Debug, PartialEq)]
+#[serde(rename_all = "camelCase")]
+pub struct AgentStatusDto {
+    pub task_id: i64,
+    pub session_id: String,
+    /// `succeeded`, `failed` or `interrupted` once the run reached a
+    /// terminal state; `None` while the session has not finished.
+    pub outcome: Option<String>,
+    /// Permission requests the session is waiting on, empty when none.
+    pub permissions: Vec<AgentPermissionDto>,
+    /// Why the state could not be resolved, when the service could not answer.
     pub error: Option<String>,
 }
 

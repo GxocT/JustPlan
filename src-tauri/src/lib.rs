@@ -12,6 +12,7 @@ mod settings;
 mod tasks;
 mod week;
 
+use std::collections::HashSet;
 use std::path::{Path, PathBuf};
 use std::sync::Mutex;
 
@@ -20,7 +21,8 @@ use tauri::{AppHandle, Manager, State};
 
 use crate::config::{AppConfig, ConfigPaths};
 use crate::dto::{
-    BoardDto, DatabaseInfoDto, McpStatusDto, ProjectDto, StatusDto, TaskDto, WeekViewDto,
+    AgentStatusDto, BoardDto, DatabaseInfoDto, McpStatusDto, ProjectDto, StatusDto, TaskDto,
+    WeekViewDto,
 };
 use crate::mcp::McpRuntime;
 
@@ -34,6 +36,9 @@ pub struct DatabaseState {
 pub struct AppState {
     db: Mutex<DatabaseState>,
     config_paths: ConfigPaths,
+    /// The single-flight registry for agent dispatches: one dispatch in
+    /// flight per task, so a double activation cannot send two prompts.
+    agent_in_flight: agent_dispatch::InFlight,
 }
 
 impl AppState {
@@ -113,9 +118,17 @@ fn update_project(
     name: String,
     color_index: i64,
     icon_image: Option<String>,
+    workdir: Option<String>,
 ) -> Result<ProjectDto, String> {
     state.with_conn(|conn| {
-        projects::update_project(conn, id, &name, color_index, icon_image.as_deref())
+        projects::update_project(
+            conn,
+            id,
+            &name,
+            color_index,
+            icon_image.as_deref(),
+            workdir.as_deref(),
+        )
     })
 }
 
@@ -126,7 +139,16 @@ fn read_project_image(path: String) -> Result<String, String> {
 
 #[tauri::command]
 fn delete_project(state: State<AppState>, id: i64) -> Result<(), String> {
-    state.with_conn(|conn| projects::delete_project(conn, id))
+    // Interrupt the project's active runs before the cascade takes the
+    // tasks and their mappings away; best-effort — no registration means
+    // nothing to interrupt.
+    let registration = crate::opencode::service::registration_path().ok();
+    state.with_conn(|conn| {
+        if let Some(path) = registration.as_deref() {
+            agent_dispatch::before_project_delete(conn, path, id);
+        }
+        projects::delete_project(conn, id)
+    })
 }
 
 #[tauri::command]
@@ -152,7 +174,15 @@ fn update_task(
 
 #[tauri::command]
 fn delete_task(state: State<AppState>, id: i64) -> Result<(), String> {
-    state.with_conn(|conn| tasks::delete_task(conn, id))
+    // Interrupt the task's active run before the delete cascades its
+    // mapping away; best-effort — no registration means nothing to interrupt.
+    let registration = crate::opencode::service::registration_path().ok();
+    state.with_conn(|conn| {
+        if let Some(path) = registration.as_deref() {
+            agent_dispatch::before_task_delete(conn, path, id);
+        }
+        tasks::delete_task(conn, id)
+    })
 }
 
 #[tauri::command]
@@ -243,6 +273,45 @@ fn mcp_set_port(
     mcp_justplan::set_mcp_port(&state, &runtime, handler, port)
 }
 
+/// Dispatches a task into its OpenCode session: the frontend renders the
+/// prompt and sends the text; the backend owns the session lifecycle and the
+/// mapping. The board column is never moved by the outcome.
+#[tauri::command]
+fn agent_dispatch(
+    state: State<AppState>,
+    task_id: i64,
+    prompt_text: String,
+) -> Result<(), String> {
+    let registration = crate::opencode::service::registration_path()
+        .map_err(|error| error.to_string())?;
+    state.with_conn(|conn| {
+        agent_dispatch::dispatch(
+            conn,
+            &registration,
+            task_id,
+            &prompt_text,
+            &state.agent_in_flight,
+        )
+    })
+}
+
+/// Interrupts the running session of a task; the task stays in its column.
+#[tauri::command]
+fn agent_interrupt(state: State<AppState>, task_id: i64) -> Result<(), String> {
+    let registration = crate::opencode::service::registration_path()
+        .map_err(|error| error.to_string())?;
+    state.with_conn(|conn| agent_dispatch::interrupt(conn, &registration, task_id))
+}
+
+/// Resolves every mapped task's current agent state from the service — the
+/// resync source after a restart or a connection gap.
+#[tauri::command]
+fn agent_statuses(state: State<AppState>) -> Result<Vec<AgentStatusDto>, String> {
+    let registration = crate::opencode::service::registration_path()
+        .map_err(|error| error.to_string())?;
+    state.with_conn(|conn| agent_dispatch::agent_statuses(conn, &registration))
+}
+
 #[cfg_attr(mobile, tauri::mobile_entry_point)]
 pub fn run() {
     tauri::Builder::default()
@@ -283,6 +352,7 @@ pub fn run() {
                     path: handle.path,
                 }),
                 config_paths,
+                agent_in_flight: Mutex::new(HashSet::new()),
             });
             // MCP lifecycle: the runtime is managed state; an enabled
             // preference starts the listener now, and a bind failure is
@@ -326,7 +396,10 @@ pub fn run() {
             load_database,
             mcp_status,
             mcp_set_enabled,
-            mcp_set_port
+            mcp_set_port,
+            agent_dispatch,
+            agent_interrupt,
+            agent_statuses
         ])
         .run(tauri::generate_context!())
         .expect("error while running tauri application");
@@ -581,6 +654,7 @@ mod tests {
                 path: handle.path,
             }),
             config_paths: ConfigPaths::new(&root.join("config"), &root.join("config-app")),
+            agent_in_flight: Mutex::new(HashSet::new()),
         }
     }
 

@@ -45,6 +45,29 @@ pub(crate) enum RegistrationError {
     Malformed,
 }
 
+impl std::fmt::Display for RegistrationError {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        match self {
+            RegistrationError::NoUserProfile => write!(
+                f,
+                "USERPROFILE is not set; the OpenCode service cannot be located"
+            ),
+            RegistrationError::Missing => write!(
+                f,
+                "OpenCode is not running: start OpenCode and try again"
+            ),
+            RegistrationError::Io => write!(
+                f,
+                "the OpenCode registration file could not be read; restart OpenCode"
+            ),
+            RegistrationError::Malformed => write!(
+                f,
+                "the OpenCode registration file is not valid; restart OpenCode"
+            ),
+        }
+    }
+}
+
 impl Registration {
     /// Parses the registration JSON. The `url` wildcard host is rewritten
     /// here, so a parsed registration is always dialable.
