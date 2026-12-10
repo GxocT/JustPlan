@@ -111,6 +111,7 @@ export const ru: Catalog = {
   "settings.integration.connected": (version: string) => `Подключено (${version})`,
   "settings.integration.testing": "Проверка…",
   "settings.integration.off": "Выключено",
+  "settings.integration.noResult": "Нет результата",
   "settings.integration.reason.notRunning":
     "OpenCode не запущен: запустите OpenCode и повторите попытку",
   "settings.integration.reason.invalidRegistration":

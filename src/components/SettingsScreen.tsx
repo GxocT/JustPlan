@@ -159,9 +159,9 @@ export function SettingsScreen({
     }
   }
 
-  // The connection indicator: off and testing share the neutral dot, success
-  // the green one, failure the red one — the task-card dot's tones. The label
-  // carries the meaning; the dot is decorative.
+  // The connection indicator: off, testing and no-result share the neutral
+  // dot, success the green one, failure the red one — the task-card dot's
+  // tones. The label carries the meaning; the dot is decorative.
   const indicator = (() => {
     if (testing) {
       return {
@@ -194,10 +194,12 @@ export function SettingsScreen({
         tone: "text-danger",
       };
     }
-    // Enabled with no result yet: the automatic test is about to run.
+    // Enabled with no result: no test is running and none has a result —
+    // the test command itself was rejected, or a result has not arrived.
+    // A neutral no-result state, never a false "Testing…" (spec).
     return {
       dot: "bg-muted",
-      label: t("settings.integration.testing"),
+      label: t("settings.integration.noResult"),
       tone: "text-muted",
     };
   })();

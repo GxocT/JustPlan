@@ -7,7 +7,7 @@
 //! live here; `lib.rs` keeps thin delegating commands and state wiring.
 
 use std::collections::HashSet;
-use std::path::Path;
+use std::path::{Path, PathBuf};
 use std::sync::Mutex;
 use std::sync::mpsc;
 
@@ -80,6 +80,27 @@ pub(crate) const DEFAULT_PROVIDER: &str = "opencode";
 /// other dispatch error.
 pub(crate) const DISABLED_ERROR: &str = "agent integration is disabled";
 
+/// The agent providers the application implements: the typed form of the
+/// stored [`PROVIDER_KEY`] setting (design D2). The selector offers exactly
+/// these, and every agent command resolves the stored value through
+/// [`Provider::parse`] — a provider outside the set is refused, never acted
+/// on. The enum grows as providers are implemented.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) enum Provider {
+    OpenCode,
+}
+
+impl Provider {
+    /// Parses a stored provider value. Only the implemented providers parse;
+    /// anything else is refused with the message the commands surface.
+    pub(crate) fn parse(value: &str) -> Result<Provider, String> {
+        match value {
+            DEFAULT_PROVIDER => Ok(Provider::OpenCode),
+            other => Err(format!("the agent provider {other} is not implemented")),
+        }
+    }
+}
+
 /// Reads the stored integration preference: the enabled flag and the
 /// selected provider. A missing flag or an empty provider falls back to the
 /// defaults — off / OpenCode — the same absent-means-default rule the MCP
@@ -104,10 +125,22 @@ pub(crate) fn set_integration_enabled(conn: &Connection, enabled: bool) -> Resul
     )
 }
 
-/// Persists the selected provider. The selector offers the implemented
-/// providers only; the value is stored as chosen.
+/// Persists the selected provider. The write path validates through
+/// [`Provider::parse`]: an unimplemented value is refused and the stored
+/// selection remains (spec). The read side keeps the absent/empty-means-
+/// default fallback for hand-edited databases, so existing databases are
+/// untouched.
 pub(crate) fn set_provider(conn: &Connection, provider: &str) -> Result<(), String> {
+    Provider::parse(provider)?;
     crate::settings::set_setting(conn, PROVIDER_KEY, provider)
+}
+
+/// The single provider check for all five agent commands (design D2): reads
+/// the stored provider through [`read_integration`]'s fallback and parses it.
+/// An unimplemented stored selection is refused before any service call.
+pub(crate) fn require_supported_provider(conn: &Connection) -> Result<Provider, String> {
+    let (_, provider) = read_integration(conn)?;
+    Provider::parse(&provider)
 }
 
 /// The gate every agent command passes first (design D3): while the
@@ -120,6 +153,30 @@ pub(crate) fn require_integration_enabled(conn: &Connection) -> Result<(), Strin
     } else {
         Err(DISABLED_ERROR.to_string())
     }
+}
+
+/// The shared refusal for every agent command (design D3): the integration
+/// must be on, and the stored provider must be implemented. The four service
+/// commands run this first, before any service call; the connection test runs
+/// only the provider half — testing is how the integration gets turned on.
+pub(crate) fn integration_gate(conn: &Connection) -> Result<(), String> {
+    require_integration_enabled(conn)?;
+    require_supported_provider(conn)?;
+    Ok(())
+}
+
+/// The four service commands' shared wiring (design D3): gate, then resolve
+/// the registration, then act. The resolver and the action are injected so
+/// the ordering is unit-testable behaviorally — the refusal happens before
+/// either runs, and the action receives the resolved path.
+pub(crate) fn gated_call<T>(
+    conn: &Connection,
+    resolve_registration: impl FnOnce() -> Result<PathBuf, String>,
+    action: impl FnOnce(&Connection, &Path) -> Result<T, String>,
+) -> Result<T, String> {
+    integration_gate(conn)?;
+    let registration = resolve_registration()?;
+    action(conn, &registration)
 }
 
 // ---- the connection test ----
@@ -548,12 +605,33 @@ pub(crate) fn resync_statuses(
     }
 }
 
+/// Drains the stream messages until the stop flag is set or the sender drops
+/// (design D1): every received message is checked against the stop flag
+/// first, so a pipeline that was stopped forwards nothing more — even while
+/// its stream thread is still alive on a healthy read. Breaking leaves the
+/// receiver for the caller to drop, so the stream thread's next send fails
+/// and it ends.
+fn drain_until_stopped(
+    receiver: &mpsc::Receiver<StreamMessage>,
+    stopper: &EventHandle,
+    mut handle: impl FnMut(StreamMessage),
+) {
+    while let Ok(message) = receiver.recv() {
+        if stopper.is_stopped() {
+            break;
+        }
+        handle(message);
+    }
+}
+
 /// Starts the event pipeline: the client's stream thread plus a consumer
 /// thread that filters frames by mapped session, emits `agent-event` to the
 /// frontend, resyncs after every gap and pushes the initial statuses at
 /// startup. A database switch is picked up because the consumer re-reads
 /// the mappings from the live connection per message; the pipeline never
-/// holds a connection or a mapping across messages.
+/// holds a connection or a mapping across messages. While the pipeline is
+/// stopped the consumer forwards nothing more (design D1): off stops
+/// tracking even when the stream thread outlives the stop signal.
 ///
 /// Returns the stream's stop handle for the managed lifecycle state (design
 /// D4), or `None` when the registration path cannot be resolved: without it
@@ -578,14 +656,18 @@ pub(crate) fn spawn_event_pipeline(app: AppHandle) -> Option<EventHandle> {
     std::thread::spawn(move || {
         let sink = AppSink(app.clone());
         // The initial push: the frontend also fetches statuses on board
-        // load; this covers windows and late listeners.
-        let startup = app
-            .state::<AppState>()
-            .with_conn(|conn| Ok(resync_statuses(&sink, conn, &registration_path)));
-        if let Err(error) = startup {
-            eprintln!("agent_dispatch: the startup status push failed: {error}");
+        // load; this covers windows and late listeners. A pipeline already
+        // stopped before its first message pushes nothing — off stops
+        // tracking, even here (design D1).
+        if !stopper.is_stopped() {
+            let startup = app
+                .state::<AppState>()
+                .with_conn(|conn| Ok(resync_statuses(&sink, conn, &registration_path)));
+            if let Err(error) = startup {
+                eprintln!("agent_dispatch: the startup status push failed: {error}");
+            }
         }
-        for message in receiver {
+        drain_until_stopped(&receiver, &stopper, |message| {
             let outcome = app.state::<AppState>().with_conn(|conn| match message {
                 StreamMessage::Event(frame) => {
                     forward_event(&sink, conn, &frame);
@@ -599,8 +681,9 @@ pub(crate) fn spawn_event_pipeline(app: AppHandle) -> Option<EventHandle> {
             if let Err(error) = outcome {
                 eprintln!("agent_dispatch: event handling failed: {error}");
             }
-        }
-        // The receiver is gone: the stream thread ended; signal it too.
+        });
+        // The drain ended: the stream thread ended or the stop was signalled;
+        // signal it too, so the stream winds down as well.
         stopper.stop();
     });
     Some(stream)
@@ -1504,6 +1587,35 @@ mod tests {
         assert_eq!(payloads[0]["event"], json!("permission.asked"));
     }
 
+    #[test]
+    fn a_message_delivered_after_the_stop_flag_is_not_handled_and_the_loop_breaks() {
+        let (sender, receiver) = std::sync::mpsc::channel();
+        let stopper = EventHandle::detached();
+        let handled = Arc::new(Mutex::new(0));
+        // Two messages are queued and the stop is already signalled: the
+        // loop breaks on the first received message instead of handling it,
+        // and returns without draining the channel.
+        sender.send(StreamMessage::Gap).unwrap();
+        stopper.stop();
+        sender.send(StreamMessage::Gap).unwrap();
+        drop(sender);
+        let counter = Arc::clone(&handled);
+        drain_until_stopped(&receiver, &stopper, move |_| {
+            *counter.lock().unwrap() += 1;
+        });
+        assert_eq!(*handled.lock().unwrap(), 0);
+    }
+
+    #[test]
+    fn the_drain_loop_ends_when_the_sender_is_dropped() {
+        let (sender, receiver) = std::sync::mpsc::channel();
+        let stopper = EventHandle::detached();
+        drop(sender);
+        // A disconnected channel ends the drain: the loop returns instead of
+        // blocking on a receiver that can never deliver again.
+        drain_until_stopped(&receiver, &stopper, |_| {});
+    }
+
     // ---- the integration settings ----
 
     #[test]
@@ -1527,9 +1639,50 @@ mod tests {
         // Turning the flag off persists; the stored values are read back.
         set_integration_enabled(&conn, false).unwrap();
         assert!(!read_integration(&conn).unwrap().0);
-        // An empty provider falls back to the default, never travels empty.
-        set_provider(&conn, "").unwrap();
+        // The write path refuses an unimplemented value (the selector never
+        // sends one, but the database can be hand-edited); the read side
+        // keeps the empty-means-default fallback, so an empty stored value
+        // reads as the default, never empty.
+        crate::settings::set_setting(&conn, PROVIDER_KEY, "").unwrap();
         assert_eq!(read_integration(&conn).unwrap().1, DEFAULT_PROVIDER);
+    }
+
+    #[test]
+    fn the_provider_parse_accepts_only_the_implemented_provider() {
+        assert_eq!(Provider::parse("opencode").unwrap(), Provider::OpenCode);
+        for value in ["claude", "pi", "", "OPENCODE", "opencode2"] {
+            let error = Provider::parse(value).unwrap_err();
+            assert_eq!(
+                error,
+                format!("the agent provider {value} is not implemented")
+            );
+        }
+    }
+
+    #[test]
+    fn set_provider_refuses_an_unimplemented_value_and_keeps_the_selection() {
+        let conn = seeded_db("integration-provider-refused");
+        set_provider(&conn, "opencode").unwrap();
+        let error = set_provider(&conn, "claude").unwrap_err();
+        assert_eq!(error, "the agent provider claude is not implemented");
+        // The refused write left the stored selection untouched.
+        assert_eq!(read_integration(&conn).unwrap().1, DEFAULT_PROVIDER);
+    }
+
+    #[test]
+    fn the_provider_check_reads_the_stored_selection_through_its_fallback() {
+        let conn = seeded_db("integration-provider-check");
+        // Absent: the default parses.
+        assert_eq!(require_supported_provider(&conn).unwrap(), Provider::OpenCode);
+        // Hand-edited empty: the read-side fallback parses as the default.
+        crate::settings::set_setting(&conn, PROVIDER_KEY, "").unwrap();
+        assert_eq!(require_supported_provider(&conn).unwrap(), Provider::OpenCode);
+        // An unimplemented stored value is refused.
+        crate::settings::set_setting(&conn, PROVIDER_KEY, "claude").unwrap();
+        assert_eq!(
+            require_supported_provider(&conn).unwrap_err(),
+            "the agent provider claude is not implemented"
+        );
     }
 
     #[test]
@@ -1567,6 +1720,91 @@ mod tests {
         assert_eq!(error, DISABLED_ERROR);
         set_integration_enabled(&conn, true).unwrap();
         require_integration_enabled(&conn).unwrap();
+    }
+
+    #[test]
+    fn the_gate_refuses_while_off_and_calls_neither_the_resolver_nor_the_action() {
+        let conn = seeded_db("gated-call-off");
+        let mut resolved = 0;
+        let mut acted = 0;
+        let error = gated_call(
+            &conn,
+            || {
+                resolved += 1;
+                Ok(PathBuf::from("service.json"))
+            },
+            |_conn, _registration| {
+                acted += 1;
+                Ok(())
+            },
+        )
+        .unwrap_err();
+        assert_eq!(error, DISABLED_ERROR);
+        assert_eq!(resolved, 0);
+        assert_eq!(acted, 0);
+    }
+
+    #[test]
+    fn the_gate_refuses_an_unimplemented_provider_and_calls_neither_seam() {
+        let conn = seeded_db("gated-call-bad-provider");
+        set_integration_enabled(&conn, true).unwrap();
+        // The stored selection is unimplemented (hand-edited database): the
+        // refusal is the provider error, before the registration or the call.
+        crate::settings::set_setting(&conn, PROVIDER_KEY, "claude").unwrap();
+        let mut resolved = 0;
+        let mut acted = 0;
+        let error = gated_call(
+            &conn,
+            || {
+                resolved += 1;
+                Ok(PathBuf::from("service.json"))
+            },
+            |_conn, _registration| {
+                acted += 1;
+                Ok(())
+            },
+        )
+        .unwrap_err();
+        assert_eq!(error, "the agent provider claude is not implemented");
+        assert_eq!(resolved, 0);
+        assert_eq!(acted, 0);
+    }
+
+    #[test]
+    fn a_resolver_error_propagates_and_the_action_is_not_called() {
+        let conn = seeded_db("gated-call-resolver-error");
+        set_integration_enabled(&conn, true).unwrap();
+        let mut acted = 0;
+        let error = gated_call(
+            &conn,
+            || Err("the OpenCode service registration is not usable".to_string()),
+            |_conn, _registration| {
+                acted += 1;
+                Ok(())
+            },
+        )
+        .unwrap_err();
+        assert_eq!(error, "the OpenCode service registration is not usable");
+        assert_eq!(acted, 0);
+    }
+
+    #[test]
+    fn a_resolved_path_reaches_the_action_and_its_result_returns() {
+        let conn = seeded_db("gated-call-ok");
+        set_integration_enabled(&conn, true).unwrap();
+        let path = real_dir("gated-call-ok-registration");
+        let mut seen: Option<PathBuf> = None;
+        let result: String = gated_call(
+            &conn,
+            || Ok(PathBuf::from(&path)),
+            |_conn, registration| {
+                seen = Some(registration.to_path_buf());
+                Ok("done".to_string())
+            },
+        )
+        .unwrap();
+        assert_eq!(result, "done");
+        assert_eq!(seen, Some(PathBuf::from(&path)));
     }
 
     // ---- the connection test ----
