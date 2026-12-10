@@ -30,6 +30,7 @@ const catalog = {
   "empty.hint": "Add your first project with the “+” button at the top of the rail.",
   "week.collapse": "Collapse week strip",
   "week.expand": "Expand week strip",
+  "week.summary.toDoCount": (n: string) => `${n} tasks in To-Do`,
   "dialog.addProject.title": "New project",
   "dialog.name.placeholder": "Project name",
   "dialog.action.save": "Save",

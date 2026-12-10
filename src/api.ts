@@ -17,7 +17,6 @@ import type {
 } from "./types";
 
 export const SETTINGS_KEYS = {
-  weekCollapsed: "week_collapsed",
   lastActiveProject: "last_active_project",
   theme: "theme",
   language: "language",

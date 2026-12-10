@@ -92,7 +92,9 @@ export default function App() {
   const [activeProjectId, setActiveProjectId] = useState<number | null>(null);
   const [board, setBoard] = useState<BoardDto | null>(null);
   const [weekView, setWeekView] = useState<WeekViewDto | null>(null);
-  const [weekCollapsed, setWeekCollapsed] = useState(false);
+  // Session-only: the strip always starts collapsed and the state is never
+  // persisted, so a restart shows it collapsed again.
+  const [weekCollapsed, setWeekCollapsed] = useState(true);
   const [theme, setTheme] = useState<Theme>("light");
   const themeExplicit = useRef(false);
   const [detail, setDetail] = useState<DetailState | null>(null);
@@ -229,7 +231,6 @@ export default function App() {
     void (async () => {
       const [
         list,
-        collapsed,
         lastActive,
         week,
         storedLanguage,
@@ -241,7 +242,6 @@ export default function App() {
         integrationStored,
       ] = await Promise.all([
         api.listProjects(),
-        api.getSetting(SETTINGS_KEYS.weekCollapsed),
         api.getSetting(SETTINGS_KEYS.lastActiveProject),
         api.getWeekView(),
         api.getSetting(SETTINGS_KEYS.language),
@@ -256,7 +256,6 @@ export default function App() {
         setLanguage(storedLanguage);
       }
       setProjects(list);
-      setWeekCollapsed(collapsed === "1");
       setWeekView(week);
       setDbInfo(info);
       // Sanitize-on-load: a missing or corrupted row falls back to the
@@ -537,10 +536,8 @@ export default function App() {
     await api.setSetting(SETTINGS_KEYS.theme, next);
   }
 
-  async function toggleCollapse() {
-    const next = !weekCollapsed;
-    setWeekCollapsed(next);
-    await api.setSetting(SETTINGS_KEYS.weekCollapsed, next ? "1" : "0");
+  function toggleCollapse() {
+    setWeekCollapsed((prev) => !prev);
   }
 
   function changeLanguage(next: Language) {
@@ -550,12 +547,13 @@ export default function App() {
 
   // Single reload path after a database switch: every piece of persisted state
   // comes from the newly active database, and `dataEpoch` refetches the board
-  // even when project ids overlap between the two databases.
+  // even when project ids overlap between the two databases. The week strip's
+  // collapse state is session-only and deliberately stays untouched here: a
+  // switch is not an app start.
   const reloadAll = useCallback(async () => {
     const [
       info,
       list,
-      collapsed,
       lastActive,
       week,
       storedLanguage,
@@ -566,7 +564,6 @@ export default function App() {
     ] = await Promise.all([
       api.getDatabaseInfo(),
       api.listProjects(),
-      api.getSetting(SETTINGS_KEYS.weekCollapsed),
       api.getSetting(SETTINGS_KEYS.lastActiveProject),
       api.getWeekView(),
       api.getSetting(SETTINGS_KEYS.language),
@@ -577,7 +574,6 @@ export default function App() {
     ]);
     setDbInfo(info);
     setProjects(list);
-    setWeekCollapsed(collapsed === "1");
     setWeekView(week);
     setAgentPrompt(storedAgentPrompt(agentPromptStored));
     setAgentDispatchPrompt(storedAgentDispatchPrompt(agentDispatchPromptStored));

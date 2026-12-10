@@ -33,6 +33,7 @@ export const ru: Catalog = {
   "empty.hint": "Добавьте первый проект кнопкой «+» в верхней части панели.",
   "week.collapse": "Свернуть неделю",
   "week.expand": "Развернуть неделю",
+  "week.summary.toDoCount": (n: string) => `To-Do: ${n}`,
   "dialog.addProject.title": "Новый проект",
   "dialog.name.placeholder": "Название проекта",
   "dialog.action.save": "Сохранить",
