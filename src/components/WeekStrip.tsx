@@ -103,9 +103,9 @@ export function WeekStrip({ view, projects, collapsed, onToggleCollapse, onOpenT
                         <span
                           key={project.id}
                           className={cn(
-                            "grid size-5 shrink-0 place-items-center overflow-hidden rounded-full border-[1.5px] border-raised",
+                            "grid size-5 shrink-0 place-items-center overflow-hidden rounded-full border border-raised",
                             !project.iconImage && chipClass(project.colorIndex),
-                            index > 0 && "-ml-[3px]",
+                            index > 0 && "-ml-2",
                             STACK_Z_INDEX[index],
                           )}
                         >
