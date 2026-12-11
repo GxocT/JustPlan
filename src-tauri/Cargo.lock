@@ -1955,6 +1955,7 @@ dependencies = [
  "justplan-core",
  "justplan-protocol",
  "rusqlite",
+ "serde",
  "serde_json",
 ]
 

@@ -5,7 +5,7 @@
 //! atomic with respect to every other request. Reads take the same lock, so a
 //! statement never observes a half-applied transaction from a sibling thread.
 
-use std::path::Path;
+use std::path::{Path, PathBuf};
 use std::sync::{Mutex, MutexGuard};
 
 use justplan_core::db::{self, DbHandle};
@@ -13,6 +13,7 @@ use rusqlite::Connection;
 
 /// The process's database: the only place the server holds a connection.
 pub struct Database {
+    path: PathBuf,
     conn: Mutex<Connection>,
 }
 
@@ -27,8 +28,15 @@ impl Database {
     /// [`startup`]: crate::startup
     pub fn from_handle(handle: DbHandle) -> Self {
         Self {
+            path: handle.path,
             conn: Mutex::new(handle.conn),
         }
+    }
+
+    /// The file the server serves; the client reports it in the database
+    /// info operation.
+    pub fn path(&self) -> &Path {
+        &self.path
     }
 
     /// Runs `work` under the connection lock. The closure returns the same

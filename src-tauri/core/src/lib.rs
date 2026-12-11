@@ -5,6 +5,7 @@
 //! Tauri client share one implementation. The wire types both sides exchange
 //! live in `justplan-protocol` and are re-exported as [`dto`].
 
+pub mod agent_mappings;
 pub mod config;
 pub mod db;
 pub mod mcp;

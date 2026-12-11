@@ -97,6 +97,7 @@ mod tests {
             &server_config(0),
             PlannerHandler::shared(Arc::clone(&db)),
             TOKEN.to_string(),
+            Arc::clone(&db),
         )
         .expect("the ephemeral bind must succeed");
         (handle, db)

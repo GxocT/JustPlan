@@ -169,6 +169,25 @@ pub struct AgentConnectionDto {
     pub reason: Option<String>,
 }
 
+/// The task-to-agent-session mapping: one row of `agent_runs` as the client
+/// API exchanges it. The directory is what makes a changed working directory
+/// start a fresh session.
+#[derive(Serialize, Deserialize, Clone, Debug, PartialEq)]
+#[serde(rename_all = "camelCase")]
+pub struct AgentMappingDto {
+    pub task_id: i64,
+    pub session_id: String,
+    pub directory: String,
+}
+
+/// The body every failed client API call returns. The HTTP status carries the
+/// failure class; the message is the domain error string unchanged, the same
+/// one the corresponding application command produced before the split.
+#[derive(Serialize, Deserialize, Clone, Debug, PartialEq)]
+pub struct ApiErrorDto {
+    pub error: String,
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -233,6 +252,17 @@ mod tests {
         );
         let back: StatusDto = serde_json::from_value(value).unwrap();
         assert_eq!(back, status);
+    }
+
+    #[test]
+    fn the_api_error_body_keeps_the_domain_message_verbatim() {
+        let body = ApiErrorDto {
+            error: "task title must not be empty".to_string(),
+        };
+        let value = serde_json::to_value(&body).unwrap();
+        assert_eq!(value, serde_json::json!({ "error": "task title must not be empty" }));
+        let back: ApiErrorDto = serde_json::from_value(value).unwrap();
+        assert_eq!(back, body);
     }
 
     #[test]

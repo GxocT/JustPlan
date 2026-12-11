@@ -25,6 +25,9 @@ use justplan_core::mcp::http::{
 };
 use justplan_core::mcp::{ServerConfig, ToolHandler};
 
+use crate::api;
+use crate::database::Database;
+
 /// The liveness probe: unauthenticated, version-bearing, data-free.
 pub const HEALTH_PATH: &str = "/api/health";
 /// Every client RPC operation lives under this prefix.
@@ -77,6 +80,7 @@ pub fn start(
     config: &ServerConfig,
     handler: Arc<dyn ToolHandler>,
     token: String,
+    db: Arc<Database>,
 ) -> Result<ServerHandle, String> {
     let bind = SocketAddrV4::new(Ipv4Addr::LOCALHOST, config.port);
     let listener = TcpListener::bind(bind)
@@ -99,6 +103,7 @@ pub fn start(
                 owned_config,
                 token.into(),
                 registry_for_thread,
+                db,
             )
         })
         .map_err(|e| format!("could not start the listener thread: {e}"))?;
@@ -128,12 +133,13 @@ impl Listener {
         config: &ServerConfig,
         handler: Arc<dyn ToolHandler>,
         token: String,
+        db: Arc<Database>,
     ) -> Result<SocketAddr, String> {
         let mut inner = self.lock();
         if let Some(previous) = inner.take() {
             previous.stop();
         }
-        let handle = start(config, handler, token)?;
+        let handle = start(config, handler, token, db)?;
         let addr = handle.addr();
         inner.replace(handle);
         Ok(addr)
@@ -161,6 +167,7 @@ fn accept_loop(
     config: ServerConfig,
     token: Arc<str>,
     in_flight: Arc<Mutex<Vec<JoinHandle<()>>>>,
+    db: Arc<Database>,
 ) {
     // Non-blocking accept plus a short sleep: `stop` only sets the flag and
     // joins, so it never needs the listener to be able to accept.
@@ -184,8 +191,9 @@ fn accept_loop(
         let connection_handler = Arc::clone(&handler);
         let connection_config = ServerConfig::clone(&config);
         let connection_token = Arc::clone(&token);
+        let connection_db = Arc::clone(&db);
         let Ok(duplicate) = stream.try_clone() else {
-            serve_connection(&mut stream, &handler, &config, &token);
+            serve_connection(&mut stream, &handler, &config, &token, &db);
             continue;
         };
         let spawned = std::thread::Builder::new()
@@ -197,6 +205,7 @@ fn accept_loop(
                     &connection_handler,
                     &connection_config,
                     &connection_token,
+                    &connection_db,
                 )
             });
         match spawned {
@@ -205,7 +214,7 @@ fn accept_loop(
                 registry.retain(|handle| !handle.is_finished());
                 registry.push(handle);
             }
-            Err(_) => serve_connection(&mut stream, &handler, &config, &token),
+            Err(_) => serve_connection(&mut stream, &handler, &config, &token, &db),
         }
     }
 }
@@ -216,6 +225,7 @@ fn serve_connection(
     handler: &Arc<dyn ToolHandler>,
     config: &ServerConfig,
     token: &str,
+    db: &Database,
 ) {
     let _ = stream.set_read_timeout(Some(SOCKET_TIMEOUT));
     let _ = stream.set_write_timeout(Some(SOCKET_TIMEOUT));
@@ -260,9 +270,24 @@ fn serve_connection(
     }
 
     if head.path.starts_with(API_PREFIX) {
-        // The operation table arrives in the client API step; the route is
-        // authenticated and recognized already.
-        let _ = http::write_response(stream, 404, None, &[], b"");
+        let operation = head.path[API_PREFIX.len()..]
+            .split('?')
+            .next()
+            .unwrap_or_default();
+        if operation.is_empty() || operation.contains('/') {
+            let (status, payload) = api::rejection(404, "unknown operation");
+            let _ = http::write_response(stream, status, Some("application/json"), &[], &payload);
+            return;
+        }
+        if head.method != "POST" {
+            let _ = http::write_response(stream, 405, None, &[("Allow", "POST")], b"");
+            return;
+        }
+        let (status, payload) = match read_body(stream, &head, &buffered) {
+            Ok(body) => api::handle(db, operation, &body),
+            Err((status, message)) => api::rejection(status, &message),
+        };
+        let _ = http::write_response(stream, status, Some("application/json"), &[], &payload);
         return;
     }
 
@@ -302,6 +327,44 @@ fn drain_body(stream: &mut TcpStream, head: &RequestHead, buffered: &[u8]) {
     }
     let mut limited = (&mut *stream).take(remaining as u64);
     let _ = std::io::copy(&mut limited, &mut std::io::sink());
+}
+
+/// Reads the declared body for the API route. The bytes the head reader
+/// already buffered are consumed first; anything past `Content-Length` is
+/// ignored, because one request per connection is the only contract.
+fn read_body(
+    stream: &mut TcpStream,
+    head: &RequestHead,
+    buffered: &[u8],
+) -> Result<Vec<u8>, (u16, String)> {
+    let length = match head.header("Content-Length") {
+        Some(value) => value
+            .parse::<usize>()
+            .map_err(|_| (400, "invalid Content-Length".to_string()))?,
+        None => 0,
+    };
+    if length > MAX_BODY_BYTES {
+        return Err((413, "request body too large".to_string()));
+    }
+    let body_start = head_end(buffered).unwrap_or(buffered.len());
+    let mut body: Vec<u8> = buffered.get(body_start..).unwrap_or_default().to_vec();
+    if body.len() > length {
+        body.truncate(length);
+    }
+    let mut remaining = length - body.len();
+    let mut chunk = [0u8; HEAD_CHUNK];
+    while remaining > 0 {
+        let wanted = remaining.min(HEAD_CHUNK);
+        let read = stream
+            .read(&mut chunk[..wanted])
+            .map_err(|_| (400, "could not read the request body".to_string()))?;
+        if read == 0 {
+            return Err((400, "the request body ended early".to_string()));
+        }
+        body.extend_from_slice(&chunk[..read]);
+        remaining -= read;
+    }
+    Ok(body)
 }
 
 /// Why reading the head failed. `Io` covers EOF, a timeout and a closed peer;
@@ -490,8 +553,21 @@ mod tests {
         }
     }
 
+    /// A fresh database the API route can answer from; the listener tests
+    /// exercise MCP and auth, so an empty planner is enough.
+    fn database() -> Arc<Database> {
+        static NEXT: AtomicUsize = AtomicUsize::new(0);
+        let tag = format!("listener-db-{}", NEXT.fetch_add(1, Ordering::Relaxed));
+        let root = justplan_core::db::temp_dir(&tag);
+        Arc::new(
+            Database::open_at(&root.join(justplan_core::db::DB_FILE_NAME))
+                .expect("the temporary database must open"),
+        )
+    }
+
     fn start_with(handler: Arc<dyn ToolHandler>) -> ServerHandle {
-        start(&config(0), handler, TOKEN.to_string()).expect("the ephemeral bind must succeed")
+        start(&config(0), handler, TOKEN.to_string(), database())
+            .expect("the ephemeral bind must succeed")
     }
 
     fn round_trip(addr: SocketAddr, raw: &str) -> String {
@@ -604,15 +680,15 @@ mod tests {
         );
         assert!(denied.starts_with("HTTP/1.1 401 Unauthorized"), "{denied}");
 
-        // Authenticated but not yet an operation: the route exists, the
-        // operation table arrives with the client API.
+        // Authenticated: the operation runs against the listener's database.
         let allowed = round_trip(
             handle.addr(),
             &format!(
                 "POST /api/project_list HTTP/1.1\r\nAuthorization: Bearer {TOKEN}\r\nContent-Length: 2\r\n\r\n{{}}"
             ),
         );
-        assert!(allowed.starts_with("HTTP/1.1 404 Not Found"), "{allowed}");
+        assert!(allowed.starts_with("HTTP/1.1 200 OK"), "{allowed}");
+        assert!(allowed.ends_with("[]"), "{allowed}");
         handle.stop();
     }
 
@@ -689,7 +765,12 @@ mod tests {
         let blocker = TcpListener::bind(SocketAddrV4::new(Ipv4Addr::LOCALHOST, 0)).unwrap();
         let port = blocker.local_addr().unwrap().port();
 
-        let error = match start(&config(port), Arc::new(Echo), TOKEN.to_string()) {
+        let error = match start(
+            &config(port),
+            Arc::new(Echo),
+            TOKEN.to_string(),
+            database(),
+        ) {
             Ok(_) => panic!("a taken port must fail the synchronous bind"),
             Err(error) => error,
         };
@@ -703,14 +784,19 @@ mod tests {
     fn stop_releases_the_port_for_a_restart() {
         let listener = Listener::new();
         let addr = listener
-            .start(&config(0), Arc::new(Echo), TOKEN.to_string())
+            .start(&config(0), Arc::new(Echo), TOKEN.to_string(), database())
             .unwrap();
         assert!(listener.is_running());
         listener.stop();
         assert!(!listener.is_running());
 
         let rebound = listener
-            .start(&config(addr.port()), Arc::new(Echo), TOKEN.to_string())
+            .start(
+                &config(addr.port()),
+                Arc::new(Echo),
+                TOKEN.to_string(),
+                database(),
+            )
             .expect("the stopped listener must release the port");
         assert_eq!(rebound.port(), addr.port());
         listener.stop();

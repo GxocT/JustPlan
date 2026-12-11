@@ -8,6 +8,7 @@ description = "The standalone JustPlan server process"
 justplan-core = { path = "../core" }
 justplan-protocol = { path = "../protocol" }
 rusqlite = { version = "0.43", features = ["bundled"] }
+serde = "1"
 serde_json = "1"
 
 [dev-dependencies]
