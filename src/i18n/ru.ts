@@ -48,6 +48,23 @@ export const ru: Catalog = {
   "dialog.deleteTask.body":
     "Задача будет удалена с доски и из недели безвозвратно.",
   "dialog.deleteTask.confirm": "Удалить задачу",
+  "dialog.installService.title": "Установить как службу Windows?",
+  "dialog.installService.body":
+    "Портативный сервер будет остановлен и заменён службой Windows. Данные копируются в папку ProgramData, портативные копии остаются как резервные. Windows запросит разрешение.",
+  "dialog.installService.confirm": "Установить",
+  "dialog.uninstallService.title": "Удалить службу?",
+  "dialog.uninstallService.body":
+    "Служба будет остановлена и удалена. Windows запросит разрешение.",
+  "dialog.uninstallService.dataQuestion": "Что сделать с базой данных?",
+  "dialog.uninstallService.returnData": "Вернуть в папку приложения",
+  "dialog.uninstallService.keepData": "Оставить в папке ProgramData",
+  "dialog.uninstallService.confirm": "Удалить",
+  "dialog.updateServer.title": "Обновить сервер?",
+  "dialog.updateServer.bodyPortable":
+    "Версии клиента и сервера различаются. Запущенный сервер будет остановлен, обновлён и запущен заново.",
+  "dialog.updateServer.bodyService":
+    "Версии клиента и сервера различаются. Служба будет переустановлена с обновлённым сервером; Windows запросит разрешение.",
+  "dialog.updateServer.confirm": "Обновить",
   "detail.titleField": "Заголовок",
   "detail.descriptionField": "Описание",
   "detail.save": "Сохранить",
@@ -86,6 +103,7 @@ export const ru: Catalog = {
   "settings.server.dataPath": "Путь к данным",
   "settings.server.installService": "Установить как службу Windows",
   "settings.server.uninstallService": "Удалить службу",
+  "settings.server.updateAction": "Обновить",
   "settings.server.updateRequired":
     "Требуется обновление — версии клиента и сервера различаются",
   "settings.section.mcp": "Агент",

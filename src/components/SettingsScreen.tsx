@@ -1,4 +1,4 @@
-import { useEffect, useState } from "react";
+import { useEffect, useRef, useState } from "react";
 import { api } from "../api";
 import { useT, type Language, type MessageKey } from "../i18n";
 import type {
@@ -23,6 +23,10 @@ const REASON_LABEL_KEYS: Record<string, MessageKey> = {
 };
 
 type Section = "general" | "mcp";
+// The Server group's confirmation-gated actions: install the service
+// (portable mode), uninstall it (service mode), resolve the update-required
+// state (either mode).
+type ServerAction = "install" | "uninstall" | "update";
 
 interface SettingsScreenProps {
   language: Language;
@@ -79,6 +83,52 @@ export function SettingsScreen({
   // The client's own version, read once: the update-required state compares
   // it with the server-reported version (design D11).
   const [clientVersion, setClientVersion] = useState<string | null>(null);
+  // The Server group's confirmation-gated actions: which dialog is armed
+  // (null = none), the uninstall data question's answer and the last seam
+  // error. A declined prompt disarms without ever reaching the seam, so the
+  // client stays connected (spec: nothing changes).
+  const [serverAction, setServerAction] = useState<ServerAction | null>(null);
+  const [returnData, setReturnData] = useState(true);
+  const [serverActionError, setServerActionError] = useState("");
+  const installRef = useRef<HTMLDialogElement>(null);
+  const uninstallRef = useRef<HTMLDialogElement>(null);
+  const updateRef = useRef<HTMLDialogElement>(null);
+
+  // Each confirmation dialog opens itself when its action is armed; Cancel
+  // or Escape disarms without acting.
+  useEffect(() => {
+    if (serverAction === "install") installRef.current?.showModal();
+    else if (serverAction === "uninstall") uninstallRef.current?.showModal();
+    else if (serverAction === "update") updateRef.current?.showModal();
+  }, [serverAction]);
+
+  // The seam call behind a confirmed action. The elevated mechanics come
+  // with the installer and upgrade tasks (6.2–6.4, 7.1–7.2); until then
+  // the backend answers with a not-yet-available error, shown in the group.
+  async function runSeam(promise: Promise<void>) {
+    setServerActionError("");
+    try {
+      await promise;
+    } catch (error) {
+      console.error("server action rejected", error);
+      setServerActionError(String(error));
+    }
+  }
+
+  function confirmInstall() {
+    setServerAction(null);
+    void runSeam(api.installService());
+  }
+
+  function confirmUninstall() {
+    setServerAction(null);
+    void runSeam(api.uninstallService(returnData));
+  }
+
+  function confirmUpdate() {
+    setServerAction(null);
+    void runSeam(api.updateServer());
+  }
 
   // The MCP state and the client version are read fresh every time the
   // screen mounts, so the sections never show a stale server state.
@@ -281,17 +331,41 @@ export function SettingsScreen({
                     </span>
                   )}
                   {updateRequired && (
-                    <span role="status" className="mt-3 block text-xs text-danger">
-                      {t("settings.server.updateRequired")}
-                    </span>
+                    <>
+                      <span role="status" className="mt-3 block text-xs text-danger">
+                        {t("settings.server.updateRequired")}
+                      </span>
+                      {/* The resolving action for the current mode (design
+                          D11), confirmation-gated like the mode actions. */}
+                      <div className="mt-2">
+                        <button
+                          type="button"
+                          onClick={() => setServerAction("update")}
+                          className="rounded-lg border border-line px-3 py-1.5 text-sm hover:bg-sunken"
+                        >
+                          {t("settings.server.updateAction")}
+                        </button>
+                      </div>
+                    </>
+                  )}
+                  {serverActionError && (
+                    <p role="alert" className="mt-3 text-xs text-danger">
+                      {serverActionError}
+                    </p>
                   )}
                   {/* The mode's action: install in portable mode, uninstall
                       in service mode. No control stops or restarts the
-                      server (design D14); the confirmation and elevation
-                      flows come with task 5.3. */}
+                      server (design D14); both are confirmation-gated — the
+                      elevated mechanics come with the installer tasks
+                      (6.2–6.4). */}
                   <div className="mt-3">
                     <button
                       type="button"
+                      onClick={() =>
+                        setServerAction(
+                          serverStatus.mode === "service" ? "uninstall" : "install",
+                        )
+                      }
                       className="rounded-lg border border-line px-3 py-1.5 text-sm hover:bg-sunken"
                     >
                       {serverStatus.mode === "service"
@@ -463,6 +537,132 @@ export function SettingsScreen({
           </>
         )}
       </section>
+
+      {/* The Server group's confirmation dialogs. Each mounts when its
+          action is armed and the effect above opens it; a confirmed action
+          disarms and calls the seam, Cancel or Escape disarms without
+          acting. The uninstall dialog asks the data question before any
+          elevation (design D10). */}
+      {serverAction === "install" && (
+        <dialog
+          ref={installRef}
+          aria-labelledby="install-dialog-title"
+          onClose={() => setServerAction(null)}
+          className="m-auto w-96 rounded-2xl border border-line bg-raised p-4 text-ink shadow-xl backdrop:bg-black/40"
+        >
+          <h2 id="install-dialog-title" className="mb-2 text-base font-semibold">
+            {t("dialog.installService.title")}
+          </h2>
+          <p className="text-sm text-muted">{t("dialog.installService.body")}</p>
+          <div className="mt-4 flex justify-end gap-2">
+            <button
+              type="button"
+              autoFocus
+              onClick={() => setServerAction(null)}
+              className="rounded-lg border border-line px-3 py-1.5 text-sm"
+            >
+              {t("dialog.action.cancel")}
+            </button>
+            <button
+              type="button"
+              onClick={confirmInstall}
+              className="rounded-lg bg-accent px-3 py-1.5 text-sm font-medium text-on-accent"
+            >
+              {t("dialog.installService.confirm")}
+            </button>
+          </div>
+        </dialog>
+      )}
+      {serverAction === "uninstall" && (
+        <dialog
+          ref={uninstallRef}
+          aria-labelledby="uninstall-dialog-title"
+          onClose={() => setServerAction(null)}
+          className="m-auto w-96 rounded-2xl border border-line bg-raised p-4 text-ink shadow-xl backdrop:bg-black/40"
+        >
+          <h2 id="uninstall-dialog-title" className="mb-2 text-base font-semibold">
+            {t("dialog.uninstallService.title")}
+          </h2>
+          <p className="text-sm text-muted">{t("dialog.uninstallService.body")}</p>
+          {/* The data question is asked before any elevation: the choice
+              decides where the database ends up (design D10). */}
+          <fieldset className="mt-3">
+            <legend className="text-xs font-medium text-muted">
+              {t("dialog.uninstallService.dataQuestion")}
+            </legend>
+            <label className="mt-2 flex cursor-pointer items-center gap-2 text-sm">
+              <input
+                type="radio"
+                name="uninstall-data"
+                checked={returnData}
+                onChange={() => setReturnData(true)}
+                className="size-4 accent-accent"
+              />
+              {t("dialog.uninstallService.returnData")}
+            </label>
+            <label className="mt-1 flex cursor-pointer items-center gap-2 text-sm">
+              <input
+                type="radio"
+                name="uninstall-data"
+                checked={!returnData}
+                onChange={() => setReturnData(false)}
+                className="size-4 accent-accent"
+              />
+              {t("dialog.uninstallService.keepData")}
+            </label>
+          </fieldset>
+          <div className="mt-4 flex justify-end gap-2">
+            <button
+              type="button"
+              onClick={() => setServerAction(null)}
+              className="rounded-lg border border-line px-3 py-1.5 text-sm"
+            >
+              {t("dialog.action.cancel")}
+            </button>
+            <button
+              type="button"
+              onClick={confirmUninstall}
+              className="rounded-lg bg-danger px-3 py-1.5 text-sm font-medium text-white"
+            >
+              {t("dialog.uninstallService.confirm")}
+            </button>
+          </div>
+        </dialog>
+      )}
+      {serverAction === "update" && (
+        <dialog
+          ref={updateRef}
+          aria-labelledby="update-dialog-title"
+          onClose={() => setServerAction(null)}
+          className="m-auto w-96 rounded-2xl border border-line bg-raised p-4 text-ink shadow-xl backdrop:bg-black/40"
+        >
+          <h2 id="update-dialog-title" className="mb-2 text-base font-semibold">
+            {t("dialog.updateServer.title")}
+          </h2>
+          <p className="text-sm text-muted">
+            {serverStatus?.mode === "service"
+              ? t("dialog.updateServer.bodyService")
+              : t("dialog.updateServer.bodyPortable")}
+          </p>
+          <div className="mt-4 flex justify-end gap-2">
+            <button
+              type="button"
+              autoFocus
+              onClick={() => setServerAction(null)}
+              className="rounded-lg border border-line px-3 py-1.5 text-sm"
+            >
+              {t("dialog.action.cancel")}
+            </button>
+            <button
+              type="button"
+              onClick={confirmUpdate}
+              className="rounded-lg bg-accent px-3 py-1.5 text-sm font-medium text-on-accent"
+            >
+              {t("dialog.updateServer.confirm")}
+            </button>
+          </div>
+        </dialog>
+      )}
     </div>
   );
 }

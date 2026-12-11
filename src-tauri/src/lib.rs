@@ -389,6 +389,33 @@ fn start_service() -> Result<(), String> {
     service_mode::start()
 }
 
+/// The Server group's service actions (design D10). The elevated mechanics
+/// — launching the bundled sidecar behind a single UAC prompt — come with
+/// the installer tasks (6.2–6.4), and the version-match upgrade with
+/// 7.1–7.2. Until then the commands answer with a clear not-yet-available
+/// error instead of pretending to act; the client itself never runs
+/// elevated.
+#[tauri::command]
+fn install_service() -> Result<(), String> {
+    Err("The Windows service installer is not part of this build yet.".to_string())
+}
+
+/// `return_data` is the uninstall data question's answer (design D10): the
+/// database returns to the application folder or stays in ProgramData. The
+/// elevated uninstaller that would honor it comes with 6.3.
+#[tauri::command]
+fn uninstall_service(_return_data: bool) -> Result<(), String> {
+    Err("The Windows service uninstaller is not part of this build yet.".to_string())
+}
+
+/// The update-required resolving action for the current mode (design D11):
+/// the portable upgrade (shutdown, replace, start) in portable mode, the
+/// elevated service reinstall in service mode. Both come with 7.1–7.2.
+#[tauri::command]
+fn update_server() -> Result<(), String> {
+    Err("The server update flow is not part of this build yet.".to_string())
+}
+
 /// The agent integration state: the stored preference pair the settings
 /// screen renders, read through the server API (design D15).
 #[tauri::command]
@@ -616,6 +643,9 @@ pub fn run() {
             mcp_status,
             server_status,
             start_service,
+            install_service,
+            uninstall_service,
+            update_server,
             agent_dispatch,
             agent_interrupt,
             agent_reply_permission,

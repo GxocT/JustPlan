@@ -174,6 +174,23 @@ export const api = {
     hasTauriIpc
       ? invoke<void>("start_service")
       : (mock(m => m.startService()) as Promise<void>),
+  // The Server group's service actions, confirmation-gated in the UI. The
+  // elevated mechanics — the sidecar launch behind a single UAC prompt —
+  // come with the installer tasks (6.2–6.4), and the version-match upgrade
+  // with 7.1–7.2; until then the backend answers with a clear
+  // not-yet-available error (design D10: the client never runs elevated).
+  installService: () =>
+    hasTauriIpc
+      ? invoke<void>("install_service")
+      : (mock(m => m.installService()) as Promise<void>),
+  uninstallService: (returnData: boolean) =>
+    hasTauriIpc
+      ? invoke<void>("uninstall_service", { returnData })
+      : (mock(m => m.uninstallService(returnData)) as Promise<void>),
+  updateServer: () =>
+    hasTauriIpc
+      ? invoke<void>("update_server")
+      : (mock(m => m.updateServer()) as Promise<void>),
   // The agent commands: dispatch renders nothing here — the caller renders
   // the prompt and sends the text; the backend owns the session lifecycle.
   agentDispatch: (taskId: number, promptText: string) =>

@@ -43,6 +43,23 @@ const catalog = {
   "dialog.deleteTask.title": "Delete task?",
   "dialog.deleteTask.body": "This permanently deletes the task from its board and from the week strip.",
   "dialog.deleteTask.confirm": "Delete task",
+  "dialog.installService.title": "Install as Windows service?",
+  "dialog.installService.body":
+    "The portable server will be stopped and replaced by the Windows service. Your data is copied to the ProgramData folder and the portable copies stay as a backup. Windows will ask for permission.",
+  "dialog.installService.confirm": "Install",
+  "dialog.uninstallService.title": "Uninstall the service?",
+  "dialog.uninstallService.body":
+    "The service will be stopped and removed. Windows will ask for permission.",
+  "dialog.uninstallService.dataQuestion": "What should happen to the database?",
+  "dialog.uninstallService.returnData": "Return it to the application folder",
+  "dialog.uninstallService.keepData": "Leave it in the ProgramData folder",
+  "dialog.uninstallService.confirm": "Uninstall",
+  "dialog.updateServer.title": "Update the server?",
+  "dialog.updateServer.bodyPortable":
+    "The client and the server versions differ. The running server will be shut down, updated and started again.",
+  "dialog.updateServer.bodyService":
+    "The client and the server versions differ. The service will be reinstalled with the updated server; Windows will ask for permission.",
+  "dialog.updateServer.confirm": "Update",
   "detail.titleField": "Title",
   "detail.descriptionField": "Description",
   "detail.save": "Save",
@@ -78,6 +95,7 @@ const catalog = {
   "settings.server.dataPath": "Data path",
   "settings.server.installService": "Install as Windows service",
   "settings.server.uninstallService": "Uninstall service",
+  "settings.server.updateAction": "Update",
   "settings.server.updateRequired":
     "Update required — the client and the server versions differ",
   "settings.section.mcp": "Agent",

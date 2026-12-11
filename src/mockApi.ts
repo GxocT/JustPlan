@@ -196,6 +196,7 @@ function persist(): void {
 function reset(): void {
   localStorage.removeItem(STORAGE_KEY);
   state = emptyState();
+  serviceActionLog = [];
 }
 
 declare global {
@@ -212,6 +213,9 @@ declare global {
       // state against the client mirror); both emit like `server:state`.
       setServerMode(mode: "portable" | "service"): void;
       setServerVersion(version: string | null): void;
+      // The recorded service actions (install/uninstall/update) — the
+      // confirmation-flow assertions; cleared by reset().
+      serviceActions(): string[];
       agent: {
         // The registration presence: false makes the agent commands report
         // "OpenCode is not running", like the backend without a registration.
@@ -246,6 +250,7 @@ window.__tpMock = {
   setServerAvailable,
   setServerMode,
   setServerVersion,
+  serviceActions,
   agent: {
     setServiceRunning,
     setServiceFailure,
@@ -677,6 +682,28 @@ export function setServerVersion(version: string | null): void {
 export function startService(): void {
   // The browser harness has no service manager; the action is inert here
   // and the real SCM answer travels back from the backend under Tauri.
+}
+
+// The Server group's service actions: the harness has no service manager
+// and no installer, so a confirmed action is recorded instead of performed
+// — the confirmation gate is what the UI test asserts. The real elevated
+// flows come with the installer (6.2–6.4) and the upgrade tasks (7.1–7.2).
+let serviceActionLog: string[] = [];
+
+export function installService(): void {
+  serviceActionLog.push("install");
+}
+
+export function uninstallService(returnData: boolean): void {
+  serviceActionLog.push(returnData ? "uninstall:return-data" : "uninstall:keep-data");
+}
+
+export function updateServer(): void {
+  serviceActionLog.push("update");
+}
+
+export function serviceActions(): string[] {
+  return [...serviceActionLog];
 }
 
 // Agent integration settings mirror (ports the backend's settings rules):
