@@ -11,6 +11,7 @@ import type {
   McpChangedEvent,
   McpStatusDto,
   ProjectDto,
+  ServerStatusDto,
   StatusDto,
   TaskDto,
   WeekViewDto,
@@ -161,6 +162,18 @@ export const api = {
     hasTauriIpc
       ? invoke<McpStatusDto>("mcp_status")
       : (mock(m => m.mcpStatus()) as Promise<McpStatusDto>),
+  // The server connection snapshot behind the server-unavailable state:
+  // mode, liveness and the reason. Composed backend-side, never fails.
+  serverStatus: () =>
+    hasTauriIpc
+      ? invoke<ServerStatusDto>("server_status")
+      : (mock(m => m.serverStatus()) as Promise<ServerStatusDto>),
+  // The stopped-service action: starts the installed service through the
+  // SCM; the SCM's answer travels back unchanged.
+  startService: () =>
+    hasTauriIpc
+      ? invoke<void>("start_service")
+      : (mock(m => m.startService()) as Promise<void>),
   setMcpEnabled: (enabled: boolean) =>
     hasTauriIpc
       ? invoke<McpStatusDto>("mcp_set_enabled", { enabled })
@@ -261,6 +274,27 @@ export function onMcpChanged(handler: (event: McpChangedEvent) => void): () => v
   const subscribe: Promise<() => void> = hasTauriIpc
     ? listen<McpChangedEvent>("mcp:changed", (event) => handler(event.payload))
     : (mock(m => m.onMcpChanged(handler)) as Promise<() => void>);
+  void subscribe.then((fn) => {
+    // The subscription may resolve after an immediate unmount.
+    if (cancelled) fn();
+    else unlisten = fn;
+  });
+  return () => {
+    cancelled = true;
+    unlisten?.();
+  };
+}
+
+// Subscribes to the server connection state and returns the unsubscribe
+// function. The backend pushes it on every change, so the
+// server-unavailable state appears and disappears without polling; the
+// browser harness serves it from the scripted outage switch.
+export function onServerState(handler: (status: ServerStatusDto) => void): () => void {
+  let cancelled = false;
+  let unlisten: (() => void) | undefined;
+  const subscribe: Promise<() => void> = hasTauriIpc
+    ? listen<ServerStatusDto>("server:state", (event) => handler(event.payload))
+    : (mock(m => m.onServerState(handler)) as Promise<() => void>);
   void subscribe.then((fn) => {
     // The subscription may resolve after an immediate unmount.
     if (cancelled) fn();

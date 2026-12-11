@@ -58,6 +58,13 @@ pub enum CallFailure {
 /// unavailable, ready for the state.
 pub(crate) type Resolve = Arc<dyn Fn() -> Result<ServerConfig, String> + Send + Sync>;
 
+/// Invoked whenever the connection state changes. The app wires it to the
+/// `server:state` event so the server-unavailable state appears and
+/// disappears without the frontend polling (design D7). A repeated state
+/// never fires — the probe re-answering every couple of seconds is not a
+/// change.
+type TransitionHook = Arc<dyn Fn(ConnectionState) + Send + Sync>;
+
 pub struct ServerClient {
     mode: Mode,
     /// The folder the portable server binary is spawned from. The production
@@ -65,6 +72,7 @@ pub struct ServerClient {
     spawn_dir: Option<PathBuf>,
     resolve: Resolve,
     state: Arc<Mutex<ConnectionState>>,
+    hook: Arc<Mutex<Option<TransitionHook>>>,
     stop: Arc<AtomicBool>,
     thread: Option<std::thread::JoinHandle<()>>,
 }
@@ -96,16 +104,18 @@ impl ServerClient {
         let state = Arc::new(Mutex::new(ConnectionState::Unavailable {
             reason: "the server has not been reached yet".to_string(),
         }));
+        let hook: Arc<Mutex<Option<TransitionHook>>> = Arc::new(Mutex::new(None));
         let stop = Arc::new(AtomicBool::new(false));
         let thread = {
-            let (resolve, state, stop) = (
+            let (resolve, state, stop, hook) = (
                 Arc::clone(&resolve),
                 Arc::clone(&state),
                 Arc::clone(&stop),
+                Arc::clone(&hook),
             );
             std::thread::Builder::new()
                 .name("justplan-connection".to_string())
-                .spawn(move || poll_loop(&resolve, &state, &stop, interval))
+                .spawn(move || poll_loop(&resolve, &state, &stop, interval, &hook))
                 .expect("the connection thread must start")
         };
         Self {
@@ -113,6 +123,7 @@ impl ServerClient {
             spawn_dir,
             resolve,
             state,
+            hook,
             stop,
             thread: Some(thread),
         }
@@ -131,11 +142,19 @@ impl ServerClient {
             .clone()
     }
 
+    /// Attaches the state-change hook. The production path wires it to the
+    /// `server:state` event right after [`ServerClient::start`]; a change
+    /// missed in that window is covered by the frontend's initial
+    /// `server_status` read.
+    pub fn set_transition_hook(&self, hook: impl Fn(ConnectionState) + Send + Sync + 'static) {
+        *self.hook.lock().unwrap_or_else(|error| error.into_inner()) = Some(Arc::new(hook));
+    }
+
     /// Runs one probe round now and stores the outcome, exactly as the
     /// background thread does; callers use it to force a refresh.
     pub fn refresh(&self) -> ConnectionState {
         let outcome = probe(&self.resolve);
-        *self.state.lock().unwrap_or_else(|error| error.into_inner()) = outcome.clone();
+        self.set_state(outcome.clone());
         outcome
     }
 
@@ -223,10 +242,43 @@ impl ServerClient {
     }
 
     fn mark_unavailable(&self, reason: &str) {
-        *self.state.lock().unwrap_or_else(|error| error.into_inner()) =
-            ConnectionState::Unavailable {
-                reason: reason.to_string(),
-            };
+        self.set_state(unavailable(reason));
+    }
+
+    /// Stores `next` unless it repeats the current state, firing the hook on
+    /// a real change only.
+    fn set_state(&self, next: ConnectionState) {
+        let hook = self
+            .hook
+            .lock()
+            .unwrap_or_else(|error| error.into_inner())
+            .clone();
+        apply_state(&self.state, &hook, next);
+    }
+}
+
+/// Stores `next` unless it repeats the current state, and fires the hook on
+/// a real change only — the probe re-answering every couple of seconds is
+/// not a change. The hook runs outside the locks: it emits a Tauri event and
+/// must never deadlock against the state it reports.
+fn apply_state(
+    state: &Mutex<ConnectionState>,
+    hook: &Option<TransitionHook>,
+    next: ConnectionState,
+) {
+    let changed = {
+        let mut current = state.lock().unwrap_or_else(|error| error.into_inner());
+        if *current == next {
+            false
+        } else {
+            *current = next.clone();
+            true
+        }
+    };
+    if changed {
+        if let Some(hook) = hook {
+            hook(next);
+        }
     }
 }
 
@@ -252,16 +304,23 @@ impl Drop for ServerClient {
     }
 }
 
-/// The background loop: probe, store, sleep, until stopped.
+/// The background loop: probe, store, sleep, until stopped. The hook is
+/// read per round — it is attached right after the client is built, and a
+/// probe round never holds it while locking the state.
 fn poll_loop(
     resolve: &Resolve,
     state: &Mutex<ConnectionState>,
     stop: &AtomicBool,
     interval: Duration,
+    hook: &Arc<Mutex<Option<TransitionHook>>>,
 ) {
     while !stop.load(Ordering::Acquire) {
         let outcome = probe(resolve);
-        *state.lock().unwrap_or_else(|error| error.into_inner()) = outcome;
+        let hook = hook
+            .lock()
+            .unwrap_or_else(|error| error.into_inner())
+            .clone();
+        apply_state(state, &hook, outcome);
         sleep_until_next(stop, interval);
     }
 }
@@ -599,6 +658,58 @@ mod tests {
             CallFailure::Unavailable(reason) => assert!(reason.contains("no server config"), "{reason}"),
             other => panic!("expected unavailable, got {other:?}"),
         }
+    }
+
+    #[test]
+    fn the_transition_hook_fires_once_per_change() {
+        // The hook is the `server:state` event's source: it must fire on a
+        // real change and never on a repeated state. The background thread
+        // gets an hour-long interval, so its single startup probe cannot
+        // race the assertions — every transition under test is driven by an
+        // explicit `refresh`.
+        let stub = Stub::start(Behavior::Respond(response(
+            200,
+            r#"{"alive":true,"version":"0.3.0"}"#,
+        )));
+        let reachable = Arc::new(AtomicBool::new(false));
+        let flag = Arc::clone(&reachable);
+        let port = stub.port();
+        let resolve: Resolve = Arc::new(move || {
+            if flag.load(Ordering::Acquire) {
+                Ok(ServerConfig {
+                    token: "test-token".to_string(),
+                    database_path: PathBuf::from("planner.db"),
+                    port,
+                })
+            } else {
+                Err("no server config".to_string())
+            }
+        });
+        let client = ServerClient::spawn(Mode::Portable, resolve, Duration::from_secs(3600));
+        let seen: Arc<Mutex<Vec<ConnectionState>>> = Arc::new(Mutex::new(Vec::new()));
+        let collector = Arc::clone(&seen);
+        client.set_transition_hook(move |state| {
+            collector
+                .lock()
+                .unwrap_or_else(|error| error.into_inner())
+                .push(state)
+        });
+
+        // The server appears: the next round connects and the hook fires.
+        reachable.store(true, Ordering::Release);
+        assert!(matches!(client.refresh(), ConnectionState::Connected { .. }));
+        // The round repeats the same state: nothing fires.
+        client.refresh();
+        // The server disappears: the hook fires again.
+        reachable.store(false, Ordering::Release);
+        assert!(matches!(client.refresh(), ConnectionState::Unavailable { .. }));
+
+        let seen = seen.lock().unwrap_or_else(|error| error.into_inner());
+        assert_eq!(seen.len(), 2, "{seen:?}");
+        assert!(matches!(seen[0], ConnectionState::Connected { .. }));
+        assert!(matches!(seen[1], ConnectionState::Unavailable { .. }));
+        drop(client);
+        stub.stop();
     }
 
     #[test]

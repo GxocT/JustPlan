@@ -5,6 +5,7 @@ import {
   DEFAULT_AGENT_PROMPT,
   onAgentEvent,
   onMcpChanged,
+  onServerState,
   SETTINGS_KEYS,
 } from "./api";
 import { AgentApprovalDialog } from "./components/AgentApprovalDialog";
@@ -24,6 +25,7 @@ import type {
   BoardDto,
   DatabaseInfoDto,
   ProjectDto,
+  ServerStatusDto,
   TaskDto,
   WeekViewDto,
 } from "./types";
@@ -110,6 +112,14 @@ export default function App() {
   const [view, setView] = useState<View>("board");
   const [dbInfo, setDbInfo] = useState<DatabaseInfoDto | null>(null);
   const [dataEpoch, setDataEpoch] = useState(0);
+  // The server connection snapshot: the server-unavailable state renders
+  // from it. The backend pushes every change through the `server:state`
+  // event; the initial snapshot is read once on mount.
+  const [serverStatus, setServerStatus] = useState<ServerStatusDto | null>(null);
+  // The startup load failed because the server was away: the reconnect
+  // re-runs the full load, because the stored language, theme and prompts
+  // never reached the UI the first time.
+  const startupLoadFailed = useRef(false);
   // The resolved agent state of every mapped task, keyed by task id: the
   // board-load fetch is the baseline, the `agent-event` stream keeps it live.
   const [agentStatuses, setAgentStatuses] = useState<Record<number, AgentStatusDto>>({});
@@ -227,61 +237,72 @@ export default function App() {
 
   // Startup load: the stored language, projects, persisted UI state and the
   // week view. Rendering waits behind `ready` so Russian never flashes English.
+  // A server outage fails the load as a whole — the shell still renders, the
+  // server-unavailable state reports the outage, and the reconnect re-runs
+  // the full load (the stored settings never reached the UI).
   useEffect(() => {
     void (async () => {
-      const [
-        list,
-        lastActive,
-        week,
-        storedLanguage,
-        info,
-        clampStored,
-        clampLinesStored,
-        agentPromptStored,
-        agentDispatchPromptStored,
-        integrationStored,
-      ] = await Promise.all([
-        api.listProjects(),
-        api.getSetting(SETTINGS_KEYS.lastActiveProject),
-        api.getWeekView(),
-        api.getSetting(SETTINGS_KEYS.language),
-        api.getDatabaseInfo(),
-        api.getSetting(SETTINGS_KEYS.clampEnabled),
-        api.getSetting(SETTINGS_KEYS.clampLines),
-        api.getSetting(SETTINGS_KEYS.agentPrompt),
-        api.getSetting(SETTINGS_KEYS.agentDispatchPrompt),
-        api.agentIntegrationStatus(),
-      ]);
-      if (storedLanguage === "en" || storedLanguage === "ru") {
-        setLanguage(storedLanguage);
+      try {
+        const [
+          list,
+          lastActive,
+          week,
+          storedLanguage,
+          info,
+          clampStored,
+          clampLinesStored,
+          agentPromptStored,
+          agentDispatchPromptStored,
+          integrationStored,
+        ] = await Promise.all([
+          api.listProjects(),
+          api.getSetting(SETTINGS_KEYS.lastActiveProject),
+          api.getWeekView(),
+          api.getSetting(SETTINGS_KEYS.language),
+          api.getDatabaseInfo(),
+          api.getSetting(SETTINGS_KEYS.clampEnabled),
+          api.getSetting(SETTINGS_KEYS.clampLines),
+          api.getSetting(SETTINGS_KEYS.agentPrompt),
+          api.getSetting(SETTINGS_KEYS.agentDispatchPrompt),
+          api.agentIntegrationStatus(),
+        ]);
+        if (storedLanguage === "en" || storedLanguage === "ru") {
+          setLanguage(storedLanguage);
+        }
+        setProjects(list);
+        setWeekView(week);
+        setDbInfo(info);
+        // Sanitize-on-load: a missing or corrupted row falls back to the
+        // documented defaults (enabled, 4 lines) instead of breaking the board.
+        setClampEnabled(clampStored !== "0");
+        const storedLines = Number(clampLinesStored);
+        setClampLines(
+          Number.isInteger(storedLines) &&
+            storedLines >= 2 &&
+            storedLines <= 16 &&
+            storedLines % 2 === 0
+            ? storedLines
+            : 4,
+        );
+        setAgentPrompt(storedAgentPrompt(agentPromptStored));
+        setAgentDispatchPrompt(storedAgentDispatchPrompt(agentDispatchPromptStored));
+        setIntegration(integrationStored);
+        // Starting with the integration on runs the connection test once, so
+        // the indicator reflects reality without an extra activation.
+        if (integrationStored.enabled) {
+          runAgentTest();
+        }
+        const stored = list.find((p) => p.id === Number(lastActive));
+        const initial = stored ?? list[0] ?? null;
+        if (initial) setActiveProjectId(initial.id);
+        setReady(true);
+      } catch (error) {
+        // The server was away at startup: the load is atomic, so the
+        // defaults stay and the reconnect re-runs it from scratch.
+        console.error("startup load failed", error);
+        startupLoadFailed.current = true;
+        setReady(true);
       }
-      setProjects(list);
-      setWeekView(week);
-      setDbInfo(info);
-      // Sanitize-on-load: a missing or corrupted row falls back to the
-      // documented defaults (enabled, 4 lines) instead of breaking the board.
-      setClampEnabled(clampStored !== "0");
-      const storedLines = Number(clampLinesStored);
-      setClampLines(
-        Number.isInteger(storedLines) &&
-          storedLines >= 2 &&
-          storedLines <= 16 &&
-          storedLines % 2 === 0
-          ? storedLines
-          : 4,
-      );
-      setAgentPrompt(storedAgentPrompt(agentPromptStored));
-      setAgentDispatchPrompt(storedAgentDispatchPrompt(agentDispatchPromptStored));
-      setIntegration(integrationStored);
-      // Starting with the integration on runs the connection test once, so
-      // the indicator reflects reality without an extra activation.
-      if (integrationStored.enabled) {
-        runAgentTest();
-      }
-      const stored = list.find((p) => p.id === Number(lastActive));
-      const initial = stored ?? list[0] ?? null;
-      if (initial) setActiveProjectId(initial.id);
-      setReady(true);
     })();
   }, [runAgentTest]);
 
@@ -608,6 +629,26 @@ export default function App() {
     loadAgentStatuses(integrationStored.enabled);
   }, [loadAgentStatuses, runAgentTest]);
 
+  // The server connection is a live surface: the backend pushes every
+  // change (`server:state` event) and the initial snapshot is read once.
+  // A reconnect after a failed startup re-runs the full load — the stored
+  // language, theme and prompts never reached the UI the first time. An
+  // ordinary reconnect while the data is up is already covered by the
+  // `mcp:changed` invalidation the revision poll emits.
+  useEffect(() => {
+    void api.serverStatus().then(setServerStatus);
+    return onServerState((status) => {
+      setServerStatus(status);
+      if (status.connected && startupLoadFailed.current) {
+        startupLoadFailed.current = false;
+        void reloadAll().catch((error: unknown) => {
+          console.error("reconnect reload failed", error);
+          startupLoadFailed.current = true;
+        });
+      }
+    });
+  }, [reloadAll]);
+
   async function submitNameDialog(name: string) {
     try {
       const created = await api.addProject(name);
@@ -771,6 +812,9 @@ export default function App() {
       />
 
       <main className="flex min-w-0 flex-1 flex-col">
+        {serverStatus && !serverStatus.connected && (
+          <ServerUnavailable status={serverStatus} />
+        )}
         {view === "settings" ? (
           <SettingsScreen
             language={language}
@@ -892,6 +936,64 @@ function EmptyState() {
         <h2 className="text-lg font-semibold">{t("empty.title")}</h2>
         <p className="mt-1 text-sm text-muted">{t("empty.hint")}</p>
       </div>
+    </div>
+  );
+}
+
+// The server-unavailable state (design D7): shown from any view whenever
+// the liveness probe is down. Portable mode reports the probe's reason and
+// the client keeps recovering on its own; the installed-service case adds
+// the SCM start action instead of ever starting a portable server.
+function ServerUnavailable({ status }: { status: ServerStatusDto }) {
+  const t = useT();
+  const [starting, setStarting] = useState(false);
+  const [startError, setStartError] = useState<string | null>(null);
+
+  function startService() {
+    if (starting) return;
+    setStarting(true);
+    setStartError(null);
+    void api
+      .startService()
+      .catch((error: unknown) => {
+        // The SCM's answer travels back unchanged; the button frees up for
+        // another attempt.
+        setStartError(error instanceof Error ? error.message : String(error));
+      })
+      .finally(() => setStarting(false));
+  }
+
+  return (
+    <div
+      role="status"
+      className="flex items-center gap-3 border-b border-line bg-warning/15 px-4 py-2 text-sm"
+    >
+      <div className="min-w-0 flex-1">
+        <p className="font-medium">{t("server.unavailable")}</p>
+        {status.mode === "service" && (
+          <p className="text-muted">{t("server.unavailable.service")}</p>
+        )}
+        {status.reason && (
+          <p className="truncate text-muted" title={status.reason}>
+            {status.reason}
+          </p>
+        )}
+        {startError && (
+          <p className="truncate text-danger" title={startError}>
+            {startError}
+          </p>
+        )}
+      </div>
+      {status.mode === "service" && (
+        <button
+          type="button"
+          onClick={startService}
+          disabled={starting}
+          className="shrink-0 rounded-lg bg-accent px-3 py-1.5 font-medium text-on-accent disabled:opacity-60"
+        >
+          {starting ? t("server.startService.pending") : t("server.startService")}
+        </button>
+      )}
     </div>
   );
 }

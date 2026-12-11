@@ -113,6 +113,10 @@ const catalog = {
   "settings.integration.reason.unsupportedVersion":
     (version: string) => `Unsupported service version: ${version}`,
   "settings.integration.reason.serviceRejected": "The service rejected the request",
+  "server.unavailable": "The planner server is not available",
+  "server.unavailable.service": "The JustPlan service is installed but not running.",
+  "server.startService": "Start service",
+  "server.startService.pending": "Starting…",
 } as const;
 
 export type MessageKey = keyof typeof catalog;

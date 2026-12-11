@@ -121,4 +121,8 @@ export const ru: Catalog = {
   "settings.integration.reason.unsupportedVersion":
     (version: string) => `Неподдерживаемая версия сервиса: ${version}`,
   "settings.integration.reason.serviceRejected": "Сервис отклонил запрос",
+  "server.unavailable": "Сервер планировщика недоступен",
+  "server.unavailable.service": "Служба JustPlan установлена, но не запущена.",
+  "server.startService": "Запустить службу",
+  "server.startService.pending": "Запуск…",
 };

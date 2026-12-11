@@ -108,6 +108,23 @@ pub struct McpStatusDto {
     pub error: Option<String>,
 }
 
+/// The server connection as the frontend's server-unavailable state sees it
+/// (design D7): the deployment mode as a machine code, whether the liveness
+/// probe answers, and the reason when it does not. Composed on the client —
+/// the server knows nothing about the client's mode detection.
+#[derive(Serialize, Deserialize, Clone, Debug, PartialEq)]
+#[serde(rename_all = "camelCase")]
+pub struct ServerStatusDto {
+    /// The deployment mode: `portable` or `service`.
+    pub mode: String,
+    /// Whether the liveness probe answers.
+    pub connected: bool,
+    /// The server's version, when connected.
+    pub version: Option<String>,
+    /// Why the server is unavailable, when it is not.
+    pub reason: Option<String>,
+}
+
 /// One pending permission request on a dispatched session, as the card and
 /// the approval view see it.
 #[derive(Serialize, Deserialize, Clone, Debug, PartialEq)]

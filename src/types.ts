@@ -76,6 +76,17 @@ export interface McpStatusDto {
   error: string | null;
 }
 
+// The client's view of its server connection, composed backend-side (the
+// server knows nothing about the mode detection). The UI renders the
+// server-unavailable state from it; `mode` is a machine code, and the
+// backend pushes changes through the `server:state` event.
+export interface ServerStatusDto {
+  mode: "portable" | "service";
+  connected: boolean;
+  version: string | null;
+  reason: string | null;
+}
+
 // One pending permission request on a dispatched session, as the card and
 // the approval view see it.
 export interface AgentPermissionDto {

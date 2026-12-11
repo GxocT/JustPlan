@@ -17,16 +17,16 @@ use std::sync::{Arc, Mutex};
 
 use rusqlite::Connection;
 use serde_json::json;
-use tauri::{AppHandle, Manager, State};
+use tauri::{AppHandle, Emitter, Manager, State};
 
 use justplan_core::config::{self, AppConfig, ConfigPaths};
 use justplan_core::{db, projects};
 use justplan_protocol::{
     AgentConnectionDto, AgentIntegrationDto, AgentStatusDto, BoardDto, DatabaseInfoDto,
-    McpStatusDto, ProjectDto, StatusDto, TaskDto, WeekViewDto,
+    McpStatusDto, ProjectDto, ServerStatusDto, StatusDto, TaskDto, WeekViewDto,
 };
 use crate::opencode::events::EventHandle;
-use crate::server_client::{ConnectionState, ServerClient};
+use crate::server_client::{ConnectionState, Mode, ServerClient};
 
 /// The client's local database connection — transitional: the agent
 /// integration still reads its mappings and preferences from it (task 4.1
@@ -112,6 +112,27 @@ macro_rules! api_call {
             format!("{} returned an unexpected payload: {error}", $operation)
         })
     }};
+}
+
+/// The connection snapshot the frontend renders (design D7): the mode as a
+/// machine code, the probe's answer and the reason when unavailable. One
+/// source for both the `server_status` command and the `server:state`
+/// event, so the two can never disagree.
+fn status_dto(mode: Mode, state: &ConnectionState) -> ServerStatusDto {
+    let (connected, version, reason) = match state {
+        ConnectionState::Connected { version } => (true, Some(version.clone()), None),
+        ConnectionState::Unavailable { reason } => (false, None, Some(reason.clone())),
+    };
+    ServerStatusDto {
+        mode: match mode {
+            Mode::Portable => "portable",
+            Mode::Service => "service",
+        }
+        .to_string(),
+        connected,
+        version,
+        reason,
+    }
 }
 
 /// The data commands as methods: the `#[tauri::command]` wrappers below are
@@ -290,6 +311,12 @@ impl AppState {
             error,
         })
     }
+
+    /// The server connection snapshot the frontend renders (design D7):
+    /// never fails — an unreachable server is a state, not an error.
+    fn server_status(&self) -> ServerStatusDto {
+        status_dto(self.server.mode(), &self.server.state())
+    }
 }
 
 #[tauri::command]
@@ -414,6 +441,26 @@ fn load_database(state: State<AppState>, path: String) -> Result<DatabaseInfoDto
 #[tauri::command]
 fn mcp_status(state: State<AppState>) -> Result<McpStatusDto, String> {
     state.mcp_status()
+}
+
+/// The server connection snapshot behind the server-unavailable state
+/// (design D7): the deployment mode, whether the liveness probe answers,
+/// and the reason when it does not. The frontend renders from it and
+/// follows changes through the `server:state` event.
+#[tauri::command]
+fn server_status(state: State<AppState>) -> ServerStatusDto {
+    state.server_status()
+}
+
+/// Starts the installed JustPlan service through the SCM — the
+/// stopped-service action of the server-unavailable state (design D7). No
+/// elevation is attempted and no portable server is ever started while the
+/// service exists; the SCM's answer travels back unchanged, and the
+/// connection state follows through the `server:state` event once the
+/// probe answers again.
+#[tauri::command]
+fn start_service() -> Result<(), String> {
+    service_mode::start()
 }
 
 /// The agent integration state: the stored preference pair the settings
@@ -591,6 +638,19 @@ pub fn run() {
                 None => db::open_database(&primary, &fallback)?,
             };
             let server = Arc::new(ServerClient::start());
+            // The connection state is a live UI surface (design D7): every
+            // change is pushed as the `server:state` event, so the
+            // server-unavailable state appears and disappears without the
+            // frontend polling. The mode is fixed for the process lifetime;
+            // the event carries the fresh state.
+            let event_app = app.handle().clone();
+            let event_mode = server.mode();
+            server.set_transition_hook(move |state| {
+                let status = status_dto(event_mode, &state);
+                if let Err(error) = event_app.emit("server:state", status) {
+                    eprintln!("could not emit server:state: {error}");
+                }
+            });
             app.manage(AppState {
                 db: Mutex::new(DatabaseState {
                     conn: handle.conn,
@@ -651,6 +711,8 @@ pub fn run() {
             validate_database,
             load_database,
             mcp_status,
+            server_status,
+            start_service,
             agent_dispatch,
             agent_interrupt,
             agent_reply_permission,
@@ -1007,6 +1069,39 @@ mod tests {
         assert!(status.error.is_some());
         let config = client.config().unwrap();
         assert_eq!(status.port, config.port);
+    }
+
+    #[test]
+    fn the_server_status_reports_the_connection_snapshot() {
+        let server = TestServer::start("server-status");
+        let app_state = app_state_with(Arc::clone(&server.client), "server-status-local");
+
+        let status = app_state.server_status();
+        assert_eq!(status.mode, "portable");
+        assert!(status.connected);
+        assert!(status.version.is_some(), "the probe carries the version");
+        assert_eq!(status.reason, None);
+    }
+
+    #[test]
+    fn the_server_status_names_the_reason_when_unavailable() {
+        // A config that exists but no server behind it: unavailable with
+        // the probe's reason, never an error (spec: a state, not a crash).
+        let dir = client_folder("server-status-dead");
+        let client = Arc::new(ServerClient::spawn_in(
+            Mode::Portable,
+            resolver_for(dir.clone()),
+            Duration::from_millis(50),
+            Some(dir),
+        ));
+        client.refresh();
+        let app_state = app_state_with(Arc::clone(&client), "server-status-dead-local");
+
+        let status = app_state.server_status();
+        assert_eq!(status.mode, "portable");
+        assert!(!status.connected);
+        assert!(status.reason.is_some());
+        assert_eq!(status.version, None);
     }
 
     #[test]

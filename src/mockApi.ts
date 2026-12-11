@@ -21,6 +21,7 @@ import type {
   McpChangedEvent,
   McpStatusDto,
   ProjectDto,
+  ServerStatusDto,
   StatusDto,
   TaskDto,
   WeekViewDto,
@@ -203,6 +204,9 @@ declare global {
       reset(): void;
       addStatus(key: string, labelKey?: string): StatusDto;
       removeStatus(key: string): void;
+      // Simulates the server outage so the server-unavailable state can be
+      // exercised; the event goes out like the backend's `server:state`.
+      setServerAvailable(available: boolean): void;
       agent: {
         // The registration presence: false makes the agent commands report
         // "OpenCode is not running", like the backend without a registration.
@@ -234,6 +238,7 @@ window.__tpMock = {
   reset,
   addStatus,
   removeStatus,
+  setServerAvailable,
   agent: {
     setServiceRunning,
     setServiceFailure,
@@ -653,6 +658,42 @@ export function setMcpPort(port: number): McpStatusDto {
   state.settings[MCP_PORT_KEY] = String(port);
   persist();
   return mcpStatus();
+}
+
+// Server connection mirror: the harness's server is always "connected",
+// and window.__tpMock.setServerAvailable(false) simulates the outage so the
+// server-unavailable state can be exercised in the browser. The event goes
+// out through the same wrapper api.ts uses.
+const serverListeners = new Set<{ handler: (status: ServerStatusDto) => void }>();
+const serverStatusState: ServerStatusDto = {
+  mode: "portable",
+  connected: true,
+  version: "mock",
+  reason: null,
+};
+
+export function serverStatus(): ServerStatusDto {
+  return { ...serverStatusState };
+}
+
+export function onServerState(handler: (status: ServerStatusDto) => void): () => void {
+  const entry = { handler };
+  serverListeners.add(entry);
+  return () => {
+    serverListeners.delete(entry);
+  };
+}
+
+export function setServerAvailable(available: boolean): void {
+  serverStatusState.connected = available;
+  serverStatusState.reason = available ? null : "simulated outage (browser harness)";
+  const snapshot = serverStatus();
+  for (const entry of [...serverListeners]) entry.handler(snapshot);
+}
+
+export function startService(): void {
+  // The browser harness has no service manager; the action is inert here
+  // and the real SCM answer travels back from the backend under Tauri.
 }
 
 // Agent integration settings mirror (ports the backend's settings rules):
