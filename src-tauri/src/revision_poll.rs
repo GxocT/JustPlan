@@ -1,9 +1,10 @@
 //! Change notification (design D6): poll the server's revision and re-emit
 //! the existing frontend event when data changed elsewhere — an agent via
-//! MCP, or a second client instance. The client holds no planner data of
-//! its own, so the event is the whole mechanism: the frontend re-reads
-//! everything through the commands, exactly as it does for in-process
-//! changes today.
+//! MCP, or a second client instance — and when the server reconnects after
+//! an outage, refreshing the visible data (spec: automatic reconnect). The
+//! client holds no planner data of its own, so the event is the whole
+//! mechanism: the frontend re-reads everything through the commands,
+//! exactly as it does for in-process changes today.
 
 use std::sync::Arc;
 use std::time::Duration;
@@ -20,25 +21,59 @@ pub(crate) const CHANGED_EVENT: &str = "mcp:changed";
 /// How often the revision is polled.
 const POLL_INTERVAL: Duration = Duration::from_secs(2);
 
+/// What one poll round learned about the server.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) enum Round {
+    /// The revision read failed: the server is unreachable.
+    Unreachable,
+    /// The first successful read: the baseline is set, nothing to reload.
+    Baseline,
+    /// The revision is unchanged: nothing to do.
+    Unchanged,
+    /// The revision advanced, or dropped below the baseline because the
+    /// server restarted on a different database: reload everything.
+    Reload,
+}
+
 /// One poll round: read the server's revision and classify it against the
-/// last seen one. Returns the new baseline and whether the frontend must
-/// reload. The first observation only baselines — the UI reads fresh data
-/// when it opens. An advance, or a drop (the server restarted on a different
-/// database), reloads; an unchanged revision does nothing. A failed read is
-/// not a change — the connection state already reports the outage, and the
-/// next round tries again.
-pub(crate) fn poll_once(server: &ServerClient, last: Option<i64>) -> (Option<i64>, bool) {
+/// last seen one. Returns the new baseline and what the round learned. The
+/// first observation only baselines — the UI reads fresh data when it opens.
+/// A failed read is not a change — the connection state already reports the
+/// outage — and the baseline stays so the reconnect is recognised.
+pub(crate) fn poll_once(server: &ServerClient, last: Option<i64>) -> (Option<i64>, Round) {
     let current = match server.call("revision", json!({})) {
         Ok(value) => value.as_i64(),
-        Err(_) => return (last, false),
+        Err(_) => return (last, Round::Unreachable),
     };
     let Some(current) = current else {
-        return (last, false);
+        return (last, Round::Unreachable);
     };
     match last {
-        Some(previous) if current > previous => (Some(current), true),
-        Some(previous) if current < previous => (Some(current), true),
-        _ => (Some(current), false),
+        None => (Some(current), Round::Baseline),
+        Some(previous) if current != previous => (Some(current), Round::Reload),
+        Some(_) => (Some(current), Round::Unchanged),
+    }
+}
+
+/// The notify decision of the loop, kept separate so the reconnect rule is
+/// testable without a Tauri runtime: an advance or a drop reloads; the
+/// first successful round after failed ones is the reconnect and refreshes
+/// the visible data once (spec: automatic reconnect); nothing else notifies.
+pub(crate) fn should_notify(down: &mut bool, round: &Round) -> bool {
+    match round {
+        Round::Unreachable => {
+            *down = true;
+            false
+        }
+        Round::Reload => {
+            *down = false;
+            true
+        }
+        Round::Baseline | Round::Unchanged => {
+            let reconnected = *down;
+            *down = false;
+            reconnected
+        }
     }
 }
 
@@ -52,18 +87,21 @@ fn changed_payload() -> serde_json::Value {
 
 /// Starts the background poll. The thread runs for the process lifetime —
 /// like the connection poll it keeps trying after outages, which is how a
-/// restarted server is noticed (a lower revision reloads everything). An
-/// emit failure is logged, not fatal: a lost event only delays the next
-/// invalidation, the same trade-off the old MCP handler made.
+/// restarted server is noticed. An emit failure is logged, not fatal: a
+/// lost event only delays the next invalidation, the same trade-off the old
+/// MCP handler made.
 pub(crate) fn spawn(app: AppHandle, server: Arc<ServerClient>) {
     std::thread::Builder::new()
         .name("justplan-revision".to_string())
         .spawn(move || {
             let mut last = None;
+            // The previous round could not reach the server; the next
+            // successful one is the reconnect.
+            let mut down = false;
             loop {
-                let (next, reload) = poll_once(&server, last);
+                let (next, round) = poll_once(&server, last);
                 last = next;
-                if reload {
+                if should_notify(&mut down, &round) {
                     if let Err(error) = app.emit(CHANGED_EVENT, changed_payload()) {
                         eprintln!("revision poll: could not emit {CHANGED_EVENT}: {error}");
                     }
@@ -84,15 +122,15 @@ mod tests {
         let server = TestServer::start("revision-unchanged");
 
         // The first observation only baselines.
-        let (last, reload) = poll_once(&server.client, None);
+        let (last, round) = poll_once(&server.client, None);
+        assert_eq!(round, Round::Baseline);
         assert!(last.is_some(), "a running server always reports a revision");
-        assert!(!reload, "the first observation must not reload");
 
         // Every poll until something changes sees the same revision.
         for _ in 0..3 {
-            let (again, reload) = poll_once(&server.client, last);
+            let (again, round) = poll_once(&server.client, last);
+            assert_eq!(round, Round::Unchanged);
             assert_eq!(again, last);
-            assert!(!reload, "an unchanged revision must trigger nothing");
         }
     }
 
@@ -119,9 +157,9 @@ mod tests {
 
         // The next poll sees the advance and tells the frontend to reload —
         // no restart, no client-side action.
-        let (next, reload) = poll_once(&server.client, last);
+        let (next, round) = poll_once(&server.client, last);
         assert!(next > last, "{next:?} must be past {last:?}");
-        assert!(reload, "a change from elsewhere must surface");
+        assert_eq!(round, Round::Reload, "a change from elsewhere must surface");
     }
 
     #[test]
@@ -131,8 +169,25 @@ mod tests {
 
         // A lower revision can only mean the server restarted on a different
         // database; the client must not trust its baseline any more.
-        let (next, reload) = poll_once(&server.client, Some(last.unwrap() + 10));
+        let (next, round) = poll_once(&server.client, Some(last.unwrap() + 10));
         assert!(next < Some(last.unwrap() + 10));
-        assert!(reload, "a lower revision must trigger a full reload");
+        assert_eq!(round, Round::Reload, "a lower revision reloads everything");
+    }
+
+    #[test]
+    fn the_reconnect_notifies_once_and_only_once() {
+        let mut down = false;
+        // A failed round sets the down flag but notifies nothing.
+        assert_eq!(round_after(&mut down, Round::Unreachable), false);
+        // The next successful round is the reconnect: notify once.
+        assert_eq!(round_after(&mut down, Round::Unchanged), true);
+        // Steady state: nothing.
+        assert_eq!(round_after(&mut down, Round::Unchanged), false);
+        // An advance or a drop reloads.
+        assert_eq!(round_after(&mut down, Round::Reload), true);
+    }
+
+    fn round_after(down: &mut bool, round: Round) -> bool {
+        should_notify(down, &round)
     }
 }

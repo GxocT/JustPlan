@@ -670,10 +670,11 @@ mod tests {
     use justplan_core::db::{CURRENT_SCHEMA_VERSION, current_version, open_database, temp_dir};
     use justplan_core::tasks;
     use std::fs;
-    use std::time::Duration;
+    use std::time::{Duration, Instant};
 
+    use crate::revision_poll::{poll_once, Round};
     use crate::server_client::Mode;
-    use crate::server_test_harness::{client_folder, resolver_for, TestServer};
+    use crate::server_test_harness::{client_folder, resolver_for, shutdown, TestServer};
 
     fn opened_state(dir: &Path) -> DatabaseState {
         let handle = open_database(dir, dir).unwrap();
@@ -1006,6 +1007,54 @@ mod tests {
         assert!(status.error.is_some());
         let config = client.config().unwrap();
         assert_eq!(status.port, config.port);
+    }
+
+    #[test]
+    fn stopping_and_restarting_the_server_restores_the_client() {
+        let server = TestServer::start("reconnect-flow");
+        let app_state = app_state_with(Arc::clone(&server.client), "reconnect-local");
+
+        // Connected and serving data; the revision poll baselines.
+        let project = app_state.add_project("Garden".to_string()).unwrap();
+        let (last, round) = poll_once(&server.client, None);
+        assert_eq!(round, Round::Baseline);
+
+        // Stop the server the only clean way: the authenticated shutdown.
+        shutdown(&server.dir).unwrap();
+
+        // The client notices through its probe, commands fail while it is
+        // down, and the revision baseline stays for the reconnect.
+        let deadline = Instant::now() + Duration::from_secs(10);
+        while matches!(server.client.refresh(), ConnectionState::Connected { .. }) {
+            assert!(Instant::now() < deadline, "the client must notice the stop");
+            std::thread::sleep(Duration::from_millis(50));
+        }
+        assert!(
+            app_state.list_projects().is_err(),
+            "a stopped server refuses commands"
+        );
+        let (during, round) = poll_once(&server.client, last);
+        assert_eq!(round, Round::Unreachable);
+        assert_eq!(during, last, "the baseline survives the outage");
+
+        // Start the same folder again: the client reconnects on its own and
+        // the data is back, without an application restart (spec: automatic
+        // reconnect).
+        crate::server_process::spawn(&server.dir).unwrap();
+        let deadline = Instant::now() + Duration::from_secs(15);
+        while !matches!(server.client.refresh(), ConnectionState::Connected { .. }) {
+            assert!(Instant::now() < deadline, "the client must reconnect");
+            std::thread::sleep(Duration::from_millis(50));
+        }
+        let projects = app_state.list_projects().unwrap();
+        assert_eq!(projects.len(), 1);
+        assert_eq!(projects[0].id, project.id);
+
+        // The same database answers again at the same revision; the
+        // reconnect rule notifies the frontend once to refresh.
+        let (again, round) = poll_once(&server.client, last);
+        assert_eq!(round, Round::Unchanged);
+        assert_eq!(again, last);
     }
 
     // ---- agent integration wiring (tasks 1.2, 3.1) ----
