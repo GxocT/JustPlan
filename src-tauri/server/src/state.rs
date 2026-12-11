@@ -64,9 +64,16 @@ pub struct ServerState {
 
 impl ServerState {
     pub fn new(db: Arc<Database>, mode: Mode) -> Self {
+        Self::with_shutdown(db, mode, Shutdown::new())
+    }
+
+    /// The state with a caller-owned shutdown latch: the service plumbing
+    /// hands its control handler the same latch, so a stop request can
+    /// arrive while the server is still starting.
+    pub fn with_shutdown(db: Arc<Database>, mode: Mode, shutdown: Shutdown) -> Self {
         Self {
             db,
-            shutdown: Shutdown::new(),
+            shutdown,
             mode,
         }
     }

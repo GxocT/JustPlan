@@ -29,6 +29,13 @@ pub const DEFAULT_PORT: u16 = 47821;
 /// The `data` folder name next to the server executable.
 pub const DATA_DIR_NAME: &str = "data";
 
+/// The service name the installer registers, the client detects and the
+/// server's service loop reports against — one identity for all three.
+pub const SERVICE_NAME: &str = "JustPlan";
+
+/// The folder the service mode keeps its data in, under `%ProgramData%`.
+const SERVICE_DATA_FOLDER: &str = "JustPlan";
+
 /// Token size in bytes: 32 bytes are 256 bits of randomness, written as 64
 /// lowercase hex characters.
 const TOKEN_BYTES: usize = 32;
@@ -68,8 +75,10 @@ impl ServerConfig {
     }
 }
 
-/// The two folders the portable layout may use: the application folder next to
-/// the executable and the OS app-data folder.
+/// The two folders a deployment may use: the mode's primary data folder —
+/// the application folder next to the executable in portable mode, the
+/// `%ProgramData%` folder in service mode — and the OS app-data folder the
+/// config write falls back to.
 #[derive(Clone, Debug)]
 pub struct ServerPaths {
     pub application_dir: PathBuf,
@@ -94,6 +103,21 @@ impl ServerPaths {
             .ok_or_else(|| "could not locate the OS app-data folder".to_string())?;
         Ok(Self {
             application_dir,
+            app_data_dir,
+        })
+    }
+
+    /// The service layout: the `%ProgramData%` folder the installer creates
+    /// and the service account owns, where the config, the log and the
+    /// default database live. The client's mode detection resolves the same
+    /// folder, so both sides agree on where the service data is.
+    pub fn service() -> Result<Self, String> {
+        let program_data = std::env::var_os("ProgramData")
+            .ok_or_else(|| "the ProgramData folder is not set".to_string())?;
+        let app_data_dir = os_app_data_dir()
+            .ok_or_else(|| "could not locate the OS app-data folder".to_string())?;
+        Ok(Self {
+            application_dir: PathBuf::from(program_data).join(SERVICE_DATA_FOLDER),
             app_data_dir,
         })
     }

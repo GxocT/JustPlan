@@ -27,9 +27,6 @@ const READY_TIMEOUT: Duration = Duration::from_secs(10);
 /// How often the readiness wait re-resolves the config and probes.
 const READY_POLL: Duration = Duration::from_millis(100);
 
-/// The folder the service mode keeps its data in, under `%ProgramData%`.
-const SERVICE_DATA_FOLDER: &str = "JustPlan";
-
 /// The deployment mode the service detection selected.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum Mode {
@@ -390,15 +387,15 @@ fn read_mode_config(mode: Mode) -> Result<ServerConfig, String> {
 }
 
 /// The data folder of the mode: the application folder next to the client
-/// executable in portable mode, `%ProgramData%\JustPlan` in service mode.
+/// executable in portable mode, the `%ProgramData%` folder in service mode —
+/// both resolved by the shared layout, so client and server agree on where
+/// the data lives.
 fn mode_dir(mode: Mode) -> Option<PathBuf> {
-    match mode {
-        Mode::Portable => server_config::ServerPaths::portable()
-            .ok()
-            .map(|paths| paths.application_dir),
-        Mode::Service => std::env::var_os("ProgramData")
-            .map(|dir| PathBuf::from(dir).join(SERVICE_DATA_FOLDER)),
-    }
+    let paths = match mode {
+        Mode::Portable => server_config::ServerPaths::portable(),
+        Mode::Service => server_config::ServerPaths::service(),
+    };
+    paths.ok().map(|paths| paths.application_dir)
 }
 
 /// Sleeps `total` in small steps so a stop request ends the loop promptly.

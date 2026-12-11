@@ -3,13 +3,12 @@
 //! The mode decides which server config the client reads and whether it may
 //! start a portable server (design D7): an installed service always wins,
 //! even while stopped. The query goes straight to the service manager —
-//! `OpenSCManagerW`/`OpenServiceW` declared here — so there is no
-//! dependency, no subprocess and no elevation. Everything below the
-//! [`installed`] function is one seam the tests replace, and the
+//! the `justplan-scm` declarations, shared with the server's service loop —
+//! so there is no dependency, no subprocess and no elevation. Everything
+//! below the [`installed`] function is one seam the tests replace, and the
 //! Windows-specific part is one swap point for a future non-Windows port.
 
-/// The service name the installer registers and the client detects.
-pub const SERVICE_NAME: &str = "JustPlan";
+use justplan_core::server_config::SERVICE_NAME;
 
 /// Whether the JustPlan service is installed. A stopped service still
 /// counts: installation, not liveness, selects the mode. The query is
@@ -37,6 +36,14 @@ pub fn mode_for(service_installed: bool) -> crate::server_client::Mode {
     }
 }
 
+/// Access denied: the account may not hold the start right.
+const ERROR_ACCESS_DENIED: i32 = 5;
+/// The SCM's answer when the service already runs — the desired state is in
+/// place, so the start counts as done.
+const ERROR_SERVICE_ALREADY_RUNNING: i32 = 1056;
+/// No service is registered under this name.
+const ERROR_SERVICE_DOES_NOT_EXIST: i32 = 1060;
+
 /// The SCM query itself. Opening the service with access rights of zero is
 /// the existence check: the handle would be useless, but a non-null handle
 /// means the service is registered. A null handle — manager unreachable,
@@ -44,28 +51,11 @@ pub fn mode_for(service_installed: bool) -> crate::server_client::Mode {
 /// purposes, because portable mode is the safe default.
 #[cfg(windows)]
 fn query(name: &str) -> bool {
-    use std::ffi::{OsStr, c_void};
-    use std::os::windows::ffi::OsStrExt;
     use std::ptr;
 
-    /// Connect rights to the service control manager; every user has them,
-    /// which is why the whole check needs no elevation.
-    const SC_MANAGER_CONNECT: u32 = 0x0001;
-
-    #[link(name = "advapi32")]
-    unsafe extern "system" {
-        fn OpenSCManagerW(
-            machine_name: *const u16,
-            database_name: *const u16,
-            access: u32,
-        ) -> *mut c_void;
-        fn OpenServiceW(service_name: *const u16, access: u32) -> *mut c_void;
-        fn CloseServiceHandle(handle: *mut c_void) -> i32;
-    }
-
-    fn wide(text: &str) -> Vec<u16> {
-        OsStr::new(text).encode_wide().chain([0]).collect()
-    }
+    use justplan_scm::{
+        CloseServiceHandle, OpenSCManagerW, OpenServiceW, SC_MANAGER_CONNECT, wide,
+    };
 
     let service = wide(name);
     unsafe {
@@ -73,7 +63,7 @@ fn query(name: &str) -> bool {
         if manager.is_null() {
             return false;
         }
-        let handle = OpenServiceW(service.as_ptr(), 0);
+        let handle = OpenServiceW(manager, service.as_ptr(), 0);
         let installed = !handle.is_null();
         if installed {
             CloseServiceHandle(handle);
@@ -96,41 +86,12 @@ fn query(_name: &str) -> bool {
 /// `String`, never a panic — the caller shows it in the UI.
 #[cfg(windows)]
 fn run(name: &str) -> Result<(), String> {
-    use std::ffi::{OsStr, c_void};
-    use std::os::windows::ffi::OsStrExt;
     use std::ptr;
 
-    /// Connect rights to the service control manager; every user has them.
-    const SC_MANAGER_CONNECT: u32 = 0x0001;
-    /// The right to start the service itself.
-    const SERVICE_START: u32 = 0x0010;
-    /// Access denied: the account may not hold the start right.
-    const ERROR_ACCESS_DENIED: i32 = 5;
-    /// The SCM's answer when the service already runs — the desired state
-    /// is in place, so the start counts as done.
-    const ERROR_SERVICE_ALREADY_RUNNING: i32 = 1056;
-    /// No service is registered under this name.
-    const ERROR_SERVICE_DOES_NOT_EXIST: i32 = 1060;
-
-    #[link(name = "advapi32")]
-    unsafe extern "system" {
-        fn OpenSCManagerW(
-            machine_name: *const u16,
-            database_name: *const u16,
-            access: u32,
-        ) -> *mut c_void;
-        fn OpenServiceW(service_name: *const u16, access: u32) -> *mut c_void;
-        fn StartServiceW(
-            service_name: *mut c_void,
-            num_args: u32,
-            args: *const *mut c_void,
-        ) -> i32;
-        fn CloseServiceHandle(handle: *mut c_void) -> i32;
-    }
-
-    fn wide(text: &str) -> Vec<u16> {
-        OsStr::new(text).encode_wide().chain([0]).collect()
-    }
+    use justplan_scm::{
+        CloseServiceHandle, OpenSCManagerW, OpenServiceW, SC_MANAGER_CONNECT, SERVICE_START,
+        StartServiceW, wide,
+    };
 
     let service = wide(name);
     unsafe {
@@ -141,7 +102,7 @@ fn run(name: &str) -> Result<(), String> {
                 "the service control manager could not be reached: {error}"
             ));
         }
-        let handle = OpenServiceW(service.as_ptr(), SERVICE_START);
+        let handle = OpenServiceW(manager, service.as_ptr(), SERVICE_START);
         if handle.is_null() {
             // Captured before any further call can overwrite it.
             let error = std::io::Error::last_os_error();

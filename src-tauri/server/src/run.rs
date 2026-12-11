@@ -6,7 +6,13 @@
 //! (design D8). After an authenticated shutdown the listener drains every
 //! in-flight request, the write-ahead log is folded into the database file and
 //! the process returns normally.
+//!
+//! The two halves are separable for the service plumbing: [`start`] runs the
+//! opening order and hands back a [`Serving`] once the listener answers, and
+//! [`Serving::wait`] drives the stop. [`serve`] and [`serve_with`] run both
+//! halves in one call for the portable process.
 
+use std::path::PathBuf;
 use std::sync::Arc;
 
 use justplan_core::db;
@@ -15,9 +21,9 @@ use justplan_core::server_config::ServerPaths;
 use crate::database::Database;
 use crate::handler::{self, PlannerHandler};
 use crate::instance;
-use crate::listener;
+use crate::listener::{self, ServerHandle};
 use crate::startup;
-use crate::state::{Mode, ServerState};
+use crate::state::{Mode, ServerState, Shutdown};
 
 /// What one `serve` call did.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -37,6 +43,31 @@ pub fn serve(paths: &ServerPaths) -> Result<Outcome, String> {
 /// Serves with an explicit mode. The service plumbing passes [`Mode::Service`]
 /// so the shutdown operation is refused there.
 pub fn serve_with(paths: &ServerPaths, mode: Mode) -> Result<Outcome, String> {
+    match start(paths, mode, Shutdown::new())? {
+        Started::Serving(serving) => serving.wait(),
+        Started::AlreadyRunning => Ok(Outcome::AlreadyRunning),
+    }
+}
+
+/// What [`start`] produced.
+pub enum Started {
+    /// The server is up: the listener answers on its port.
+    Serving(Serving),
+    /// A healthy server already answered on the configured port; nothing was
+    /// opened or served.
+    AlreadyRunning,
+}
+
+/// Runs the opening order — config, single-instance probe, database,
+/// listener — and returns the serving half once the listener answers. The
+/// shutdown latch is a parameter so the caller can own the stop signal: the
+/// service plumbing hands the same latch to its control handler, which may
+/// fire while the server is still starting.
+pub fn start(
+    paths: &ServerPaths,
+    mode: Mode,
+    shutdown: Shutdown,
+) -> Result<Started, String> {
     let resolved = startup::load(paths)?;
     let port = resolved.config.port;
     if instance::is_running(port) {
@@ -44,13 +75,17 @@ pub fn serve_with(paths: &ServerPaths, mode: Mode) -> Result<Outcome, String> {
             &resolved.data_dir,
             &format!("another server is already running on 127.0.0.1:{port}; exiting"),
         );
-        return Ok(Outcome::AlreadyRunning);
+        return Ok(Started::AlreadyRunning);
     }
 
     let server = startup::open(resolved)?;
     let data_dir = server.data_dir.clone();
     let db = Arc::new(Database::from_handle(server.db));
-    let state = Arc::new(ServerState::new(Arc::clone(&db), mode));
+    let state = Arc::new(ServerState::with_shutdown(
+        Arc::clone(&db),
+        mode,
+        shutdown,
+    ));
     let handle = match listener::start(
         &handler::server_config(server.config.port),
         PlannerHandler::shared(Arc::clone(&db)),
@@ -75,22 +110,43 @@ pub fn serve_with(paths: &ServerPaths, mode: Mode) -> Result<Outcome, String> {
             },
         ),
     );
+    Ok(Started::Serving(Serving {
+        db,
+        data_dir,
+        handle,
+        shutdown: state.shutdown.clone(),
+    }))
+}
 
-    state.shutdown.wait();
-    // Drains: joins the accept thread and every in-flight request thread.
-    handle.stop();
-    let checkpoint = db.checkpoint();
-    db::log_message(
-        &data_dir,
-        &format!(
-            "server stopped: {}",
-            match &checkpoint {
-                Ok(()) => "database closed cleanly".to_string(),
-                Err(error) => error.clone(),
-            }
-        ),
-    );
-    checkpoint.map(|()| Outcome::ShutDown)
+/// The serving half: the pieces [`wait`] drives to a clean stop.
+pub struct Serving {
+    db: Arc<Database>,
+    data_dir: PathBuf,
+    handle: ServerHandle,
+    shutdown: Shutdown,
+}
+
+impl Serving {
+    /// Blocks until the shutdown latch is requested, then drains the
+    /// listener — joining the accept thread and every in-flight request
+    /// thread — folds the write-ahead log into the database file and reports
+    /// the outcome.
+    pub fn wait(self) -> Result<Outcome, String> {
+        self.shutdown.wait();
+        self.handle.stop();
+        let checkpoint = self.db.checkpoint();
+        db::log_message(
+            &self.data_dir,
+            &format!(
+                "server stopped: {}",
+                match &checkpoint {
+                    Ok(()) => "database closed cleanly".to_string(),
+                    Err(error) => error.clone(),
+                }
+            ),
+        );
+        checkpoint.map(|()| Outcome::ShutDown)
+    }
 }
 
 #[cfg(test)]

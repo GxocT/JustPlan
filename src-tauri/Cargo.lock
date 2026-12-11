@@ -1919,6 +1919,7 @@ dependencies = [
  "chrono",
  "justplan-core",
  "justplan-protocol",
+ "justplan-scm",
  "rusqlite",
  "serde_json",
  "tauri",
@@ -1949,11 +1950,16 @@ dependencies = [
 ]
 
 [[package]]
+name = "justplan-scm"
+version = "0.3.0"
+
+[[package]]
 name = "justplan-server"
 version = "0.3.0"
 dependencies = [
  "justplan-core",
  "justplan-protocol",
+ "justplan-scm",
  "rusqlite",
  "serde",
  "serde_json",
