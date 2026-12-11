@@ -15,7 +15,8 @@ use rusqlite::{Connection, OptionalExtension, params};
 use serde_json::{Value, json};
 use tauri::{AppHandle, Emitter, Manager};
 
-use crate::dto::{AgentConnectionDto, AgentPermissionDto, AgentStatusDto};
+use justplan_core::settings;
+use justplan_protocol::{AgentConnectionDto, AgentPermissionDto, AgentStatusDto};
 use crate::opencode::client::{self, ClientError, EventFrame};
 use crate::opencode::events::{EventHandle, StreamMessage};
 use crate::AppState;
@@ -107,8 +108,8 @@ impl Provider {
 /// settings follow, so existing databases work untouched.
 pub(crate) fn read_integration(conn: &Connection) -> Result<(bool, String), String> {
     let enabled =
-        crate::settings::get_setting(conn, INTEGRATION_ENABLED_KEY)?.as_deref() == Some("1");
-    let provider = crate::settings::get_setting(conn, PROVIDER_KEY)?
+        settings::get_setting(conn, INTEGRATION_ENABLED_KEY)?.as_deref() == Some("1");
+    let provider = settings::get_setting(conn, PROVIDER_KEY)?
         .filter(|value| !value.is_empty())
         .unwrap_or_else(|| DEFAULT_PROVIDER.to_string());
     Ok((enabled, provider))
@@ -118,7 +119,7 @@ pub(crate) fn read_integration(conn: &Connection) -> Result<(bool, String), Stri
 /// no save action; turning it off sends no interrupt — sessions already
 /// running on the provider keep running untracked (spec).
 pub(crate) fn set_integration_enabled(conn: &Connection, enabled: bool) -> Result<(), String> {
-    crate::settings::set_setting(
+    settings::set_setting(
         conn,
         INTEGRATION_ENABLED_KEY,
         if enabled { "1" } else { "0" },
@@ -132,7 +133,7 @@ pub(crate) fn set_integration_enabled(conn: &Connection, enabled: bool) -> Resul
 /// untouched.
 pub(crate) fn set_provider(conn: &Connection, provider: &str) -> Result<(), String> {
     Provider::parse(provider)?;
-    crate::settings::set_setting(conn, PROVIDER_KEY, provider)
+    settings::set_setting(conn, PROVIDER_KEY, provider)
 }
 
 /// The single provider check for all five agent commands (design D2): reads
@@ -717,6 +718,7 @@ mod tests {
         RecordedRequest, read_request, registration_json, status_response, Stub,
         TempRegistration,
     };
+    use justplan_core::{db, projects, tasks};
     use rusqlite::Connection;
     use std::io::Write;
     use std::net::{SocketAddr, TcpListener, TcpStream};
@@ -726,19 +728,19 @@ mod tests {
 
     /// A migrated database in a fresh temp directory, foreign keys on.
     fn seeded_db(tag: &str) -> Connection {
-        let dir = crate::db::temp_dir(tag);
+        let dir = db::temp_dir(tag);
         let conn = Connection::open(dir.join("planner.db")).unwrap();
         conn.pragma_update(None, "foreign_keys", "ON").unwrap();
-        crate::db::migrate(&conn).unwrap();
+        db::migrate(&conn).unwrap();
         conn
     }
 
     /// A project whose working directory is `workdir`, plus one task in it;
     /// returns the task id.
     fn task_in_project_with(conn: &Connection, workdir: &str) -> i64 {
-        let project = crate::projects::add_project(conn, "Garden").unwrap();
+        let project = projects::add_project(conn, "Garden").unwrap();
         if !workdir.is_empty() {
-            crate::projects::update_project(
+            projects::update_project(
                 conn,
                 project.id,
                 "Garden",
@@ -748,14 +750,14 @@ mod tests {
             )
             .unwrap();
         }
-        crate::tasks::add_task(conn, project.id, "todo", "Water plants", "Morning routine")
+        tasks::add_task(conn, project.id, "todo", "Water plants", "Morning routine")
             .unwrap()
             .id
     }
 
     /// A real directory to point a project at.
     fn real_dir(tag: &str) -> String {
-        crate::db::temp_dir(tag).display().to_string()
+        db::temp_dir(tag).display().to_string()
     }
 
     /// A task id for tests that only need a row the mapping can point at.
@@ -827,7 +829,7 @@ mod tests {
     #[test]
     fn dispatch_with_a_stale_working_directory_fails_and_creates_no_session() {
         let conn = seeded_db("dispatch-stale");
-        let root = crate::db::temp_dir("dispatch-stale-root");
+        let root = db::temp_dir("dispatch-stale-root");
         // A path that does not exist, and a path that is a file, not a dir.
         let missing = root.join("gone").display().to_string();
         let file = root.join("plain.txt");
@@ -846,7 +848,7 @@ mod tests {
         assert_eq!(stub.request_count(), 0);
 
         // Point the project at the file: still not a directory.
-        crate::projects::update_project(
+        projects::update_project(
             &conn,
             1,
             "Garden",
@@ -893,7 +895,7 @@ mod tests {
         let task_id = task_in_project_with(&conn, &old_dir);
         // The mapped session was created in the old directory.
         write_mapping(&conn, task_id, "ses_old", &old_dir).unwrap();
-        crate::projects::update_project(&conn, 1, "Garden", 0, None, Some(&new_dir)).unwrap();
+        projects::update_project(&conn, 1, "Garden", 0, None, Some(&new_dir)).unwrap();
         let stub = Stub::start(vec![
             status_response(200, r#"{"data":{"id":"ses_fresh"}}"#),
             status_response(200, PROMPTED),
@@ -958,13 +960,13 @@ mod tests {
 
     #[test]
     fn a_double_activation_sends_one_prompt() {
-        let root = crate::db::temp_dir("dispatch-double");
+        let root = db::temp_dir("dispatch-double");
         let db_path = root.join("planner.db");
         let workdir = real_dir("dispatch-double-dir");
         let task_id = {
             let conn = Connection::open(&db_path).unwrap();
             conn.pragma_update(None, "foreign_keys", "ON").unwrap();
-            crate::db::migrate(&conn).unwrap();
+            db::migrate(&conn).unwrap();
             task_in_project_with(&conn, &workdir)
         };
         // Two connections to the same database: the first dispatch holds its
@@ -1231,7 +1233,7 @@ mod tests {
         let conn = seeded_db("dispatch-statuses-noreg");
         let task_id = lone_task(&conn, "dispatch-statuses-noreg-task");
         write_mapping(&conn, task_id, "ses_run", "C:\\work").unwrap();
-        let dir = crate::db::temp_dir("dispatch-statuses-noreg-dir");
+        let dir = db::temp_dir("dispatch-statuses-noreg-dir");
         let missing = dir.join("service.json");
 
         let statuses = agent_statuses(&conn, &missing).unwrap();
@@ -1262,7 +1264,7 @@ mod tests {
         assert_eq!(requests.len(), 1);
         assert_eq!(requests[0].path, "/api/session/ses_run/interrupt");
         // The delete itself still cascades the mapping away.
-        crate::tasks::delete_task(&conn, task_id).unwrap();
+        tasks::delete_task(&conn, task_id).unwrap();
         assert!(read_mapping(&conn, task_id).unwrap().is_none());
         stub.stop();
     }
@@ -1271,14 +1273,14 @@ mod tests {
     fn before_project_delete_interrupts_every_mapped_run_of_the_project() {
         let conn = seeded_db("dispatch-before-project-delete");
         let workdir = real_dir("dispatch-before-project-delete-dir");
-        let project = crate::projects::add_project(&conn, "Garden").unwrap();
+        let project = projects::add_project(&conn, "Garden").unwrap();
         let first =
-            crate::tasks::add_task(&conn, project.id, "todo", "First", "First desc").unwrap().id;
+            tasks::add_task(&conn, project.id, "todo", "First", "First desc").unwrap().id;
         let second =
-            crate::tasks::add_task(&conn, project.id, "todo", "Second", "Second desc").unwrap().id;
-        let other = crate::projects::add_project(&conn, "Depot").unwrap();
+            tasks::add_task(&conn, project.id, "todo", "Second", "Second desc").unwrap().id;
+        let other = projects::add_project(&conn, "Depot").unwrap();
         let outsider =
-            crate::tasks::add_task(&conn, other.id, "todo", "Outsider", "Outsider desc").unwrap().id;
+            tasks::add_task(&conn, other.id, "todo", "Outsider", "Outsider desc").unwrap().id;
         write_mapping(&conn, first, "ses_a", &workdir).unwrap();
         write_mapping(&conn, second, "ses_b", &workdir).unwrap();
         write_mapping(&conn, outsider, "ses_c", &workdir).unwrap();
@@ -1325,7 +1327,7 @@ mod tests {
 
         before_task_delete(&conn, &temp.path, task_id);
 
-        crate::tasks::delete_task(&conn, task_id).unwrap();
+        tasks::delete_task(&conn, task_id).unwrap();
         assert!(read_mapping(&conn, task_id).unwrap().is_none());
     }
 
@@ -1643,7 +1645,7 @@ mod tests {
         // sends one, but the database can be hand-edited); the read side
         // keeps the empty-means-default fallback, so an empty stored value
         // reads as the default, never empty.
-        crate::settings::set_setting(&conn, PROVIDER_KEY, "").unwrap();
+        settings::set_setting(&conn, PROVIDER_KEY, "").unwrap();
         assert_eq!(read_integration(&conn).unwrap().1, DEFAULT_PROVIDER);
     }
 
@@ -1675,10 +1677,10 @@ mod tests {
         // Absent: the default parses.
         assert_eq!(require_supported_provider(&conn).unwrap(), Provider::OpenCode);
         // Hand-edited empty: the read-side fallback parses as the default.
-        crate::settings::set_setting(&conn, PROVIDER_KEY, "").unwrap();
+        settings::set_setting(&conn, PROVIDER_KEY, "").unwrap();
         assert_eq!(require_supported_provider(&conn).unwrap(), Provider::OpenCode);
         // An unimplemented stored value is refused.
-        crate::settings::set_setting(&conn, PROVIDER_KEY, "claude").unwrap();
+        settings::set_setting(&conn, PROVIDER_KEY, "claude").unwrap();
         assert_eq!(
             require_supported_provider(&conn).unwrap_err(),
             "the agent provider claude is not implemented"
@@ -1687,12 +1689,12 @@ mod tests {
 
     #[test]
     fn the_integration_choice_survives_a_reopen_and_belongs_to_its_database() {
-        let dir = crate::db::temp_dir("integration-reopen");
+        let dir = db::temp_dir("integration-reopen");
         let path = dir.join("planner.db");
         {
             let conn = Connection::open(&path).unwrap();
             conn.pragma_update(None, "foreign_keys", "ON").unwrap();
-            crate::db::migrate(&conn).unwrap();
+            db::migrate(&conn).unwrap();
             set_integration_enabled(&conn, true).unwrap();
             set_provider(&conn, "opencode").unwrap();
         }
@@ -1750,7 +1752,7 @@ mod tests {
         set_integration_enabled(&conn, true).unwrap();
         // The stored selection is unimplemented (hand-edited database): the
         // refusal is the provider error, before the registration or the call.
-        crate::settings::set_setting(&conn, PROVIDER_KEY, "claude").unwrap();
+        settings::set_setting(&conn, PROVIDER_KEY, "claude").unwrap();
         let mut resolved = 0;
         let mut acted = 0;
         let error = gated_call(
@@ -1824,7 +1826,7 @@ mod tests {
     fn a_missing_registration_is_reported_as_not_running() {
         // The registration file was never written: the provider is not
         // running, and the code says exactly that.
-        let dir = crate::db::temp_dir("conn-missing");
+        let dir = db::temp_dir("conn-missing");
         let path = dir.join("service.json");
         let result = connection_result(crate::opencode::service::verify_from(&path));
         assert!(!result.ok);

@@ -7,14 +7,15 @@
 
 use std::sync::Arc;
 
+use justplan_core::mcp::{
+    McpRuntime, RequestContext, ToolDefinition, ToolFailure, ToolHandler, ToolOutput,
+};
+use justplan_core::{mcp_tools, settings, tasks};
+use justplan_protocol::McpStatusDto;
 use serde_json::{Value, json};
 use tauri::{AppHandle, Emitter, Manager};
 
-use crate::dto::McpStatusDto;
-use crate::mcp::{
-    McpRuntime, RequestContext, ToolDefinition, ToolFailure, ToolHandler, ToolOutput,
-};
-use crate::{AppState, mcp_tools, settings, tasks};
+use crate::AppState;
 
 /// Event name the frontend listens on; the payload invalidates caches, it
 /// never mutates frontend state directly.
@@ -31,6 +32,26 @@ pub(crate) struct JustPlanHandler {
 impl JustPlanHandler {
     pub fn new(app: AppHandle) -> Self {
         Self { app }
+    }
+}
+
+/// The client-owned pre-delete hook: interrupts the mapped OpenCode run while
+/// the mapping still exists, before the delete cascades it away. The
+/// registration lives on the client machine, so the hook belongs here, not in
+/// the shared core.
+struct ClientDeleteHook;
+
+impl mcp_tools::DeleteHook for ClientDeleteHook {
+    fn before_project_delete(&self, conn: &rusqlite::Connection, project_id: i64) {
+        if let Ok(registration) = crate::opencode::service::registration_path() {
+            crate::agent_dispatch::before_project_delete(conn, &registration, project_id);
+        }
+    }
+
+    fn before_task_delete(&self, conn: &rusqlite::Connection, task_id: i64) {
+        if let Ok(registration) = crate::opencode::service::registration_path() {
+            crate::agent_dispatch::before_task_delete(conn, &registration, task_id);
+        }
     }
 }
 
@@ -55,7 +76,7 @@ impl ToolHandler for JustPlanHandler {
         // The mutex is released when `with_conn` returns; serialization and
         // the event happen after that, never under the lock.
         let (value, change) = state
-            .with_conn(|conn| mcp_tools::dispatch(conn, name, arguments))
+            .with_conn(|conn| mcp_tools::dispatch_with(conn, name, arguments, &ClientDeleteHook))
             .map_err(|message| ToolFailure { message })?;
         if let Some(change) = change {
             let payload = json!({
@@ -72,24 +93,14 @@ impl ToolHandler for JustPlanHandler {
     }
 }
 
-/// The guidance `server/discover` hands the model: what the server is, when
-/// to use it, and the one ordering rule the schemas cannot express. Kept to
-/// one short paragraph — every word rides along in the client's system
-/// prompt, and the catalog already carries the rest.
-pub(crate) const INSTRUCTIONS: &str = "JustPlan is the user's personal offline Kanban \
-    planner. Use these tools whenever a request concerns their projects, board, tasks \
-    or backlog, even when JustPlan is not named. Never read planner.db directly; \
-    every read and write goes through these tools. Resolve ids with project_list or \
-    task_list before mutating; ids are plain handles and the server keeps no session.";
-
 /// Builds the listener configuration for a port: the identity the server
 /// advertises plus the advertised endpoint path from the generic layer.
-pub(crate) fn server_config(port: u16) -> crate::mcp::ServerConfig {
-    crate::mcp::ServerConfig {
+pub(crate) fn server_config(port: u16) -> justplan_core::mcp::ServerConfig {
+    justplan_core::mcp::ServerConfig {
         port,
         server_name: "justplan".to_string(),
         server_version: env!("CARGO_PKG_VERSION").to_string(),
-        instructions: Some(INSTRUCTIONS.to_string()),
+        instructions: Some(mcp_tools::INSTRUCTIONS.to_string()),
     }
 }
 
@@ -201,14 +212,18 @@ mod tests {
 
     #[test]
     fn the_instructions_stay_short_and_name_the_domain() {
-        let words = INSTRUCTIONS.split_whitespace().count();
+        let instructions = mcp_tools::INSTRUCTIONS;
+        let words = instructions.split_whitespace().count();
         assert!(words <= 60, "the instructions run to {words} words");
         for needle in ["JustPlan", "project_list", "task_list", "planner.db"] {
             assert!(
-                INSTRUCTIONS.contains(needle),
+                instructions.contains(needle),
                 "the instructions never mention {needle}"
             );
         }
-        assert_eq!(server_config(1).instructions.as_deref(), Some(INSTRUCTIONS));
+        assert_eq!(
+            server_config(1).instructions.as_deref(),
+            Some(instructions)
+        );
     }
 }

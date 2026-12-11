@@ -218,7 +218,7 @@ CREATE TABLE agent_runs (
 ALTER TABLE projects ADD COLUMN workdir TEXT;
 ";
 
-pub(crate) fn current_version(conn: &Connection) -> rusqlite::Result<i64> {
+pub fn current_version(conn: &Connection) -> rusqlite::Result<i64> {
     conn.execute_batch("CREATE TABLE IF NOT EXISTS schema_version (version INTEGER NOT NULL);")?;
     let mut stmt = conn.prepare("SELECT version FROM schema_version")?;
     let versions = stmt
@@ -289,7 +289,10 @@ pub fn log_message(log_dir: &Path, message: &str) {
 }
 
 /// Returns a fresh temporary directory unique to this test process.
-#[cfg(test)]
+///
+/// Available to the whole workspace's tests through the `test-util` feature;
+/// never called by production code.
+#[cfg(any(test, feature = "test-util"))]
 pub fn temp_dir(tag: &str) -> PathBuf {
     let unique = format!(
         "justplan-test-{tag}-{}-{}",

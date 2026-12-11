@@ -1,16 +1,6 @@
 mod agent_dispatch;
-mod config;
-mod db;
-mod dto;
-mod mcp;
 mod mcp_justplan;
-mod mcp_tools;
-mod migrations;
 mod opencode;
-mod projects;
-mod settings;
-mod tasks;
-mod week;
 
 use std::collections::HashSet;
 use std::path::{Path, PathBuf};
@@ -19,12 +9,13 @@ use std::sync::Mutex;
 use rusqlite::Connection;
 use tauri::{AppHandle, Manager, State};
 
-use crate::config::{AppConfig, ConfigPaths};
-use crate::dto::{
+use justplan_core::config::{self, AppConfig, ConfigPaths};
+use justplan_core::mcp::McpRuntime;
+use justplan_core::{db, projects, settings, tasks, week};
+use justplan_protocol::{
     AgentConnectionDto, AgentIntegrationDto, AgentStatusDto, BoardDto, DatabaseInfoDto,
     McpStatusDto, ProjectDto, StatusDto, TaskDto, WeekViewDto,
 };
-use crate::mcp::McpRuntime;
 use crate::opencode::events::EventHandle;
 
 /// The live database connection and the file it belongs to. Swapped as a unit
@@ -527,7 +518,7 @@ pub fn run() {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::db::{CURRENT_SCHEMA_VERSION, current_version, open_database, temp_dir};
+    use justplan_core::db::{CURRENT_SCHEMA_VERSION, current_version, open_database, temp_dir};
     use std::fs;
 
     fn opened_state(dir: &Path) -> DatabaseState {
@@ -666,37 +657,6 @@ mod tests {
     }
 
     #[test]
-    fn the_generic_mcp_module_stays_free_of_application_and_host_dependencies() {
-        // Match import paths and the host handle type, not bare words, so
-        // comments explaining the boundary stay legal.
-        let forbidden = [
-            "use tauri",
-            "use rusqlite",
-            "use rand",
-            "use chrono",
-            "use crate::projects",
-            "use crate::tasks",
-            "use crate::dto",
-            "AppHandle",
-        ];
-        let files = [
-            ("mcp/mod.rs", include_str!("mcp/mod.rs")),
-            ("mcp/protocol.rs", include_str!("mcp/protocol.rs")),
-            ("mcp/http.rs", include_str!("mcp/http.rs")),
-            ("mcp/runtime.rs", include_str!("mcp/runtime.rs")),
-        ];
-        for (file, source) in files {
-            for token in forbidden {
-                assert!(
-                    !source.contains(token),
-                    "{file} must not contain {token:?}: the mcp/ module is the \
-                     future crate root and only imports std and serde_json"
-                );
-            }
-        }
-    }
-
-    #[test]
     fn the_opencode_module_stays_free_of_application_and_host_dependencies() {
         // Same guard as the mcp module: match import paths and the host
         // handle type, so doc comments explaining the boundary stay legal.
@@ -744,10 +704,10 @@ mod tests {
         std::fs::write(root.join("config"), b"not a directory").unwrap();
         std::fs::write(root.join("config-app"), b"not a directory").unwrap();
         let config = ConfigPaths {
-            primary: root.join("config").join(crate::config::CONFIG_FILE_NAME),
+            primary: root.join("config").join(config::CONFIG_FILE_NAME),
             fallback: root
                 .join("config-app")
-                .join(crate::config::CONFIG_FILE_NAME),
+                .join(config::CONFIG_FILE_NAME),
         };
         let second_file_text = second.join(db::DB_FILE_NAME).to_string_lossy().to_string();
 
@@ -781,11 +741,11 @@ mod tests {
     /// A handler that accepts everything; the lifecycle tests never call it.
     struct AcceptAll;
 
-    impl crate::mcp::ToolHandler for AcceptAll {
+    impl justplan_core::mcp::ToolHandler for AcceptAll {
         fn list_tools(
             &self,
-            _ctx: &crate::mcp::RequestContext,
-        ) -> Result<Vec<crate::mcp::ToolDefinition>, crate::mcp::ToolFailure> {
+            _ctx: &justplan_core::mcp::RequestContext,
+        ) -> Result<Vec<justplan_core::mcp::ToolDefinition>, justplan_core::mcp::ToolFailure> {
             Ok(vec![])
         }
 
@@ -793,15 +753,15 @@ mod tests {
             &self,
             _name: &str,
             _arguments: &serde_json::Value,
-            _ctx: &crate::mcp::RequestContext,
-        ) -> Result<crate::mcp::ToolOutput, crate::mcp::ToolFailure> {
-            Ok(crate::mcp::ToolOutput {
+            _ctx: &justplan_core::mcp::RequestContext,
+        ) -> Result<justplan_core::mcp::ToolOutput, justplan_core::mcp::ToolFailure> {
+            Ok(justplan_core::mcp::ToolOutput {
                 value: serde_json::json!({}),
             })
         }
     }
 
-    fn handler() -> std::sync::Arc<dyn crate::mcp::ToolHandler> {
+    fn handler() -> std::sync::Arc<dyn justplan_core::mcp::ToolHandler> {
         std::sync::Arc::new(AcceptAll)
     }
 
@@ -927,336 +887,6 @@ mod tests {
         assert!(!runtime.is_running());
         // A port below the registered range is refused.
         assert!(mcp_justplan::set_mcp_port(&state, &runtime, handler(), 80).is_err());
-    }
-
-    // ---- End-to-end agent session over HTTP (task 7.1) ----
-
-    /// A handler over a temporary database that records every reported
-    /// change; it stands in for the Tauri adapter without an `AppHandle`.
-    struct RecordingHandler {
-        conn: Mutex<rusqlite::Connection>,
-        changes: Mutex<Vec<crate::mcp_tools::Change>>,
-    }
-
-    impl crate::mcp::ToolHandler for RecordingHandler {
-        fn list_tools(
-            &self,
-            _ctx: &crate::mcp::RequestContext,
-        ) -> Result<Vec<crate::mcp::ToolDefinition>, crate::mcp::ToolFailure> {
-            let conn = self.conn.lock().map_err(|e| crate::mcp::ToolFailure {
-                message: e.to_string(),
-            })?;
-            let statuses = crate::tasks::list_statuses(&conn)
-                .map_err(|message| crate::mcp::ToolFailure { message })?;
-            Ok(crate::mcp_tools::catalog(&statuses))
-        }
-
-        fn call_tool(
-            &self,
-            name: &str,
-            arguments: &serde_json::Value,
-            _ctx: &crate::mcp::RequestContext,
-        ) -> Result<crate::mcp::ToolOutput, crate::mcp::ToolFailure> {
-            let conn = self.conn.lock().map_err(|e| crate::mcp::ToolFailure {
-                message: e.to_string(),
-            })?;
-            let (value, change) = crate::mcp_tools::dispatch(&conn, name, arguments)
-                .map_err(|message| crate::mcp::ToolFailure { message })?;
-            drop(conn);
-            if let Some(change) = change {
-                self.changes.lock().unwrap().push(change);
-            }
-            Ok(crate::mcp::ToolOutput { value })
-        }
-    }
-
-    /// The per-request `_meta` the 2026-07-28 wire format carries inside
-    /// `params` (this is where real clients such as the OpenCode SDK put it).
-    fn mcp_meta() -> serde_json::Value {
-        serde_json::json!({
-            "io.modelcontextprotocol/protocolVersion": "2026-07-28",
-            "io.modelcontextprotocol/clientCapabilities": {},
-        })
-    }
-
-    /// One MCP request over a real socket with an explicit `params` object;
-    /// returns the status line and the parsed JSON body.
-    fn mcp_params_round_trip(
-        addr: std::net::SocketAddr,
-        method: &str,
-        params: serde_json::Value,
-        method_header_override: Option<&str>,
-    ) -> (String, serde_json::Value) {
-        let body = serde_json::json!({
-            "jsonrpc": "2.0",
-            "id": 1,
-            "method": method,
-            "params": params,
-        });
-        let raw_body = serde_json::to_string(&body).unwrap();
-        let mut raw = format!(
-            "POST /mcp HTTP/1.1\r\nHost: 127.0.0.1\r\nContent-Length: {}\r\n\
-             MCP-Protocol-Version: 2026-07-28\r\nMcp-Method: {}\r\n",
-            raw_body.len(),
-            method_header_override.unwrap_or(method),
-        );
-        if let Some(name) = params["name"].as_str() {
-            raw.push_str(&format!("Mcp-Name: {name}\r\n"));
-        }
-        raw.push_str(&format!("\r\n{raw_body}"));
-
-        use std::io::{Read, Write};
-        let mut stream = std::net::TcpStream::connect(addr).unwrap();
-        stream.write_all(raw.as_bytes()).unwrap();
-        let mut response = String::new();
-        stream.read_to_string(&mut response).unwrap();
-        let (head, payload) = response.split_once("\r\n\r\n").unwrap();
-        (
-            head.lines().next().unwrap().to_string(),
-            serde_json::from_str(payload).unwrap(),
-        )
-    }
-
-    /// One MCP request over a real socket; returns the status line and the
-    /// parsed JSON body. `method_header_override` desynchronizes the
-    /// `Mcp-Method` header from the request method.
-    fn mcp_round_trip(
-        addr: std::net::SocketAddr,
-        method: &str,
-        tool: Option<(&str, serde_json::Value)>,
-        method_header_override: Option<&str>,
-    ) -> (String, serde_json::Value) {
-        let params = match &tool {
-            Some((name, arguments)) => serde_json::json!({
-                "name": name,
-                "arguments": arguments,
-                "_meta": mcp_meta(),
-            }),
-            None => serde_json::json!({ "_meta": mcp_meta() }),
-        };
-        mcp_params_round_trip(addr, method, params, method_header_override)
-    }
-
-    #[test]
-    fn a_full_agent_session_runs_over_http_against_a_temporary_database() {
-        let root = temp_dir("mcp-integration");
-        let handle = open_database(&root, &root).unwrap();
-        let handler = std::sync::Arc::new(RecordingHandler {
-            conn: Mutex::new(handle.conn),
-            changes: Mutex::new(vec![]),
-        });
-        let runtime = McpRuntime::new();
-        let addr = runtime
-            .start(
-                &crate::mcp::ServerConfig {
-                    port: 0,
-                    server_name: "justplan-test".to_string(),
-                    server_version: "0.0.0".to_string(),
-                    instructions: Some(crate::mcp_justplan::INSTRUCTIONS.to_string()),
-                },
-                handler.clone(),
-            )
-            .expect("the ephemeral bind must succeed");
-
-        // server/discover announces the revision and the identity.
-        let (status, body) = mcp_round_trip(addr, "server/discover", None, None);
-        assert!(status.starts_with("HTTP/1.1 200"), "{status}");
-        let result = &body["result"];
-        assert_eq!(result["resultType"], serde_json::json!("complete"));
-        assert_eq!(
-            result["supportedVersions"][0],
-            serde_json::json!("2026-07-28")
-        );
-        // Identity is `_meta`-only; no top-level `serverInfo` field.
-        assert!(result.get("serverInfo").is_none());
-        assert_eq!(
-            result["_meta"]["io.modelcontextprotocol/serverInfo"]["name"],
-            serde_json::json!("justplan-test")
-        );
-        // The guidance the model reads: terse, and naming the application.
-        let instructions = result["instructions"].as_str().unwrap();
-        assert!(
-            instructions.split_whitespace().count() <= 60,
-            "the instructions run to {} words",
-            instructions.split_whitespace().count()
-        );
-        assert!(instructions.contains("JustPlan"));
-
-        // tools/list reports the ten-tool catalog in its stable order.
-        let (status, body) = mcp_round_trip(addr, "tools/list", None, None);
-        assert!(status.starts_with("HTTP/1.1 200"), "{status}");
-        let tools = body["result"]["tools"].as_array().unwrap();
-        assert_eq!(tools.len(), 10);
-        assert_eq!(tools[0]["name"], serde_json::json!("project_list"));
-        assert_eq!(tools[9]["name"], serde_json::json!("task_delete"));
-        for tool in tools {
-            let name = tool["name"].as_str().unwrap();
-            assert!(
-                tool["title"]
-                    .as_str()
-                    .is_some_and(|title| !title.is_empty()),
-                "{name} has no title"
-            );
-            assert_eq!(
-                tool["outputSchema"]["type"],
-                serde_json::json!("object"),
-                "{name} declares no output schema"
-            );
-            let annotations = &tool["annotations"];
-            assert_eq!(
-                annotations["openWorldHint"],
-                serde_json::json!(false),
-                "{name} is not closed-world"
-            );
-            assert_eq!(
-                annotations["readOnlyHint"].as_bool().unwrap(),
-                name.ends_with("_list"),
-                "{name} read-only hint"
-            );
-            assert_eq!(
-                annotations["destructiveHint"].as_bool().unwrap_or(false),
-                name.ends_with("_delete"),
-                "{name} destructive hint"
-            );
-        }
-
-        // A pagination cursor is refused: the catalog never paginates.
-        for cursor in [serde_json::json!("page-2"), serde_json::Value::Null] {
-            let (status, body) = mcp_params_round_trip(
-                addr,
-                "tools/list",
-                serde_json::json!({ "cursor": cursor, "_meta": mcp_meta() }),
-                None,
-            );
-            assert!(status.starts_with("HTTP/1.1 400"), "{status}");
-            assert_eq!(body["error"]["code"], serde_json::json!(-32602));
-        }
-
-        // project_create
-        let (status, body) = mcp_round_trip(
-            addr,
-            "tools/call",
-            Some((
-                "project_create",
-                serde_json::json!({ "name": "Integration" }),
-            )),
-            None,
-        );
-        assert!(status.starts_with("HTTP/1.1 200"), "{status}");
-        assert_eq!(body["result"]["isError"], serde_json::json!(false));
-        let project_id = body["result"]["structuredContent"]["id"].as_i64().unwrap();
-        assert_eq!(
-            body["result"]["structuredContent"]["has_image"],
-            serde_json::json!(false)
-        );
-
-        // task_create into To-Do
-        let (status, body) = mcp_round_trip(
-            addr,
-            "tools/call",
-            Some((
-                "task_create",
-                serde_json::json!({
-                    "project_id": project_id,
-                    "status": "todo",
-                    "title": "Session task",
-                    "description": "End to end",
-                }),
-            )),
-            None,
-        );
-        assert!(status.starts_with("HTTP/1.1 200"), "{status}");
-        let task_id = body["result"]["structuredContent"]["id"].as_i64().unwrap();
-        assert_eq!(
-            body["result"]["structuredContent"]["status"],
-            serde_json::json!("todo")
-        );
-
-        // task_move into Backlog
-        let (status, body) = mcp_round_trip(
-            addr,
-            "tools/call",
-            Some((
-                "task_move",
-                serde_json::json!({ "task_id": task_id, "status": "backlog", "index": 0 }),
-            )),
-            None,
-        );
-        assert!(status.starts_with("HTTP/1.1 200"), "{status}");
-        assert_eq!(
-            body["result"]["structuredContent"]["status"],
-            serde_json::json!("backlog")
-        );
-
-        // task_list shows the board: the project id and the columns in
-        // table order; the task sits in Backlog, To-Do is empty.
-        let (status, body) = mcp_round_trip(
-            addr,
-            "tools/call",
-            Some(("task_list", serde_json::json!({ "project_id": project_id }))),
-            None,
-        );
-        assert!(status.starts_with("HTTP/1.1 200"), "{status}");
-        let board = &body["result"]["structuredContent"];
-        assert_eq!(board["project_id"], serde_json::json!(project_id));
-        let columns = board["columns"].as_array().unwrap();
-        let keys: Vec<&str> = columns
-            .iter()
-            .map(|column| column["status"].as_str().unwrap())
-            .collect();
-        assert_eq!(keys, ["backlog", "todo", "in_progress", "done"]);
-        assert_eq!(columns[0]["tasks"].as_array().unwrap().len(), 1);
-        assert_eq!(columns[1]["tasks"].as_array().unwrap().len(), 0);
-
-        // task_delete
-        let (status, body) = mcp_round_trip(
-            addr,
-            "tools/call",
-            Some(("task_delete", serde_json::json!({ "id": task_id }))),
-            None,
-        );
-        assert!(status.starts_with("HTTP/1.1 200"), "{status}");
-        assert_eq!(
-            body["result"]["structuredContent"]["deleted"],
-            serde_json::json!(true)
-        );
-
-        // project_delete cascades
-        let (status, body) = mcp_round_trip(
-            addr,
-            "tools/call",
-            Some(("project_delete", serde_json::json!({ "id": project_id }))),
-            None,
-        );
-        assert!(status.starts_with("HTTP/1.1 200"), "{status}");
-        assert_eq!(
-            body["result"]["structuredContent"]["deleted"],
-            serde_json::json!(true)
-        );
-
-        // A desynchronized Mcp-Method header is refused before routing.
-        let (status, body) = mcp_round_trip(addr, "tools/list", None, Some("tools/call"));
-        assert!(status.starts_with("HTTP/1.1 400"), "{status}");
-        assert_eq!(body["error"]["code"], serde_json::json!(-32020));
-
-        // Exactly one change per mutation, in order; reads stay silent.
-        let changes = handler.changes.lock().unwrap();
-        let recorded: Vec<(&str, i64)> = changes
-            .iter()
-            .map(|c| (c.kind.as_str(), c.project_id))
-            .collect();
-        assert_eq!(
-            recorded,
-            vec![
-                ("project", project_id),
-                ("task", project_id),
-                ("task-move", project_id),
-                ("task", project_id),
-                ("project", project_id),
-            ]
-        );
-
-        runtime.stop();
     }
 
     // ---- agent integration wiring (tasks 1.2, 3.1) ----

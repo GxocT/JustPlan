@@ -1,3 +1,7 @@
+//! The wire types shared by the client, the standalone server and the MCP
+//! tool catalog: every DTO travels as camelCase JSON and the same shape is
+//! serialized on both sides of the connection.
+
 use serde::{Deserialize, Serialize};
 
 #[derive(Serialize, Deserialize, Clone, Debug, PartialEq)]

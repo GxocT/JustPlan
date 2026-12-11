@@ -6,7 +6,7 @@
 //! [`ToolHandler`] contract. Extracting it into a crate is a folder move plus
 //! a visibility flip; nothing here may import application code.
 
-pub(crate) mod http;
+pub mod http;
 pub(crate) mod protocol;
 pub(crate) mod runtime;
 
@@ -16,7 +16,7 @@ use serde_json::Value;
 /// path, protocol revision and all wire constants live in the transport
 /// layer, not here.
 #[derive(Clone, Debug)]
-pub(crate) struct ServerConfig {
+pub struct ServerConfig {
     /// TCP port to bind on the loopback interface.
     pub port: u16,
     /// Server name advertised in `_meta.serverInfo` on every result.
@@ -44,7 +44,7 @@ impl ServerConfig {
 /// carries them from the start. The JustPlan adapter ignores them for now;
 /// a future consumer may vary behavior by authorization.
 #[allow(dead_code)]
-pub(crate) struct RequestContext {
+pub struct RequestContext {
     /// Protocol version declared by the client for this request.
     pub protocol_version: String,
     /// Optional `clientInfo` object from `_meta`.
@@ -57,7 +57,7 @@ pub(crate) struct RequestContext {
 /// emitted only when the handler provides them, so a minimal catalog stays a
 /// valid `tools/list` result.
 #[derive(Clone, Debug)]
-pub(crate) struct ToolDefinition {
+pub struct ToolDefinition {
     pub name: String,
     pub description: String,
     /// JSON Schema 2020-12 object schema for the tool arguments.
@@ -73,7 +73,7 @@ pub(crate) struct ToolDefinition {
 
 /// The structured payload of a successful tool call.
 #[derive(Clone, Debug)]
-pub(crate) struct ToolOutput {
+pub struct ToolOutput {
     /// Machine-readable result; serialized into both `structuredContent`
     /// and the duplicated text block.
     pub value: Value,
@@ -82,7 +82,7 @@ pub(crate) struct ToolOutput {
 /// A tool-level failure: invalid arguments, a missing entity or a violated
 /// business rule. Rendered as `isError: true`, never as a JSON-RPC error.
 #[derive(Clone, Debug)]
-pub(crate) struct ToolFailure {
+pub struct ToolFailure {
     pub message: String,
 }
 
@@ -92,7 +92,7 @@ pub(crate) struct ToolFailure {
 /// catalog can fail — reading the status rows is part of it — and the
 /// protocol layer renders that failure as a JSON-RPC error instead of
 /// answering with a partial, empty or degraded catalog.
-pub(crate) trait ToolHandler: Send + Sync + 'static {
+pub trait ToolHandler: Send + Sync + 'static {
     fn list_tools(&self, ctx: &RequestContext) -> Result<Vec<ToolDefinition>, ToolFailure>;
 
     fn call_tool(
@@ -103,7 +103,4 @@ pub(crate) trait ToolHandler: Send + Sync + 'static {
     ) -> Result<ToolOutput, ToolFailure>;
 }
 
-pub(crate) use runtime::McpRuntime;
-// Part of the extraction facade; consumed once the crate boundary exists.
-#[allow(unused_imports)]
-pub(crate) use runtime::ServerHandle;
+pub use runtime::{McpRuntime, ServerHandle};

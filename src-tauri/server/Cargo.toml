@@ -1,0 +1,10 @@
+[package]
+name = "justplan-server"
+version.workspace = true
+edition.workspace = true
+description = "The standalone JustPlan server process"
+
+[dependencies]
+justplan-core = { path = "../core" }
+justplan-protocol = { path = "../protocol" }
+serde_json = "1"

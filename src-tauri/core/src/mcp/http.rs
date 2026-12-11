@@ -378,7 +378,7 @@ pub(crate) fn write_response<W: Write>(
 /// Serves exactly one request on `stream`: read it, classify it, hand the
 /// body to the protocol layer, write the response and close. Read and write
 /// failures degrade to the HTTP rejections the design fixes for them.
-pub(crate) fn serve(stream: &mut TcpStream, handler: &Arc<dyn ToolHandler>, config: &ServerConfig) {
+pub fn serve(stream: &mut TcpStream, handler: &Arc<dyn ToolHandler>, config: &ServerConfig) {
     let _ = stream.set_read_timeout(Some(SOCKET_TIMEOUT));
     let _ = stream.set_write_timeout(Some(SOCKET_TIMEOUT));
     let mut reader = BufReader::with_capacity(MAX_HEADER_BYTES, &mut *stream);

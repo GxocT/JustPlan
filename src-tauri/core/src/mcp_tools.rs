@@ -1,9 +1,9 @@
 //! JustPlan tool catalog and pure dispatch.
 //!
-//! Sits between the generic `mcp/` module and the app layer: it owns the
+//! Sits between the generic `mcp/` module and the domain layer: it owns the
 //! tool catalog, extracts and validates arguments by hand, calls the
 //! same `projects::*` / `tasks::*` functions the UI uses, and reports every
-//! mutation as a [`Change`] the adapter turns into an `mcp:changed` event.
+//! mutation as a [`Change`] the adapter turns into a change event.
 //! It never sees the socket or Tauri, and `dispatch` is a pure function over
 //! the live `&Connection`, so a database switch is invisible here.
 
@@ -16,17 +16,17 @@ use crate::dto::{ProjectDto, StatusDto, TaskDto};
 use crate::mcp::ToolDefinition;
 use crate::{projects, tasks};
 
-/// What a successful mutation changed; the wire kinds are the `mcp:changed`
+/// What a successful mutation changed; the wire kinds are the change-event
 /// payload values.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub(crate) enum ChangeKind {
+pub enum ChangeKind {
     Project,
     Task,
     TaskMove,
 }
 
 impl ChangeKind {
-    pub(crate) fn as_str(self) -> &'static str {
+    pub fn as_str(self) -> &'static str {
         match self {
             ChangeKind::Project => "project",
             ChangeKind::Task => "task",
@@ -37,10 +37,37 @@ impl ChangeKind {
 
 /// The mutation a successful tool call reported.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub(crate) struct Change {
+pub struct Change {
     pub kind: ChangeKind,
     pub project_id: i64,
 }
+
+/// A best-effort hook run before a delete cascades the task-to-session
+/// mappings away. Interrupting an active agent run needs the client's
+/// OpenCode registration, which this crate does not own, so the host supplies
+/// the behavior; a host with no external sessions uses [`NoDeleteHook`].
+pub trait DeleteHook {
+    fn before_project_delete(&self, conn: &Connection, project_id: i64);
+    fn before_task_delete(&self, conn: &Connection, task_id: i64);
+}
+
+/// The no-op hook: the delete proceeds without touching any external session.
+pub struct NoDeleteHook;
+
+impl DeleteHook for NoDeleteHook {
+    fn before_project_delete(&self, _conn: &Connection, _project_id: i64) {}
+    fn before_task_delete(&self, _conn: &Connection, _task_id: i64) {}
+}
+
+/// The guidance `server/discover` hands the model: what the server is, when
+/// to use it, and the one ordering rule the schemas cannot express. Kept to
+/// one short paragraph — every word rides along in the client's system
+/// prompt, and the catalog already carries the rest.
+pub const INSTRUCTIONS: &str = "JustPlan is the user's personal offline Kanban \
+    planner. Use these tools whenever a request concerns their projects, board, tasks \
+    or backlog, even when JustPlan is not named. Never read planner.db directly; \
+    every read and write goes through these tools. Resolve ids with project_list or \
+    task_list before mutating; ids are plain handles and the server keeps no session.";
 
 /// The status keys as the JSON array every `status` enum takes, in the
 /// order the rows were read.
@@ -56,7 +83,7 @@ fn status_keys(statuses: &[StatusDto]) -> Value {
 /// status rows, so the schemas follow the `statuses` table instead of
 /// restating it. The argument schemas describe the snake_case inputs and
 /// the output schemas the snake_case payloads `dispatch` returns.
-pub(crate) fn catalog(statuses: &[StatusDto]) -> Vec<ToolDefinition> {
+pub fn catalog(statuses: &[StatusDto]) -> Vec<ToolDefinition> {
     let statuses = status_keys(statuses);
     let task = task_output_schema(&statuses);
     vec![
@@ -376,10 +403,21 @@ fn avatar_output_schema() -> Value {
 /// payload plus the [`Change`] to report, if the tool mutated anything.
 /// Every failure — bad argument types, missing entities, violated business
 /// rules — is an `Err` message for the adapter to render as `isError`.
-pub(crate) fn dispatch(
+pub fn dispatch(
     conn: &Connection,
     tool: &str,
     arguments: &Value,
+) -> Result<(Value, Option<Change>), String> {
+    dispatch_with(conn, tool, arguments, &NoDeleteHook)
+}
+
+/// [`dispatch`] with a host-supplied pre-delete hook; a host that owns
+/// external agent sessions passes one so a delete interrupts them first.
+pub fn dispatch_with(
+    conn: &Connection,
+    tool: &str,
+    arguments: &Value,
+    hook: &dyn DeleteHook,
 ) -> Result<(Value, Option<Change>), String> {
     let args = arguments
         .as_object()
@@ -388,13 +426,13 @@ pub(crate) fn dispatch(
         "project_list" => project_list(conn, args),
         "project_create" => project_create(conn, args),
         "project_update" => project_update(conn, args),
-        "project_delete" => project_delete(conn, args),
+        "project_delete" => project_delete(conn, args, hook),
         "project_set_avatar" => project_set_avatar(conn, args),
         "task_list" => task_list(conn, args),
         "task_create" => task_create(conn, args),
         "task_update" => task_update(conn, args),
         "task_move" => task_move(conn, args),
-        "task_delete" => task_delete(conn, args),
+        "task_delete" => task_delete(conn, args, hook),
         other => Err(format!("unknown tool {other}")),
     }
 }
@@ -486,6 +524,7 @@ fn project_update(
 fn project_delete(
     conn: &Connection,
     args: &Map<String, Value>,
+    hook: &dyn DeleteHook,
 ) -> Result<(Value, Option<Change>), String> {
     let id = arg_id(args, "id")?;
     // Existence pre-check: the UI delete is intentionally idempotent, the
@@ -493,9 +532,7 @@ fn project_delete(
     projects::get_project(conn, id)?;
     // Interrupt the project's active runs before the cascade takes the
     // tasks and their mappings away; best-effort, like the UI delete.
-    if let Ok(registration) = crate::opencode::service::registration_path() {
-        crate::agent_dispatch::before_project_delete(conn, &registration, id);
-    }
+    hook.before_project_delete(conn, id);
     projects::delete_project(conn, id)?;
     Ok((
         json!({ "deleted": true, "id": id }),
@@ -635,6 +672,7 @@ fn task_move(
 fn task_delete(
     conn: &Connection,
     args: &Map<String, Value>,
+    hook: &dyn DeleteHook,
 ) -> Result<(Value, Option<Change>), String> {
     let id = arg_id(args, "id")?;
     // Read first: the pre-check makes a missing id an error, and the row
@@ -642,9 +680,7 @@ fn task_delete(
     let task = tasks::get_task(conn, id)?;
     // Interrupt the task's active run before the delete cascades its
     // mapping away; best-effort, like the UI delete.
-    if let Ok(registration) = crate::opencode::service::registration_path() {
-        crate::agent_dispatch::before_task_delete(conn, &registration, id);
-    }
+    hook.before_task_delete(conn, id);
     tasks::delete_task(conn, id)?;
     Ok((
         json!({ "deleted": true, "id": id }),

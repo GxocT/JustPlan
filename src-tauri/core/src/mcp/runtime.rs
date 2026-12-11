@@ -19,7 +19,7 @@ use crate::mcp::{ServerConfig, ToolHandler};
 /// A bound listener, the thread accepting on it, and the connection threads
 /// it has handed out. The registry is what keeps `stop` deterministic: a
 /// slow client cannot outlive the stop that interrupts it.
-pub(crate) struct ServerHandle {
+pub struct ServerHandle {
     addr: SocketAddr,
     stop: Arc<AtomicBool>,
     thread: Option<JoinHandle<()>>,
@@ -58,7 +58,7 @@ impl ServerHandle {
 /// the accept thread never touches it, so `stop()` can join without a
 /// deadlock. Managed state: `Send + Sync + 'static`.
 #[derive(Default)]
-pub(crate) struct McpRuntime {
+pub struct McpRuntime {
     inner: Mutex<Option<ServerHandle>>,
 }
 
