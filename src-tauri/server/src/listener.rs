@@ -651,9 +651,16 @@ mod tests {
             "GET /api/health HTTP/1.1\r\nHost: 127.0.0.1\r\n\r\n",
         );
         assert!(response.starts_with("HTTP/1.1 200 OK"), "{response}");
-        assert!(response.contains("\"alive\":true"), "{response}");
-        assert!(response.contains(env!("CARGO_PKG_VERSION")), "{response}");
+        let (_, body) = response.split_once("\r\n\r\n").unwrap();
+        let payload: serde_json::Value = serde_json::from_str(body).unwrap();
+        // Exactly the liveness state and the version: no planner data, no
+        // token, nothing that could grow into a data leak.
+        let fields = payload.as_object().unwrap();
+        assert_eq!(fields.len(), 2, "unexpected probe fields: {payload}");
+        assert_eq!(payload["alive"], json!(true));
+        assert_eq!(payload["version"], json!(env!("CARGO_PKG_VERSION")));
         assert!(!response.contains(TOKEN), "the probe leaked the token");
+        assert!(!response.contains("planner"), "the probe leaked a path");
         handle.stop();
     }
 
