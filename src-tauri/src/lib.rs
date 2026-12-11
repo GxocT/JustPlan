@@ -29,10 +29,12 @@ use crate::opencode::events::EventHandle;
 use crate::server_client::{ConnectionState, Mode, ServerClient};
 
 /// The client's local database connection — transitional: the agent
-/// integration still reads its mappings and preferences from it (task 4.1
-/// moves them to the server API). In portable mode this is the server's own
-/// file; the data commands never touch it. Swapped as a unit by the picker
-/// until the settings rework removes the picker.
+/// integration still reads its preference pair and resolves dispatch
+/// working directories through it (task 4.1 moved the task-to-session
+/// mappings to the server API; no API operation covers the working directory
+/// yet). In portable mode this is the server's own file; the data commands
+/// never touch it. Swapped as a unit by the picker until the settings rework
+/// removes the picker.
 pub struct DatabaseState {
     pub conn: Connection,
     pub path: PathBuf,
@@ -50,15 +52,22 @@ pub struct AppState {
 }
 
 impl AppState {
-    /// Runs `f` with the live connection under the database mutex. `pub(crate)`
-    /// so the MCP adapter can share the same serialization point as the
-    /// Tauri commands.
+    /// Runs `f` with the live connection under the database mutex: the
+    /// integration preference reads and the dispatch working-directory
+    /// resolution serialize behind it, like every other access to the
+    /// transitional local database.
     pub(crate) fn with_conn<T, F: FnOnce(&Connection) -> Result<T, String>>(
         &self,
         f: F,
     ) -> Result<T, String> {
         let db = self.db.lock().map_err(|e| e.to_string())?;
         f(&db.conn)
+    }
+
+    /// The connection service the agent integration reads its mappings
+    /// through (design D12).
+    pub(crate) fn server(&self) -> &Arc<ServerClient> {
+        &self.server
     }
 }
 
@@ -172,14 +181,12 @@ impl AppState {
 
     fn delete_project(&self, id: i64) -> Result<(), String> {
         // The client owns the OpenCode registration: interrupt the project's
-        // active runs first, then let the server cascade the delete and the
-        // mappings (design D12). No registration means nothing to interrupt.
+        // active runs first (the mappings read through the server API), then
+        // let the server cascade the delete and the mappings (design D12).
+        // No registration means nothing to interrupt.
         let registration = crate::opencode::service::registration_path().ok();
         if let Some(path) = registration.as_deref() {
-            self.with_conn(|conn| {
-                agent_dispatch::before_project_delete(conn, path, id);
-                Ok(())
-            })?;
+            agent_dispatch::before_project_delete(&self.server, path, id);
         }
         api_call!(self.server, "project_delete", json!({ "id": id }), ())
     }
@@ -223,10 +230,7 @@ impl AppState {
         // delete: local interruption, then the server cascade (design D12).
         let registration = crate::opencode::service::registration_path().ok();
         if let Some(path) = registration.as_deref() {
-            self.with_conn(|conn| {
-                agent_dispatch::before_task_delete(conn, path, id);
-                Ok(())
-            })?;
+            agent_dispatch::before_task_delete(&self.server, path, id);
         }
         api_call!(self.server, "task_delete", json!({ "id": id }), ())
     }
@@ -543,6 +547,7 @@ fn agent_dispatch(
             |conn, registration| {
                 agent_dispatch::dispatch(
                     conn,
+                    &state.server,
                     registration,
                     task_id,
                     &prompt_text,
@@ -562,7 +567,9 @@ fn agent_interrupt(state: State<AppState>, task_id: i64) -> Result<(), String> {
         agent_dispatch::gated_call(
             conn,
             || crate::opencode::service::registration_path().map_err(|error| error.to_string()),
-            |conn, registration| agent_dispatch::interrupt(conn, registration, task_id),
+            |_conn, registration| {
+                agent_dispatch::interrupt(&state.server, registration, task_id)
+            },
         )
     })
 }
@@ -582,8 +589,14 @@ fn agent_reply_permission(
         agent_dispatch::gated_call(
             conn,
             || crate::opencode::service::registration_path().map_err(|error| error.to_string()),
-            |conn, registration| {
-                agent_dispatch::reply_permission(conn, registration, task_id, &request_id, allow)
+            |_conn, registration| {
+                agent_dispatch::reply_permission(
+                    &state.server,
+                    registration,
+                    task_id,
+                    &request_id,
+                    allow,
+                )
             },
         )
     })
@@ -598,7 +611,7 @@ fn agent_statuses(state: State<AppState>) -> Result<Vec<AgentStatusDto>, String>
         agent_dispatch::gated_call(
             conn,
             || crate::opencode::service::registration_path().map_err(|error| error.to_string()),
-            |conn, registration| agent_dispatch::agent_statuses(conn, registration),
+            |_conn, registration| agent_dispatch::agent_statuses(&state.server, registration),
         )
     })
 }
