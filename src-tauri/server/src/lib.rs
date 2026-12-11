@@ -7,11 +7,14 @@
 //! [`listener`] is the routed loop — one port, three routes, one bearer token;
 //! [`run`] is the process loop with the single-instance check and the clean
 //! shutdown; [`service`] is the SCM handshake that forks the same binary
-//! between the service loop and the foreground one.
+//! between the service loop and the foreground one; [`installer`] is the
+//! elevated `--install-service` one-shot that moves the deployment to the
+//! service.
 
 pub mod api;
 pub mod database;
 pub mod handler;
+pub mod installer;
 pub mod instance;
 pub mod listener;
 pub mod run;

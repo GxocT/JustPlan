@@ -3,15 +3,23 @@
 //! The same binary serves two ways: the SCM starts it as a Windows service,
 //! or it runs in the foreground, started by the client or a terminal. The
 //! handshake decides which loop runs — the service manager connects only
-//! when it started the process. A foreground start resolves the portable
-//! layout next to its own executable and serves until an authenticated
-//! shutdown request; a service start owns the process until the manager
-//! stops it. Any failure exits non-zero after it has been logged.
+//! when it started the process. On top of those, `--install-service` runs
+//! the one-shot elevated installer and exits. A foreground start resolves
+//! the portable layout next to its own executable and serves until an
+//! authenticated shutdown request; a service start owns the process until
+//! the manager stops it. Any failure exits non-zero after it has been logged.
 
 use justplan_core::server_config::ServerPaths;
-use justplan_server::{run, service};
+use justplan_server::{installer, run, service};
 
 fn main() {
+    // The installer modes are one-shot elevated runs; they branch before the
+    // SCM handshake, which only a service start goes through.
+    if let Some(error) = installer::dispatch(std::env::args().skip(1)) {
+        eprintln!("{error}");
+        std::process::exit(1);
+    }
+
     // The SCM handshake is the fork: everything but a service start falls
     // through to the foreground loop below.
     match service::handshake() {

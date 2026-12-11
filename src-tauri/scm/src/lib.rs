@@ -123,3 +123,137 @@ unsafe extern "system" {
 pub fn wide(text: &str) -> Vec<u16> {
     std::ffi::OsStr::new(text).encode_wide().chain([0]).collect()
 }
+
+// ---------------------------------------------------------------------------
+// Service registration: the installer's half of the service API.
+// ---------------------------------------------------------------------------
+
+/// Connect right that lets a caller create services in the manager.
+pub const SC_MANAGER_CREATE_SERVICE: u32 = 0x0002;
+/// The right to change a service's configuration.
+pub const SERVICE_CHANGE_CONFIG: u32 = 0x0020;
+
+/// The service starts automatically with the system.
+pub const SERVICE_AUTO_START: u32 = 0x0002;
+/// The normal error control: a failed start is logged and the boot continues.
+pub const SERVICE_ERROR_NORMAL: u32 = 0x0000_0001;
+
+/// The info level that carries the failure-actions record.
+pub const SERVICE_CONFIG_FAILURE_ACTIONS: u32 = 0x0000_0002;
+/// The action type that restarts the service after a failure.
+pub const SC_ACTION_RESTART: u32 = 0x0000_0001;
+
+/// One recovery action: the SCM performs it after a service failure. The
+/// Win32 fields are `Type` and `Delay`.
+#[repr(C)]
+pub struct SC_ACTION {
+    pub r#type: u32,
+    /// The delay in milliseconds before the action.
+    pub delay: u32,
+}
+
+/// The crash-recovery record: the actions and the window they count in.
+#[repr(C)]
+pub struct SERVICE_FAILURE_ACTIONS {
+    pub dw_flag: u32,
+    /// The seconds after which the failure counter resets.
+    pub dw_reset_period: u32,
+    pub lp_reboot_msg: *mut u16,
+    pub lp_command: *mut u16,
+    pub c_actions: u32,
+    pub lpsa: *const SC_ACTION,
+}
+
+#[link(name = "advapi32")]
+unsafe extern "system" {
+    /// Creates a service registration under a manager handle; a null handle
+    /// on failure. `lpServiceStartName` carries the account the service
+    /// runs as — a virtual service account name resolves on its own.
+    #[allow(clippy::too_many_arguments)]
+    pub fn CreateServiceW(
+        manager: *mut c_void,
+        service_name: *const u16,
+        display_name: *const u16,
+        access: u32,
+        service_type: u32,
+        start_type: u32,
+        error_control: u32,
+        binary_path: *const u16,
+        load_order_group: *const u16,
+        tag_id: *mut u32,
+        dependencies: *const u16,
+        service_start_name: *const u16,
+        password: *const u16,
+    ) -> *mut c_void;
+
+    /// Writes a service's extended configuration — the failure-actions
+    /// record at [`SERVICE_CONFIG_FAILURE_ACTIONS`].
+    pub fn ChangeServiceConfig2W(
+        service: *mut c_void,
+        info_level: u32,
+        buffer: *const c_void,
+    ) -> i32;
+}
+
+// ---------------------------------------------------------------------------
+// Security descriptors: the ACL calls the installer locks the data directory
+// down with. Hand-written for the same reason as everything above.
+// ---------------------------------------------------------------------------
+
+/// The object type every file or folder path uses here.
+pub const SE_FILE_OBJECT: u32 = 0x0000_0001;
+/// The discretionary ACL is the part being written.
+pub const DACL_SECURITY_INFORMATION: u32 = 0x0000_0004;
+/// The object stops inheriting new ACL entries from its parent.
+pub const PROTECTED_DACL_SECURITY_INFORMATION: u32 = 0x0000_8000;
+/// The SDDL revision the converter takes.
+pub const SDDL_REVISION_1: u32 = 0x0000_0001;
+
+#[link(name = "advapi32")]
+unsafe extern "system" {
+    /// Resolves an account name — a local user or a virtual service account —
+    /// to its SID. The two-call pattern: the first call with a null buffer
+    /// fails and reports the required length.
+    pub fn LookupAccountNameW(
+        system_name: *const u16,
+        account_name: *const u16,
+        sid: *mut c_void,
+        cb_sid: *mut u32,
+        referenced_domain: *mut u16,
+        cb_referenced_domain: *mut u32,
+        use_: *mut u32,
+    ) -> i32;
+
+    /// Writes the current user's name; the two-call pattern like above.
+    pub fn GetUserNameW(buffer: *mut u16, size: *mut u32) -> i32;
+
+    /// Converts a SID to its string form, the shape SDDL entries take; the
+    /// caller frees the result with [`LocalFree`].
+    pub fn ConvertSidToStringSidW(sid: *const c_void, string: *mut *mut u16) -> i32;
+
+    /// Converts an SDDL string to a security descriptor; the caller frees the
+    /// result with [`LocalFree`].
+    pub fn ConvertStringSecurityDescriptorToSecurityDescriptorW(
+        sddl: *const u16,
+        revision: u32,
+        descriptor: *mut *mut c_void,
+        ignored: *mut u32,
+    ) -> i32;
+
+    /// Writes a security descriptor's DACL to a file or folder object.
+    pub fn SetNamedSecurityInfoW(
+        object_name: *mut u16,
+        object_type: u32,
+        security_information: u32,
+        owner: *mut c_void,
+        group: *mut c_void,
+        dacl: *mut c_void,
+        sacl: *mut c_void,
+    ) -> i32;
+}
+
+#[link(name = "kernel32")]
+unsafe extern "system" {
+    /// Frees memory the system allocated — SID strings, security descriptors.
+    pub fn LocalFree(handle: *mut c_void) -> *mut c_void;
+}
