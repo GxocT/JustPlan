@@ -175,6 +175,14 @@ fn call(state: &ServerState, operation: &str, args: &Map<String, Value>) -> Resu
             })
         }
         "agent_mapping_list" => db.with(|conn| json(agent_mappings::list(conn)?)),
+        "agent_dispatch_target" => {
+            // The dispatch working directory, resolved task→project→workdir
+            // on the server (design D15): a read, so the revision stays
+            // alone; no directory is `null`, an unknown task is the
+            // task-not-found error, and the client validates the answer.
+            let task_id = arg_id(args, "task_id")?;
+            db.with(|conn| json(tasks::dispatch_target(conn, task_id)?))
+        }
         other => Err(format!("unknown operation {other}")),
     }
 }
@@ -417,6 +425,74 @@ mod tests {
         let (status, _) = post(addr, "project_delete", json!({ "id": project_id }));
         assert!(status.starts_with("HTTP/1.1 200"), "{status}");
         assert_eq!(state.db.with(revision::current).unwrap(), revision_after + 2);
+
+        handle.stop();
+    }
+
+    #[test]
+    fn the_dispatch_target_resolves_through_the_api() {
+        let (handle, state) = serve("api-dispatch-target");
+        let addr = handle.addr();
+
+        // A project with a working directory and one task in it.
+        let (status, project) = post(addr, "project_add", json!({ "name": "Garden" }));
+        assert!(status.starts_with("HTTP/1.1 200"), "{status}: {project}");
+        let project_id = project["id"].as_i64().unwrap();
+        let (status, _) = post(
+            addr,
+            "project_update",
+            json!({
+                "id": project_id,
+                "name": "Garden",
+                "color_index": 0,
+                "workdir": "C:\\Projects\\Garden",
+            }),
+        );
+        assert!(status.starts_with("HTTP/1.1 200"), "{status}");
+        let (status, task) = post(
+            addr,
+            "task_add",
+            json!({ "project_id": project_id, "status": "todo", "title": "Water", "description": "Can" }),
+        );
+        assert!(status.starts_with("HTTP/1.1 200"), "{status}: {task}");
+        let task_id = task["id"].as_i64().unwrap();
+
+        // A project without a working directory and its task.
+        let (status, bare) = post(addr, "project_add", json!({ "name": "Depot" }));
+        assert!(status.starts_with("HTTP/1.1 200"), "{status}: {bare}");
+        let bare_id = bare["id"].as_i64().unwrap();
+        let (status, bare_task) = post(
+            addr,
+            "task_add",
+            json!({ "project_id": bare_id, "status": "todo", "title": "Stock", "description": "Shelves" }),
+        );
+        assert!(status.starts_with("HTTP/1.1 200"), "{status}: {bare_task}");
+        let bare_task_id = bare_task["id"].as_i64().unwrap();
+        let revision = state.db.with(revision::current).unwrap();
+
+        // The dispatch target is the project's working directory.
+        let (status, target) =
+            post(addr, "agent_dispatch_target", json!({ "task_id": task_id }));
+        assert!(status.starts_with("HTTP/1.1 200"), "{status}: {target}");
+        assert_eq!(target, json!("C:\\Projects\\Garden"));
+
+        // The project without a working directory answers with no directory.
+        let (status, target) = post(
+            addr,
+            "agent_dispatch_target",
+            json!({ "task_id": bare_task_id }),
+        );
+        assert!(status.starts_with("HTTP/1.1 200"), "{status}: {target}");
+        assert_eq!(target, json!(null));
+
+        // An unknown task fails with the task-not-found error.
+        let (status, body) =
+            post(addr, "agent_dispatch_target", json!({ "task_id": 9999 }));
+        assert!(status.starts_with("HTTP/1.1 400"), "{status}: {body}");
+        assert_eq!(body["error"], json!("task 9999 not found"));
+
+        // The resolution is a read: the revision stays where the setup left it.
+        assert_eq!(state.db.with(revision::current).unwrap(), revision);
 
         handle.stop();
     }

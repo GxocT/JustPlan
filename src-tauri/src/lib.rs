@@ -29,12 +29,12 @@ use crate::opencode::events::EventHandle;
 use crate::server_client::{ConnectionState, Mode, ServerClient};
 
 /// The client's local database connection — transitional: the agent
-/// integration still reads its preference pair and resolves dispatch
-/// working directories through it (task 4.1 moved the task-to-session
-/// mappings to the server API; no API operation covers the working directory
-/// yet). In portable mode this is the server's own file; the data commands
-/// never touch it. Swapped as a unit by the picker until the settings rework
-/// removes the picker.
+/// integration still reads its preference pair through it (task 4.1 moved
+/// the task-to-session mappings to the server API, task 4.2 moved the
+/// dispatch working directory to `agent_dispatch_target`; task 4.3 moves
+/// the preference pair as well). In portable mode this is the server's own
+/// file; the data commands never touch it. Swapped as a unit by the picker
+/// until the settings rework removes the picker.
 pub struct DatabaseState {
     pub conn: Connection,
     pub path: PathBuf,
@@ -53,9 +53,8 @@ pub struct AppState {
 
 impl AppState {
     /// Runs `f` with the live connection under the database mutex: the
-    /// integration preference reads and the dispatch working-directory
-    /// resolution serialize behind it, like every other access to the
-    /// transitional local database.
+    /// integration preference reads serialize behind it, like every other
+    /// access to the transitional local database.
     pub(crate) fn with_conn<T, F: FnOnce(&Connection) -> Result<T, String>>(
         &self,
         f: F,
@@ -544,9 +543,11 @@ fn agent_dispatch(
         agent_dispatch::gated_call(
             conn,
             || crate::opencode::service::registration_path().map_err(|error| error.to_string()),
-            |conn, registration| {
+            // The dispatch itself reads nothing locally any more: the
+            // working directory resolves through `agent_dispatch_target`
+            // (design D15); the gate on `conn` stays until task 4.3.
+            |_conn, registration| {
                 agent_dispatch::dispatch(
-                    conn,
                     &state.server,
                     registration,
                     task_id,

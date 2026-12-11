@@ -5,16 +5,17 @@
 //! as `agent-event` events and the resync policy live here; `lib.rs` keeps
 //! thin delegating commands and state wiring. The task-to-session mapping is
 //! server data now (design D12): every read and write goes through the
-//! mapping API operations. What still reads the client's transitional local
-//! connection is the integration preference pair and the dispatch working
-//! directory — no API operation covers the latter yet.
+//! mapping API operations, and the dispatch working directory resolves
+//! through `agent_dispatch_target` (design D15). What still reads the
+//! client's transitional local connection is the integration preference
+//! pair — task 4.3 moves it to the API as well.
 
 use std::collections::HashSet;
 use std::path::{Path, PathBuf};
 use std::sync::Mutex;
 use std::sync::mpsc;
 
-use rusqlite::{Connection, params};
+use rusqlite::Connection;
 use serde_json::{Value, json};
 use tauri::{AppHandle, Emitter, Manager};
 
@@ -281,30 +282,24 @@ fn list_mappings(server: &ServerClient) -> Result<Vec<AgentMappingDto>, String> 
     })
 }
 
-/// The project's working directory for a task, validated for dispatch: it
-/// must be set, and it must exist as a directory. A missing or stale path is
-/// a clear error, not a service failure (spec), and no session is created.
-fn dispatch_workdir(conn: &Connection, task_id: i64) -> Result<String, String> {
-    let project_id: i64 = conn
-        .query_row(
-            "SELECT project_id FROM tasks WHERE id = ?1",
-            params![task_id],
-            |row| row.get(0),
-        )
-        .map_err(|_| format!("task {task_id} not found"))?;
-    let workdir: Option<String> = conn
-        .query_row(
-            "SELECT workdir FROM projects WHERE id = ?1",
-            params![project_id],
-            |row| row.get(0),
-        )
-        .map_err(|_| format!("project {project_id} not found"))?;
-    let workdir = workdir
-        .map(|dir| dir.trim().to_string())
-        .filter(|dir| !dir.is_empty())
-        .ok_or_else(|| {
-            "the project has no working directory: set one before dispatching".to_string()
-        })?;
+/// The project's working directory for a task, validated for dispatch: the
+/// server resolves task→project→workdir (`agent_dispatch_target`, design
+/// D15) and answers with the directory, or `null` when the project has none
+/// set. The client keeps its own checks — the directory must be set, and it
+/// must exist as a directory. A missing or stale path is a clear error, not
+/// a service failure (spec), and no session is created.
+fn dispatch_workdir(server: &ServerClient, task_id: i64) -> Result<String, String> {
+    let body = server
+        .call("agent_dispatch_target", json!({ "task_id": task_id }))
+        .map_err(|failure| failure.to_string())?;
+    let workdir = serde_json::from_value::<Option<String>>(body).map_err(|error| {
+        format!("agent_dispatch_target returned an unexpected payload: {error}")
+    })?
+    .map(|dir| dir.trim().to_string())
+    .filter(|dir| !dir.is_empty())
+    .ok_or_else(|| {
+        "the project has no working directory: set one before dispatching".to_string()
+    })?;
     if !Path::new(&workdir).is_dir() {
         return Err(format!(
             "the working directory {workdir} does not exist or is not a directory"
@@ -321,7 +316,6 @@ fn dispatch_workdir(conn: &Connection, task_id: i64) -> Result<String, String> {
 /// never touched — task status changes come only from the agent's MCP
 /// write-back.
 pub(crate) fn dispatch(
-    conn: &Connection,
     server: &ServerClient,
     registration_path: &Path,
     task_id: i64,
@@ -341,7 +335,7 @@ pub(crate) fn dispatch(
         task_id,
     };
 
-    let workdir = dispatch_workdir(conn, task_id)?;
+    let workdir = dispatch_workdir(server, task_id)?;
     let session_id = match read_mapping(server, task_id)? {
         // The mapped session was created in the current working directory:
         // a follow-up reuses it, no new session (spec).
@@ -719,7 +713,7 @@ mod tests {
         TempRegistration,
     };
     use crate::server_test_harness::TestServer;
-    use justplan_core::{db, projects, tasks};
+    use justplan_core::db;
     use justplan_protocol::{ProjectDto, TaskDto};
     use rusqlite::Connection;
     use std::io::Write;
@@ -735,26 +729,6 @@ mod tests {
         conn.pragma_update(None, "foreign_keys", "ON").unwrap();
         db::migrate(&conn).unwrap();
         conn
-    }
-
-    /// A project whose working directory is `workdir`, plus one task in it;
-    /// returns the task id.
-    fn task_in_project_with(conn: &Connection, workdir: &str) -> i64 {
-        let project = projects::add_project(conn, "Garden").unwrap();
-        if !workdir.is_empty() {
-            projects::update_project(
-                conn,
-                project.id,
-                "Garden",
-                0,
-                None,
-                Some(workdir),
-            )
-            .unwrap();
-        }
-        tasks::add_task(conn, project.id, "todo", "Water plants", "Morning routine")
-            .unwrap()
-            .id
     }
 
     /// A real directory to point a project at.
@@ -794,12 +768,35 @@ mod tests {
         task.id
     }
 
-    /// The server-side twin of a locally seeded project and task: the
-    /// mappings live in the server's database now and its foreign key
-    /// requires the task there. Both databases start empty, so the ids line
-    /// up with the local `task_in_project_with` seed.
+    /// A project and one task in it, on the server's database: the mappings
+    /// are server data now and its foreign key requires the task there.
     fn server_twin(server: &TestServer) -> (i64, i64) {
         let project_id = server_project(server, "Garden");
+        let task_id = server_task(server, project_id);
+        (project_id, task_id)
+    }
+
+    /// The server-side seed a dispatch runs against: a project whose working
+    /// directory is `workdir` (empty leaves it unset), plus one task in it;
+    /// returns the project and task ids. The dispatch target resolves through
+    /// the server now (design D15), so the working directory lives in the
+    /// server's database, not a local one.
+    fn server_task_with(server: &TestServer, workdir: &str) -> (i64, i64) {
+        let project_id = server_project(server, "Garden");
+        if !workdir.is_empty() {
+            server
+                .client
+                .call(
+                    "project_update",
+                    json!({
+                        "id": project_id,
+                        "name": "Garden",
+                        "color_index": 0,
+                        "workdir": workdir,
+                    }),
+                )
+                .unwrap();
+        }
         let task_id = server_task(server, project_id);
         (project_id, task_id)
     }
@@ -813,11 +810,9 @@ mod tests {
 
     #[test]
     fn dispatch_creates_a_session_in_the_workdir_and_sends_the_prompt() {
-        let conn = seeded_db("dispatch-create");
         let workdir = real_dir("dispatch-create-dir");
-        let task_id = task_in_project_with(&conn, &workdir);
         let server = TestServer::start("dispatch-create-server");
-        server_twin(&server);
+        let (_project_id, task_id) = server_task_with(&server, &workdir);
         let stub = Stub::start(vec![
             status_response(200, CREATED),
             status_response(200, PROMPTED),
@@ -826,7 +821,7 @@ mod tests {
             TempRegistration::new("dispatch-create", &registration_json(&stub.url, "pw"));
         let registry = Mutex::new(HashSet::new());
 
-        dispatch(&conn, &server.client, &temp.path, task_id, "Apply task T-42", &registry)
+        dispatch(&server.client, &temp.path, task_id, "Apply task T-42", &registry)
             .unwrap();
 
         let requests = stub.requests();
@@ -853,16 +848,14 @@ mod tests {
 
     #[test]
     fn dispatch_without_a_working_directory_fails_and_creates_no_session() {
-        let conn = seeded_db("dispatch-noworkdir");
-        let task_id = task_in_project_with(&conn, "");
         let server = TestServer::start("dispatch-noworkdir-server");
-        server_twin(&server);
+        let (_project_id, task_id) = server_task_with(&server, "");
         let stub = Stub::start(vec![]);
         let temp =
             TempRegistration::new("dispatch-noworkdir", &registration_json(&stub.url, "pw"));
         let registry = Mutex::new(HashSet::new());
 
-        let error = dispatch(&conn, &server.client, &temp.path, task_id, "text", &registry)
+        let error = dispatch(&server.client, &temp.path, task_id, "text", &registry)
             .unwrap_err();
         assert!(error.contains("working directory"), "unexpected error: {error}");
         // No session was created: the service was never called.
@@ -873,21 +866,19 @@ mod tests {
 
     #[test]
     fn dispatch_with_a_stale_working_directory_fails_and_creates_no_session() {
-        let conn = seeded_db("dispatch-stale");
         let root = db::temp_dir("dispatch-stale-root");
         // A path that does not exist, and a path that is a file, not a dir.
         let missing = root.join("gone").display().to_string();
         let file = root.join("plain.txt");
         std::fs::write(&file, b"x").unwrap();
-        let task_id = task_in_project_with(&conn, &missing);
         let server = TestServer::start("dispatch-stale-server");
-        server_twin(&server);
+        let (project_id, task_id) = server_task_with(&server, &missing);
         let stub = Stub::start(vec![]);
         let temp =
             TempRegistration::new("dispatch-stale", &registration_json(&stub.url, "pw"));
         let registry = Mutex::new(HashSet::new());
 
-        let error = dispatch(&conn, &server.client, &temp.path, task_id, "text", &registry)
+        let error = dispatch(&server.client, &temp.path, task_id, "text", &registry)
             .unwrap_err();
         assert!(
             error.contains("does not exist or is not a directory"),
@@ -896,16 +887,18 @@ mod tests {
         assert_eq!(stub.request_count(), 0);
 
         // Point the project at the file: still not a directory.
-        projects::update_project(
-            &conn,
-            1,
-            "Garden",
-            0,
-            None,
-            Some(&file.display().to_string()),
-        )
-        .unwrap();
-        let error = dispatch(&conn, &server.client, &temp.path, task_id, "text", &registry)
+        server.client
+            .call(
+                "project_update",
+                json!({
+                    "id": project_id,
+                    "name": "Garden",
+                    "color_index": 0,
+                    "workdir": file.display().to_string(),
+                }),
+            )
+            .unwrap();
+        let error = dispatch(&server.client, &temp.path, task_id, "text", &registry)
             .unwrap_err();
         assert!(
             error.contains("does not exist or is not a directory"),
@@ -917,11 +910,9 @@ mod tests {
 
     #[test]
     fn dispatch_reuses_the_mapped_session_in_the_same_directory() {
-        let conn = seeded_db("dispatch-reuse");
         let workdir = real_dir("dispatch-reuse-dir");
-        let task_id = task_in_project_with(&conn, &workdir);
         let server = TestServer::start("dispatch-reuse-server");
-        server_twin(&server);
+        let (_project_id, task_id) = server_task_with(&server, &workdir);
         // An existing mapping in the current directory: a follow-up.
         write_mapping(&server.client, task_id, "ses_idle", &workdir).unwrap();
         let stub = Stub::start(vec![status_response(200, PROMPTED)]);
@@ -929,7 +920,7 @@ mod tests {
             TempRegistration::new("dispatch-reuse", &registration_json(&stub.url, "pw"));
         let registry = Mutex::new(HashSet::new());
 
-        dispatch(&conn, &server.client, &temp.path, task_id, "follow-up", &registry).unwrap();
+        dispatch(&server.client, &temp.path, task_id, "follow-up", &registry).unwrap();
 
         let requests = stub.requests();
         // No session create: the prompt goes to the mapped session.
@@ -940,15 +931,24 @@ mod tests {
 
     #[test]
     fn a_changed_working_directory_creates_a_fresh_session_and_replaces_the_mapping() {
-        let conn = seeded_db("dispatch-changed");
         let old_dir = real_dir("dispatch-changed-old");
         let new_dir = real_dir("dispatch-changed-new");
-        let task_id = task_in_project_with(&conn, &old_dir);
         let server = TestServer::start("dispatch-changed-server");
-        server_twin(&server);
+        let (project_id, task_id) = server_task_with(&server, &old_dir);
         // The mapped session was created in the old directory.
         write_mapping(&server.client, task_id, "ses_old", &old_dir).unwrap();
-        projects::update_project(&conn, 1, "Garden", 0, None, Some(&new_dir)).unwrap();
+        // The project moves to a new directory on the server.
+        server.client
+            .call(
+                "project_update",
+                json!({
+                    "id": project_id,
+                    "name": "Garden",
+                    "color_index": 0,
+                    "workdir": new_dir,
+                }),
+            )
+            .unwrap();
         let stub = Stub::start(vec![
             status_response(200, r#"{"data":{"id":"ses_fresh"}}"#),
             status_response(200, PROMPTED),
@@ -959,7 +959,7 @@ mod tests {
         );
         let registry = Mutex::new(HashSet::new());
 
-        dispatch(&conn, &server.client, &temp.path, task_id, "new directory", &registry)
+        dispatch(&server.client, &temp.path, task_id, "new directory", &registry)
             .unwrap();
 
         let requests = stub.requests();
@@ -985,11 +985,9 @@ mod tests {
 
     #[test]
     fn each_dispatch_carries_a_fresh_message_id() {
-        let conn = seeded_db("dispatch-fresh-id");
         let workdir = real_dir("dispatch-fresh-id-dir");
-        let task_id = task_in_project_with(&conn, &workdir);
         let server = TestServer::start("dispatch-fresh-id-server");
-        server_twin(&server);
+        let (_project_id, task_id) = server_task_with(&server, &workdir);
         write_mapping(&server.client, task_id, "ses_idle", &workdir).unwrap();
         let stub = Stub::start(vec![
             status_response(200, PROMPTED),
@@ -999,8 +997,8 @@ mod tests {
             TempRegistration::new("dispatch-fresh-id", &registration_json(&stub.url, "pw"));
         let registry = Mutex::new(HashSet::new());
 
-        dispatch(&conn, &server.client, &temp.path, task_id, "first", &registry).unwrap();
-        dispatch(&conn, &server.client, &temp.path, task_id, "second", &registry).unwrap();
+        dispatch(&server.client, &temp.path, task_id, "first", &registry).unwrap();
+        dispatch(&server.client, &temp.path, task_id, "second", &registry).unwrap();
 
         let ids: Vec<String> = stub
             .requests()
@@ -1016,26 +1014,9 @@ mod tests {
 
     #[test]
     fn a_double_activation_sends_one_prompt() {
-        let root = db::temp_dir("dispatch-double");
-        let db_path = root.join("planner.db");
         let workdir = real_dir("dispatch-double-dir");
-        let task_id = {
-            let conn = Connection::open(&db_path).unwrap();
-            conn.pragma_update(None, "foreign_keys", "ON").unwrap();
-            db::migrate(&conn).unwrap();
-            task_in_project_with(&conn, &workdir)
-        };
-        // Two connections to the same database: the first dispatch holds its
-        // own connection while the stub blocks it inside the HTTP call.
-        let open = |path: &std::path::Path| {
-            let conn = Connection::open(path).unwrap();
-            conn.pragma_update(None, "foreign_keys", "ON").unwrap();
-            conn
-        };
-        let conn_a = open(&db_path);
-        let conn_b = open(&db_path);
         let server = TestServer::start("dispatch-double-server");
-        server_twin(&server);
+        let (_project_id, task_id) = server_task_with(&server, &workdir);
 
         // The stub blocks the first request until the test releases it, so
         // the second activation lands while the first is still in flight.
@@ -1062,7 +1043,6 @@ mod tests {
             let server_client = Arc::clone(&server.client);
             std::thread::spawn(move || {
                 let result = dispatch(
-                    &conn_a,
                     &server_client,
                     &registration_path,
                     task_id,
@@ -1084,8 +1064,8 @@ mod tests {
         }
 
         // The second activation is rejected, never queued into a prompt.
-        let error = dispatch(&conn_b, &server.client, &temp.path, task_id, "double", &registry)
-            .unwrap_err();
+        let error =
+            dispatch(&server.client, &temp.path, task_id, "double", &registry).unwrap_err();
         assert!(
             error.contains("already in progress"),
             "unexpected error: {error}"

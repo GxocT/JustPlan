@@ -123,6 +123,30 @@ pub fn get_task(conn: &Connection, id: i64) -> Result<TaskDto, String> {
     task_row(conn, id)
 }
 
+/// The dispatch working directory of a task: the `workdir` of the task's
+/// project, resolved through the join (design D15 — the client reads planner
+/// data through the API only). `None` when the project has no working
+/// directory set; an unknown task fails with the task-not-found error the
+/// task reads produce. The client validates the answer before creating a
+/// session: existence and directory-ness are its checks, not the server's.
+pub fn dispatch_target(conn: &Connection, task_id: i64) -> Result<Option<String>, String> {
+    let workdir = conn
+        .query_row(
+            "SELECT projects.workdir
+             FROM tasks
+             JOIN projects ON projects.id = tasks.project_id
+             WHERE tasks.id = ?1",
+            params![task_id],
+            |row| row.get::<_, Option<String>>(0),
+        )
+        .optional()
+        .map_err(|e| e.to_string())?;
+    match workdir {
+        Some(workdir) => Ok(workdir),
+        None => Err(format!("task {task_id} not found")),
+    }
+}
+
 pub fn delete_task(conn: &Connection, id: i64) -> Result<(), String> {
     conn.execute("DELETE FROM tasks WHERE id = ?1", params![id])
         .map_err(|e| e.to_string())?;
@@ -494,6 +518,33 @@ mod tests {
         let error = move_task(&conn, task.id, "someday", 0).unwrap_err();
         assert_eq!(error, "unknown status \"someday\"");
         assert!(move_task(&conn, 9999, "todo", 0).is_err());
+    }
+
+    #[test]
+    fn the_dispatch_target_resolves_the_projects_working_directory() {
+        let (conn, project_id) = seeded_db("tasks-dispatch-target");
+        let task = add_task(&conn, project_id, "todo", "Water plants", "Morning routine").unwrap();
+
+        // The project has no working directory yet: no directory.
+        assert_eq!(dispatch_target(&conn, task.id).unwrap(), None);
+
+        crate::projects::update_project(
+            &conn,
+            project_id,
+            "Garden",
+            0,
+            None,
+            Some("C:\\Projects\\Garden"),
+        )
+        .unwrap();
+        assert_eq!(
+            dispatch_target(&conn, task.id).unwrap().as_deref(),
+            Some("C:\\Projects\\Garden")
+        );
+
+        // An unknown task fails with the task-not-found error.
+        let error = dispatch_target(&conn, 9999).unwrap_err();
+        assert_eq!(error, "task 9999 not found");
     }
 
     #[test]
