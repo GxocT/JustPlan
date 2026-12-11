@@ -1,5 +1,6 @@
 mod agent_dispatch;
 mod opencode;
+mod revision_poll;
 pub mod server_client;
 mod server_http;
 mod server_process;
@@ -599,6 +600,11 @@ pub fn run() {
                 agent_in_flight: Mutex::new(HashSet::new()),
                 server: Arc::clone(&server),
             });
+            // Change notification (design D6): an agent mutating data
+            // through MCP, or a second client, must reach this one without
+            // a restart — the poll emits the existing frontend event when
+            // the revision moves.
+            revision_poll::spawn(app.handle().clone(), Arc::clone(&server));
             // Bring the server up in the background (design D8): a running
             // server is reused, an absent portable one is started detached
             // from the client folder. A failure stays in the connection
@@ -762,11 +768,9 @@ mod tests {
         assert_eq!(created.label_key, "column.review");
 
         let mut rejection = None;
-        let mut rejected_key = String::new();
         for index in 0..64 {
-            rejected_key = format!("extra-{index}");
             if let Err(error) = app_state.status_create(
-                rejected_key.clone(),
+                format!("extra-{index}"),
                 index,
                 "column.extra".to_string(),
             ) {
