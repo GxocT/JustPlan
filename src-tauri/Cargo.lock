@@ -1954,6 +1954,7 @@ version = "0.3.0"
 dependencies = [
  "justplan-core",
  "justplan-protocol",
+ "rusqlite",
  "serde_json",
 ]
 
