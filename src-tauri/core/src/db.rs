@@ -79,6 +79,37 @@ pub fn open_existing(path: &Path) -> Result<DbHandle, String> {
     Ok(handle)
 }
 
+/// Opens the database at an explicit path from the server config, creating the
+/// file (and its parent folder) when it does not exist, applying the required
+/// per-connection PRAGMAs and running migrations.
+///
+/// A configured path never falls back: an unusable path is an error. An
+/// existing non-empty file must be a JustPlan database, so a typo cannot
+/// migrate an unrelated SQLite file; a zero-byte file counts as new.
+pub fn open_at(path: &Path) -> Result<DbHandle, String> {
+    if let Some(parent) = path.parent() {
+        fs::create_dir_all(parent)
+            .map_err(|e| format!("could not create {}: {e}", parent.display()))?;
+    }
+    let existing = path.metadata().is_ok_and(|meta| meta.len() > 0);
+    let conn = Connection::open(path)
+        .map_err(|e| format!("could not open {}: {e}", path.display()))?;
+    if existing {
+        inspect_schema(&conn)?;
+    }
+    conn.pragma_update(None, "journal_mode", "WAL")
+        .map_err(|e| format!("could not enable WAL on {}: {e}", path.display()))?;
+    conn.pragma_update(None, "foreign_keys", "ON")
+        .map_err(|e| format!("could not enable foreign keys on {}: {e}", path.display()))?;
+    migrate(&conn)?;
+    // The caller reports the chosen path: the server logs it in its startup
+    // line, so this stays quiet and does not create a second log file.
+    Ok(DbHandle {
+        path: path.to_path_buf(),
+        conn,
+    })
+}
+
 /// Quick, non-migrating check used by the database picker: the file must exist,
 /// be a JustPlan database and its schema must not be newer than this build.
 /// Never mutates the file.
@@ -358,6 +389,65 @@ mod tests {
         let handle = open_database(&primary, &root.join("appdata")).unwrap();
         let log = fs::read_to_string(primary.join(LOG_FILE_NAME)).unwrap();
         assert!(log.contains(&handle.path.display().to_string()));
+    }
+
+    #[test]
+    fn open_at_creates_the_file_and_its_folder() {
+        let root = temp_dir("storage-open-at");
+        let path = root.join("nested").join("data").join("planner.db");
+
+        let handle = open_at(&path).unwrap();
+
+        assert_eq!(handle.path, path);
+        assert!(path.is_file());
+        assert_eq!(
+            current_version(&handle.conn).unwrap(),
+            CURRENT_SCHEMA_VERSION
+        );
+    }
+
+    #[test]
+    fn open_at_migrates_an_existing_justplan_database() {
+        let root = temp_dir("storage-open-at-migrate");
+        let path = root.join("old").join("renamed.db");
+        write_v1_database_at(&path);
+
+        let handle = open_at(&path).unwrap();
+
+        assert_eq!(
+            current_version(&handle.conn).unwrap(),
+            CURRENT_SCHEMA_VERSION
+        );
+    }
+
+    #[test]
+    fn open_at_refuses_a_foreign_database() {
+        let root = temp_dir("storage-open-at-foreign");
+        let path = root.join("foreign.db");
+        let conn = Connection::open(&path).unwrap();
+        conn.execute_batch("CREATE TABLE notes (body TEXT);").unwrap();
+        drop(conn);
+
+        let error = open_at(&path).unwrap_err();
+
+        assert!(
+            error.contains("not a JustPlan database"),
+            "unexpected error: {error}"
+        );
+    }
+
+    #[test]
+    fn open_at_fails_when_the_folder_cannot_be_created() {
+        let root = temp_dir("storage-open-at-blocked");
+        let blocked = root.join("blocked");
+        fs::write(&blocked, b"not a directory").unwrap();
+
+        let error = open_at(&blocked.join("planner.db")).unwrap_err();
+
+        assert!(
+            error.contains("could not create"),
+            "unexpected error: {error}"
+        );
     }
 
     fn write_v1_database_at(path: &Path) {

@@ -1,15 +1,16 @@
 //! JustPlan core: everything the application can run without Tauri behind it.
 //!
-//! The database, the bootstrap config, the domain operations and the generic
-//! MCP server live here, so the standalone `justplan-server` binary and the
-//! thin Tauri client share one implementation. The wire types both sides
-//! exchange live in `justplan-protocol` and are re-exported as [`dto`].
+//! The database, the server config, the domain operations and the generic MCP
+//! server live here, so the standalone `justplan-server` binary and the thin
+//! Tauri client share one implementation. The wire types both sides exchange
+//! live in `justplan-protocol` and are re-exported as [`dto`].
 
 pub mod config;
 pub mod db;
 pub mod mcp;
 pub mod mcp_tools;
 pub mod projects;
+pub mod server_config;
 pub mod settings;
 pub mod tasks;
 pub mod week;

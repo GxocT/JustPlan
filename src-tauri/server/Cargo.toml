@@ -8,3 +8,7 @@ description = "The standalone JustPlan server process"
 justplan-core = { path = "../core" }
 justplan-protocol = { path = "../protocol" }
 serde_json = "1"
+
+[dev-dependencies]
+# `db::temp_dir` is a test helper behind a feature.
+justplan-core = { path = "../core", features = ["test-util"] }

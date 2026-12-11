@@ -1,10 +1,23 @@
-//! The standalone JustPlan server process.
+//! The JustPlan server process.
 //!
-//! The server owns the planner database and serves the MCP endpoint plus the
-//! client RPC API over loopback HTTP. The pieces land in tasks 2.1–2.7; the
-//! crate exists from the workspace split on so `cargo build --workspace`
-//! covers it.
+//! Resolves the portable layout next to its own executable, loads the config
+//! and opens the database. Until the routed listener lands, a successful start
+//! records itself in `planner.log` and exits; a failed start exits non-zero.
+
+use justplan_core::server_config::ServerPaths;
+use justplan_server::startup;
 
 fn main() {
-    println!("justplan-server {}", env!("CARGO_PKG_VERSION"));
+    let paths = match ServerPaths::portable() {
+        Ok(paths) => paths,
+        Err(error) => {
+            eprintln!("{error}");
+            std::process::exit(1);
+        }
+    };
+
+    if let Err(error) = startup::prepare(&paths) {
+        eprintln!("{error}");
+        std::process::exit(1);
+    }
 }
