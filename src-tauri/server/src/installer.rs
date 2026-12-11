@@ -2,12 +2,13 @@
 //! deployment from portable to service (design D10, task 6.2).
 //!
 //! The order is the safety: the running portable server stops first — the
-//! database must not be copied mid-write — then the data directory is created
-//! with its locked-down ACLs, the data is copied with the portable originals
-//! kept as the backup, the binary travels to the protected Program Files
-//! path, and the service is registered under its Virtual Service account with
-//! automatic start and crash recovery before it starts. Every step answers a
-//! `String` reason; nothing is deleted implicitly.
+//! database must not be copied mid-write — then the binary travels to the
+//! protected Program Files path and the service registers under its Virtual
+//! Service account, because that account only resolves once the SCM knows
+//! it. Only then the data directory is created with its locked-down ACLs and
+//! the data is copied, the portable originals kept as the backup, and the
+//! service starts last, finding its database already in place. Every step
+//! answers a `String` reason; nothing is deleted implicitly.
 
 use std::path::{Path, PathBuf};
 use std::time::{Duration, Instant};
@@ -65,7 +66,8 @@ pub fn run() -> Result<(), String> {
     // drains and checkpoints before the database leaves (design D11).
     stop_portable_server(&config)?;
 
-    // The service data directory, locked down before anything is copied in.
+    // The service data directory must not pre-exist: the install writes
+    // fresh ACLs and a fresh copy into it.
     let service_paths = ServerPaths::service()?;
     let data_dir = service_paths.application_dir.clone();
     if data_dir.exists() {
@@ -74,6 +76,16 @@ pub fn run() -> Result<(), String> {
             data_dir.display()
         ));
     }
+
+    // The binary travels first: the registration points at its protected
+    // home.
+    let binary = copy_binary()?;
+
+    // The registration precedes the data directory: the service's Virtual
+    // Service account only resolves once the SCM knows the service, and the
+    // directory's ACL needs that SID. The start waits for the data.
+    let registration = register(&binary)?;
+
     let service_sid = account_sid(&format!("NT SERVICE\\{SERVICE_NAME}"))?;
     let user_sid = current_user_sid()?;
     create_data_dir(&data_dir, &service_sid, &user_sid)?;
@@ -84,12 +96,15 @@ pub fn run() -> Result<(), String> {
 
     // The config file is the one file the local user may read: the client
     // and the agents need the token from it, the database stays out of
-    // reach. The right lands on top of the folder's inherited entries.
+    // reach. The DACL is written whole — the service keeps its access, the
+    // user gains read on top.
     let config_path = data_dir.join(CONFIG_FILE_NAME);
     set_dacl(
         &config_path,
-        &format!("D:(A;;0x120089;;;{user_sid})"),
-        false,
+        &format!(
+            "D:P(A;;GA;;;SY)(A;;GA;;;BA)(A;;GA;;;{service_sid})(A;;0x120089;;;{user_sid})"
+        ),
+        true,
     )?;
 
     db::log_message(
@@ -97,9 +112,7 @@ pub fn run() -> Result<(), String> {
         "service installed: the portable data was copied, the portable copies kept as backup",
     );
 
-    // The protected binary path, then the registration and the start.
-    let binary = copy_binary()?;
-    register_and_start(&binary)
+    start(registration)
 }
 
 /// Stops the running portable server and waits for the port to free. A
@@ -193,19 +206,23 @@ fn service_installed() -> bool {
 }
 
 /// Creates the data directory and locks it down: the service account gets
-/// Modify with inheritance, the local user gets Read for reaching the config
-/// file, and inheritance from the parent stops — the database and the log
-/// stay out of the user's reach (task 6.2).
+/// full control that inherits into every file and subdirectory it writes,
+/// the local user gets traverse only — enough to reach the config file by
+/// its full path, nothing to list or read here — and inheritance from the
+/// parent stops, so the database and the log stay out of the user's reach
+/// (task 6.2).
 fn create_data_dir(data_dir: &Path, service_sid: &str, user_sid: &str) -> Result<(), String> {
     std::fs::create_dir(data_dir)
         .map_err(|error| format!("could not create {}: {error}", data_dir.display()))?;
 
-    // Modify is the mask icacls grants with M; the user's right on the
-    // folder is Read plus the traverse that reaches a file by its full
-    // path. The file-level split — config readable, database not — comes
-    // from the inherited-flags below and the config's own ACL.
+    // The traverse right (0x20) lets the user's path walk reach a file by
+    // its full name without granting list or read on anything here; the
+    // config file carries the user's read right itself. The service's full
+    // control inherits down, so the database the service creates lands with
+    // the rights it needs.
     let sddl = format!(
-        "D:P(A;;GA;;;SY)(A;;GA;;;BA)(A;;0x1301bf;;;{service_sid})(A;;0x1200a9;;;{user_sid})"
+        "D:P(A;;GA;;;SY)(OI)(CI)(A;;GA;;;BA)(OI)(CI)(A;;GA;;;{service_sid})(OI)(CI)\
+         (A;;0x120020;;;{user_sid})"
     );
     set_dacl(data_dir, &sddl, true)
 }
@@ -282,19 +299,26 @@ fn copy_binary() -> Result<PathBuf, String> {
     Ok(target)
 }
 
+/// The service handle the final start consumes; a unit on platforms without
+/// the SCM.
+#[cfg(windows)]
+struct Registration(*mut std::ffi::c_void);
+#[cfg(not(windows))]
+struct Registration;
+
 /// Registers the service under its Virtual Service account with automatic
-/// start and crash recovery, then starts it.
-fn register_and_start(binary: &Path) -> Result<(), String> {
+/// start and crash recovery. The handle comes back for [`start`], which runs
+/// only once the data directory stands ready.
+fn register(binary: &Path) -> Result<Registration, String> {
     #[cfg(windows)]
     {
         use std::ptr;
 
         use justplan_scm::{
-            wide, ChangeServiceConfig2W, CloseServiceHandle, CreateServiceW,
+            wide, ChangeServiceConfig2W, CloseServiceHandle, CreateServiceW, OpenSCManagerW,
             SC_ACTION, SC_ACTION_RESTART, SC_MANAGER_CREATE_SERVICE, SERVICE_AUTO_START,
             SERVICE_CHANGE_CONFIG, SERVICE_CONFIG_FAILURE_ACTIONS, SERVICE_ERROR_NORMAL,
             SERVICE_FAILURE_ACTIONS, SERVICE_START, SERVICE_WIN32_OWN_PROCESS,
-            OpenSCManagerW, StartServiceW,
         };
 
         let manager =
@@ -332,7 +356,10 @@ fn register_and_start(binary: &Path) -> Result<(), String> {
             return Err(format!("the service could not be registered: {error}"));
         }
 
-        // Crash recovery: three restarts inside a day, staggered.
+        // Crash recovery: three restarts inside a day, staggered. The record
+        // is hardening, not the install, yet a refusal stops the install —
+        // a service without its recovery record is not the service this
+        // mode promises.
         let actions = [
             SC_ACTION {
                 r#type: SC_ACTION_RESTART,
@@ -340,12 +367,10 @@ fn register_and_start(binary: &Path) -> Result<(), String> {
             },
             SC_ACTION {
                 r#type: SC_ACTION_RESTART,
-                delay: 10_000,
-            },
+                delay: 10_000 },
             SC_ACTION {
                 r#type: SC_ACTION_RESTART,
-                delay: 30_000,
-            },
+                delay: 30_000 },
         ];
         let recovery = SERVICE_FAILURE_ACTIONS {
             dw_flag: 0,
@@ -362,37 +387,50 @@ fn register_and_start(binary: &Path) -> Result<(), String> {
                 std::ptr::addr_of!(recovery).cast::<std::ffi::c_void>(),
             )
         };
-        let recovery_refused = if configured == 0 {
-            Some(std::io::Error::last_os_error().to_string())
-        } else {
-            None
-        };
-
-        let started = unsafe { StartServiceW(service, 0, ptr::null()) };
-        let start_error = std::io::Error::last_os_error();
         unsafe {
             CloseServiceHandle(service);
             CloseServiceHandle(manager);
         }
-        if started == 0 {
+        if configured == 0 {
+            let error = std::io::Error::last_os_error();
             return Err(format!(
-                "the service registered but did not start: {start_error}"
+                "the service is registered but the crash recovery was refused: {error} — \
+                 remove it with sc.exe delete {SERVICE_NAME}"
             ));
         }
-        // The recovery record is hardening, not the install: a refusal
-        // travels back as the reason but leaves the registration in place.
-        match recovery_refused {
-            Some(error) => Err(format!(
-                "the service is installed, but the crash recovery was refused: {error}"
-            )),
-            None => Ok(()),
-        }
+        Ok(Registration(service))
     }
     #[cfg(not(windows))]
     {
-        Err(
-            "the service registration is not available on this platform".to_string(),
-        )
+        let _ = binary;
+        Err("the service registration is not available on this platform".to_string())
+    }
+}
+
+/// Starts the registered service and closes the handle. The data directory
+/// and its ACLs stand by the time this runs, so the service's first start
+/// finds its database already in place.
+fn start(registration: Registration) -> Result<(), String> {
+    #[cfg(windows)]
+    {
+        use justplan_scm::{CloseServiceHandle, StartServiceW};
+
+        let Registration(service) = registration;
+        let started = unsafe { StartServiceW(service, 0, std::ptr::null()) };
+        unsafe { CloseServiceHandle(service) };
+        if started == 0 {
+            let error = std::io::Error::last_os_error();
+            return Err(format!(
+                "the service is registered but did not start: {error} — \
+                 remove it with sc.exe delete {SERVICE_NAME}"
+            ));
+        }
+        Ok(())
+    }
+    #[cfg(not(windows))]
+    {
+        let _ = registration;
+        Err("the service start is not available on this platform".to_string())
     }
 }
 
@@ -494,10 +532,11 @@ fn current_user_sid() -> Result<String, String> {
     }
 }
 
-/// Writes an SDDL-defined DACL to one path. `protected` stops the object
-/// inheriting new entries from its parent; without it the system keeps the
-/// inherited entries and adds these — how the config file gains the user's
-/// read right on top of the folder's.
+/// Writes an SDDL-defined DACL to one path, replacing whatever the path
+/// carried — the whole descriptor, inherited entries included. `protected`
+/// additionally stops the object inheriting new entries from its parent;
+/// both calls here write whole descriptors, so inheritance never decides
+/// a right.
 fn set_dacl(path: &Path, sddl: &str, protected: bool) -> Result<(), String> {
     #[cfg(windows)]
     {
