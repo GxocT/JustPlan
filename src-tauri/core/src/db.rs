@@ -9,7 +9,7 @@ pub const LOG_FILE_NAME: &str = "planner.log";
 
 /// Highest schema version this build understands. Databases above it are
 /// rejected instead of being opened by an older build.
-pub const CURRENT_SCHEMA_VERSION: i64 = 4;
+pub const CURRENT_SCHEMA_VERSION: i64 = 5;
 
 #[derive(Debug)]
 pub struct DbHandle {
@@ -249,6 +249,18 @@ CREATE TABLE agent_runs (
 ALTER TABLE projects ADD COLUMN workdir TEXT;
 ";
 
+/// V4 → V5: the change revision. One row holds the counter every mutation
+/// increments inside its own transaction; clients poll it instead of receiving
+/// pushed events. The row is seeded at 1 so a fresh database already has a
+/// value to report; reads never touch it.
+pub(crate) const SCHEMA_V4_TO_V5: &str = "
+CREATE TABLE revision (
+    id INTEGER PRIMARY KEY CHECK (id = 1),
+    value INTEGER NOT NULL
+);
+INSERT INTO revision (id, value) VALUES (1, 1);
+";
+
 pub fn current_version(conn: &Connection) -> rusqlite::Result<i64> {
     conn.execute_batch("CREATE TABLE IF NOT EXISTS schema_version (version INTEGER NOT NULL);")?;
     let mut stmt = conn.prepare("SELECT version FROM schema_version")?;
@@ -294,6 +306,12 @@ pub fn migrate(conn: &Connection) -> Result<(), String> {
         // workdir column. Both are inert without the dispatch feature.
         conn.execute_batch(SCHEMA_V3_TO_V4).map_err(|e| e.to_string())?;
         conn.execute("INSERT INTO schema_version (version) VALUES (4)", [])
+            .map_err(|e| e.to_string())?;
+    }
+    if version < 5 {
+        // Additive step: the single-row change revision, seeded at 1.
+        conn.execute_batch(SCHEMA_V4_TO_V5).map_err(|e| e.to_string())?;
+        conn.execute("INSERT INTO schema_version (version) VALUES (5)", [])
             .map_err(|e| e.to_string())?;
     }
     Ok(())

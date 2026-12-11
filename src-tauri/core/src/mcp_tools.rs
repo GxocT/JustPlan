@@ -413,6 +413,10 @@ pub fn dispatch(
 
 /// [`dispatch`] with a host-supplied pre-delete hook; a host that owns
 /// external agent sessions passes one so a delete interrupts them first.
+///
+/// A mutating tool runs inside one transaction that also advances the change
+/// revision, so a committed change and the polled value never disagree. The
+/// two read-only tools touch nothing.
 pub fn dispatch_with(
     conn: &Connection,
     tool: &str,
@@ -422,7 +426,7 @@ pub fn dispatch_with(
     let args = arguments
         .as_object()
         .ok_or_else(|| "arguments must be an object".to_string())?;
-    match tool {
+    let call = |conn: &Connection| match tool {
         "project_list" => project_list(conn, args),
         "project_create" => project_create(conn, args),
         "project_update" => project_update(conn, args),
@@ -434,7 +438,19 @@ pub fn dispatch_with(
         "task_move" => task_move(conn, args),
         "task_delete" => task_delete(conn, args, hook),
         other => Err(format!("unknown tool {other}")),
+    };
+    if is_read_only(tool) {
+        call(conn)
+    } else {
+        crate::revision::with_mutation(conn, call)
     }
+}
+
+/// The catalog marks exactly these tools `readOnlyHint`; everything else —
+/// including an unknown name, whose transaction rolls back on the error —
+/// bumps the revision.
+fn is_read_only(tool: &str) -> bool {
+    matches!(tool, "project_list" | "task_list")
 }
 
 /// The wire shape of a project: the chip label and the `has_image` flag,
@@ -1719,5 +1735,26 @@ mod tests {
 
         let (value, _) = call(&conn, "project_delete", json!({ "id": project_id })).unwrap();
         assert_conforms(&value, &schema_of("project_delete"));
+    }
+
+    // ---- change revision (task 2.2) ----
+
+    #[test]
+    fn dispatch_advances_the_revision_for_mutations_only() {
+        let conn = empty_db("tools-revision");
+        let start = crate::revision::current(&conn).unwrap();
+
+        let (_, change) = call(&conn, "project_list", json!({})).unwrap();
+        assert_eq!(change, None);
+        assert_eq!(crate::revision::current(&conn).unwrap(), start);
+
+        let (_, change) = call(&conn, "project_create", json!({ "name": "Garden" })).unwrap();
+        assert!(change.is_some());
+        assert_eq!(crate::revision::current(&conn).unwrap(), start + 1);
+
+        // A rejected mutation rolls back and leaves the revision alone.
+        let error = call(&conn, "project_create", json!({ "name": "  " })).unwrap_err();
+        assert!(!error.is_empty());
+        assert_eq!(crate::revision::current(&conn).unwrap(), start + 1);
     }
 }

@@ -214,10 +214,27 @@ pub fn move_task(
     target_status: &str,
     target_index: i64,
 ) -> Result<TaskDto, String> {
-    validate_status(conn, target_status)?;
+    // A caller that already opened a transaction (the revision-bumping
+    // dispatch) owns the commit and the rollback; otherwise this call is the
+    // whole unit of work.
+    if !conn.is_autocommit() {
+        return move_task_in(conn, task_id, target_status, target_index);
+    }
     let tx = conn.unchecked_transaction().map_err(|e| e.to_string())?;
+    let task = move_task_in(&tx, task_id, target_status, target_index)?;
+    tx.commit().map_err(|e| e.to_string())?;
+    Ok(task)
+}
 
-    let current: Option<(i64, String)> = tx
+fn move_task_in(
+    conn: &Connection,
+    task_id: i64,
+    target_status: &str,
+    target_index: i64,
+) -> Result<TaskDto, String> {
+    validate_status(conn, target_status)?;
+
+    let current: Option<(i64, String)> = conn
         .query_row(
             "SELECT project_id, status FROM tasks WHERE id = ?1",
             params![task_id],
@@ -229,25 +246,24 @@ pub fn move_task(
         current.ok_or_else(|| format!("task {task_id} not found"))?;
 
     if current_status != target_status {
-        renumber_column(&tx, project_id, &current_status, task_id)?;
+        renumber_column(conn, project_id, &current_status, task_id)?;
     }
-    renumber_column(&tx, project_id, target_status, task_id)?;
+    renumber_column(conn, project_id, target_status, task_id)?;
     // Exclude the task itself: for a same-column drop it still carries the
     // target status and its old position.
-    let mut ordered: Vec<i64> = column_ids(&tx, project_id, target_status)?
+    let mut ordered: Vec<i64> = column_ids(conn, project_id, target_status)?
         .into_iter()
         .filter(|id| *id != task_id)
         .collect();
     let index = target_index.clamp(0, ordered.len() as i64) as usize;
     ordered.insert(index, task_id);
-    write_positions(&tx, &ordered)?;
+    write_positions(conn, &ordered)?;
 
-    tx.execute(
+    conn.execute(
         "UPDATE tasks SET status = ?1 WHERE id = ?2",
         params![target_status, task_id],
     )
     .map_err(|e| e.to_string())?;
-    tx.commit().map_err(|e| e.to_string())?;
     task_row(conn, task_id)
 }
 
