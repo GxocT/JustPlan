@@ -93,11 +93,15 @@ mod tests {
     fn serve(tag: &str) -> (crate::listener::ServerHandle, Arc<Database>) {
         let root = temp_dir(tag);
         let db = Arc::new(Database::open_at(&root.join("data").join(db::DB_FILE_NAME)).unwrap());
+        let state = Arc::new(crate::state::ServerState::new(
+            Arc::clone(&db),
+            crate::state::Mode::Portable,
+        ));
         let handle = crate::listener::start(
             &server_config(0),
             PlannerHandler::shared(Arc::clone(&db)),
             TOKEN.to_string(),
-            Arc::clone(&db),
+            state,
         )
         .expect("the ephemeral bind must succeed");
         (handle, db)

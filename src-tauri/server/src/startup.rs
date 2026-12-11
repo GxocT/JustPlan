@@ -1,8 +1,10 @@
 //! Startup: resolve the config, open the database and log the outcome.
 //!
-//! Serving starts in a later step; this module is the part every other step
-//! builds on. A failure here is terminal: the process logs it to `planner.log`
-//! in the data directory and exits without touching any endpoint.
+//! The two steps are separate because [`crate::run::serve`] checks the
+//! single-instance probe between them: a second start while a healthy server
+//! runs must exit without opening the database. A failure here is terminal:
+//! the process logs it to `planner.log` in the data directory and exits
+//! without serving any endpoint.
 
 use std::path::PathBuf;
 
@@ -17,10 +19,20 @@ pub struct RunningServer {
     pub data_dir: PathBuf,
 }
 
-/// Loads (or creates) the config and opens the database at the configured
-/// path. Every failure is logged in the data directory before it is returned,
-/// because a service has no console.
-pub fn prepare(paths: &ServerPaths) -> Result<RunningServer, String> {
+/// The config a start resolved, before any database work. The single-instance
+/// check needs the port and must not open the database, so the two steps are
+/// separate.
+pub struct ResolvedConfig {
+    pub config: ServerConfig,
+    pub config_path: PathBuf,
+    /// The config's folder: where `planner.log` lives.
+    pub data_dir: PathBuf,
+    pub created: bool,
+}
+
+/// Loads (or creates) the config. A failure is logged in the application
+/// folder before it is returned, because a service has no console.
+pub fn load(paths: &ServerPaths) -> Result<ResolvedConfig, String> {
     let loaded = server_config::load_or_create(paths).map_err(|error| {
         db::log_message(
             &paths.application_dir,
@@ -33,8 +45,23 @@ pub fn prepare(paths: &ServerPaths) -> Result<RunningServer, String> {
         .parent()
         .map(PathBuf::from)
         .unwrap_or_else(|| paths.application_dir.clone());
+    Ok(ResolvedConfig {
+        config: loaded.config,
+        config_path: loaded.config_path,
+        data_dir,
+        created: loaded.created,
+    })
+}
 
-    match db::open_at(&loaded.config.database_path) {
+/// Opens the database at the resolved config's path and records the start.
+pub fn open(resolved: ResolvedConfig) -> Result<RunningServer, String> {
+    let ResolvedConfig {
+        config,
+        config_path,
+        data_dir,
+        created,
+    } = resolved;
+    match db::open_at(&config.database_path) {
         Ok(db) => {
             db::log_message(
                 &data_dir,
@@ -42,13 +69,13 @@ pub fn prepare(paths: &ServerPaths) -> Result<RunningServer, String> {
                     "server started: version {}, database {}, port {}, config {}{}",
                     env!("CARGO_PKG_VERSION"),
                     db.path.display(),
-                    loaded.config.port,
-                    loaded.config_path.display(),
-                    if loaded.created { " (created)" } else { "" },
+                    config.port,
+                    config_path.display(),
+                    if created { " (created)" } else { "" },
                 ),
             );
             Ok(RunningServer {
-                config: loaded.config,
+                config,
                 db,
                 data_dir,
             })
@@ -58,6 +85,13 @@ pub fn prepare(paths: &ServerPaths) -> Result<RunningServer, String> {
             Err(error)
         }
     }
+}
+
+/// Loads (or creates) the config and opens the database at the configured
+/// path. Every failure is logged in the data directory before it is returned,
+/// because a service has no console.
+pub fn prepare(paths: &ServerPaths) -> Result<RunningServer, String> {
+    open(load(paths)?)
 }
 
 #[cfg(test)]

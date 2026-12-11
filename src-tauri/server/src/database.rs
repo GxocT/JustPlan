@@ -45,6 +45,15 @@ impl Database {
         work(&self.lock())
     }
 
+    /// Folds the write-ahead log back into the database file. Called once on
+    /// a clean shutdown, after every request thread has drained.
+    pub fn checkpoint(&self) -> Result<(), String> {
+        self.with(|conn| {
+            conn.query_row("PRAGMA wal_checkpoint(TRUNCATE)", [], |_| Ok(()))
+                .map_err(|error| format!("could not checkpoint the database: {error}"))
+        })
+    }
+
     /// A poisoned lock only means a previous request panicked; the connection
     /// itself is still usable, so the next request takes it rather than
     /// failing the whole server.

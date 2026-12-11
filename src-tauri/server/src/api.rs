@@ -19,6 +19,7 @@ use serde::Serialize;
 use serde_json::{Map, Value};
 
 use crate::database::Database;
+use crate::state::{Mode, ServerState};
 
 /// Answers a request the router could not even read; used for oversized or
 /// truncated bodies so the client sees the same error shape as a domain
@@ -29,19 +30,31 @@ pub fn rejection(status: u16, message: &str) -> (u16, Vec<u8>) {
 
 /// Runs one operation against the shared database and returns the HTTP status
 /// and the JSON body.
-pub fn handle(db: &Database, operation: &str, body: &[u8]) -> (u16, Vec<u8>) {
+pub fn handle(state: &ServerState, operation: &str, body: &[u8]) -> (u16, Vec<u8>) {
     let args = match parse_args(body) {
         Ok(args) => args,
         Err(message) => return error(400, &message),
     };
-    match call(db, operation, &args) {
+    match call(state, operation, &args) {
         Ok(value) => (200, serde_json::to_vec(&value).unwrap_or_default()),
         Err(message) => error(400, &message),
     }
 }
 
-fn call(db: &Database, operation: &str, args: &Map<String, Value>) -> Result<Value, String> {
+fn call(state: &ServerState, operation: &str, args: &Map<String, Value>) -> Result<Value, String> {
+    let db = &state.db;
     match operation {
+        "shutdown" => {
+            // Only the portable process may end itself; the service manager
+            // owns the service lifetime (planner-server spec).
+            if state.mode == Mode::Service {
+                return Err(
+                    "the server cannot be shut down while running as a service".to_string()
+                );
+            }
+            state.shutdown.request();
+            Ok(Value::Null)
+        }
         "project_list" => db.with(|conn| json(projects::list_projects(conn)?)),
         "project_add" => {
             let name = arg_str(args, "name")?;
@@ -232,17 +245,22 @@ mod tests {
 
     const TOKEN: &str = "0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef";
 
-    fn serve(tag: &str) -> (ServerHandle, Arc<Database>) {
+    fn serve(tag: &str) -> (ServerHandle, Arc<ServerState>) {
+        serve_mode(tag, Mode::Portable)
+    }
+
+    fn serve_mode(tag: &str, mode: Mode) -> (ServerHandle, Arc<ServerState>) {
         let root = temp_dir(tag);
         let db = Arc::new(Database::open_at(&root.join("data").join(db::DB_FILE_NAME)).unwrap());
+        let state = Arc::new(ServerState::new(Arc::clone(&db), mode));
         let handle = crate::listener::start(
             &handler::server_config(0),
-            PlannerHandler::shared(Arc::clone(&db)),
+            PlannerHandler::shared(db),
             TOKEN.to_string(),
-            Arc::clone(&db),
+            Arc::clone(&state),
         )
         .expect("the ephemeral bind must succeed");
-        (handle, db)
+        (handle, state)
     }
 
     /// One API call over a real socket; returns the status line and the body
@@ -286,9 +304,9 @@ mod tests {
 
     #[test]
     fn every_operation_round_trips_through_the_api() {
-        let (handle, db) = serve("api-round-trip");
+        let (handle, state) = serve("api-round-trip");
         let addr = handle.addr();
-        let revision_start = db.with(revision::current).unwrap();
+        let revision_start = state.db.with(revision::current).unwrap();
 
         // Projects.
         let (status, project) = post(addr, "project_add", json!({ "name": "Garden" }));
@@ -368,7 +386,7 @@ mod tests {
 
         let (status, info) = post(addr, "database_info", json!({}));
         assert!(status.starts_with("HTTP/1.1 200"), "{status}: {info}");
-        assert_eq!(info["path"], json!(db.path().display().to_string()));
+        assert_eq!(info["path"], json!(state.db.path().display().to_string()));
 
         // The mappings.
         let (status, _) = post(
@@ -387,7 +405,7 @@ mod tests {
 
         // Every planner mutation advanced the revision; the reads and the
         // mapping writes did not.
-        let revision_after = db.with(revision::current).unwrap();
+        let revision_after = state.db.with(revision::current).unwrap();
         assert_eq!(revision_after, revision_start + 6);
 
         // Deletes: the task takes its mapping with it.
@@ -398,14 +416,14 @@ mod tests {
         assert_eq!(gone, json!(null));
         let (status, _) = post(addr, "project_delete", json!({ "id": project_id }));
         assert!(status.starts_with("HTTP/1.1 200"), "{status}");
-        assert_eq!(db.with(revision::current).unwrap(), revision_after + 2);
+        assert_eq!(state.db.with(revision::current).unwrap(), revision_after + 2);
 
         handle.stop();
     }
 
     #[test]
     fn business_failures_keep_the_command_message() {
-        let (handle, db) = serve("api-error-parity");
+        let (handle, state) = serve("api-error-parity");
         let addr = handle.addr();
         let (status, body) = post(addr, "project_add", json!({ "name": "Garden" }));
         assert!(status.starts_with("HTTP/1.1 200"), "{status}: {body}");
@@ -420,14 +438,15 @@ mod tests {
 
         // The exact string the domain operation returns: the API adds no
         // wording of its own.
-        let expected = db
+        let expected = state
+            .db
             .with(|conn| tasks::add_task(conn, project_id, "todo", "  ", "D"))
             .unwrap_err();
         assert_eq!(body["error"], json!(expected));
 
         let (status, body) = post(addr, "project_add", json!({ "name": "A" }));
         assert!(status.starts_with("HTTP/1.1 400"), "{status}: {body}");
-        let expected = db.with(|conn| projects::add_project(conn, "A")).unwrap_err();
+        let expected = state.db.with(|conn| projects::add_project(conn, "A")).unwrap_err();
         assert_eq!(body["error"], json!(expected));
 
         // An unknown operation is its own 400, not a panic or a silent OK.
@@ -440,7 +459,7 @@ mod tests {
 
     #[test]
     fn api_calls_require_the_token_and_post() {
-        let (handle, _db) = serve("api-auth-method");
+        let (handle, _state) = serve("api-auth-method");
         let addr = handle.addr();
         let (status, body) = post_raw(addr, "project_list", "{}", None);
         assert!(status.starts_with("HTTP/1.1 401"), "{status}: {body}");
@@ -461,7 +480,7 @@ mod tests {
 
     #[test]
     fn an_oversized_or_malformed_body_is_rejected_with_an_error_body() {
-        let (handle, _db) = serve("api-bodies");
+        let (handle, _state) = serve("api-bodies");
         let addr = handle.addr();
 
         let (status, body) = post_raw(addr, "project_list", "[]", Some(TOKEN));
@@ -480,5 +499,37 @@ mod tests {
         assert_eq!(body["error"], json!("argument name must be a string"));
 
         handle.stop();
+    }
+
+    #[test]
+    fn shutdown_is_authenticated_and_refused_in_service_mode() {
+        let (handle, state) = serve("api-shutdown");
+        let addr = handle.addr();
+
+        // No token: rejected before the operation runs.
+        let (status, _) = post_raw(addr, "shutdown", "", None);
+        assert!(status.starts_with("HTTP/1.1 401"), "{status}");
+        assert!(!state.shutdown.is_requested());
+
+        // Service mode: refused, and the server keeps serving.
+        let (service, service_state) = serve_mode("api-shutdown-service", Mode::Service);
+        let (status, body) = post(service.addr(), "shutdown", json!({}));
+        assert!(status.starts_with("HTTP/1.1 400"), "{status}: {body}");
+        assert_eq!(
+            body["error"],
+            json!("the server cannot be shut down while running as a service")
+        );
+        assert!(!service_state.shutdown.is_requested());
+        let (status, _) = post(service.addr(), "project_list", json!({}));
+        assert!(status.starts_with("HTTP/1.1 200"), "{status}");
+
+        // Portable with the token: the latch is set so the process loop can
+        // drain and exit.
+        let (status, body) = post(addr, "shutdown", json!({}));
+        assert!(status.starts_with("HTTP/1.1 200"), "{status}: {body}");
+        assert!(state.shutdown.is_requested());
+
+        handle.stop();
+        service.stop();
     }
 }

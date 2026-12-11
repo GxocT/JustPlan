@@ -1,11 +1,12 @@
 //! The JustPlan server process.
 //!
-//! Resolves the portable layout next to its own executable, loads the config
-//! and opens the database. Until the routed listener lands, a successful start
-//! records itself in `planner.log` and exits; a failed start exits non-zero.
+//! Resolves the portable layout next to its own executable and serves until an
+//! authenticated shutdown request. A second start while a healthy server runs
+//! exits without binding or opening the database; any failure exits non-zero
+//! after it has been logged.
 
 use justplan_core::server_config::ServerPaths;
-use justplan_server::startup;
+use justplan_server::run;
 
 fn main() {
     let paths = match ServerPaths::portable() {
@@ -16,7 +17,7 @@ fn main() {
         }
     };
 
-    if let Err(error) = startup::prepare(&paths) {
+    if let Err(error) = run::serve(&paths) {
         eprintln!("{error}");
         std::process::exit(1);
     }

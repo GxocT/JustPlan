@@ -26,7 +26,7 @@ use justplan_core::mcp::http::{
 use justplan_core::mcp::{ServerConfig, ToolHandler};
 
 use crate::api;
-use crate::database::Database;
+use crate::state::ServerState;
 
 /// The liveness probe: unauthenticated, version-bearing, data-free.
 pub const HEALTH_PATH: &str = "/api/health";
@@ -80,7 +80,7 @@ pub fn start(
     config: &ServerConfig,
     handler: Arc<dyn ToolHandler>,
     token: String,
-    db: Arc<Database>,
+    state: Arc<ServerState>,
 ) -> Result<ServerHandle, String> {
     let bind = SocketAddrV4::new(Ipv4Addr::LOCALHOST, config.port);
     let listener = TcpListener::bind(bind)
@@ -103,7 +103,7 @@ pub fn start(
                 owned_config,
                 token.into(),
                 registry_for_thread,
-                db,
+                state,
             )
         })
         .map_err(|e| format!("could not start the listener thread: {e}"))?;
@@ -133,13 +133,13 @@ impl Listener {
         config: &ServerConfig,
         handler: Arc<dyn ToolHandler>,
         token: String,
-        db: Arc<Database>,
+        state: Arc<ServerState>,
     ) -> Result<SocketAddr, String> {
         let mut inner = self.lock();
         if let Some(previous) = inner.take() {
             previous.stop();
         }
-        let handle = start(config, handler, token, db)?;
+        let handle = start(config, handler, token, state)?;
         let addr = handle.addr();
         inner.replace(handle);
         Ok(addr)
@@ -167,7 +167,7 @@ fn accept_loop(
     config: ServerConfig,
     token: Arc<str>,
     in_flight: Arc<Mutex<Vec<JoinHandle<()>>>>,
-    db: Arc<Database>,
+    state: Arc<ServerState>,
 ) {
     // Non-blocking accept plus a short sleep: `stop` only sets the flag and
     // joins, so it never needs the listener to be able to accept.
@@ -191,9 +191,9 @@ fn accept_loop(
         let connection_handler = Arc::clone(&handler);
         let connection_config = ServerConfig::clone(&config);
         let connection_token = Arc::clone(&token);
-        let connection_db = Arc::clone(&db);
+        let connection_state = Arc::clone(&state);
         let Ok(duplicate) = stream.try_clone() else {
-            serve_connection(&mut stream, &handler, &config, &token, &db);
+            serve_connection(&mut stream, &handler, &config, &token, &state);
             continue;
         };
         let spawned = std::thread::Builder::new()
@@ -205,7 +205,7 @@ fn accept_loop(
                     &connection_handler,
                     &connection_config,
                     &connection_token,
-                    &connection_db,
+                    &connection_state,
                 )
             });
         match spawned {
@@ -214,7 +214,7 @@ fn accept_loop(
                 registry.retain(|handle| !handle.is_finished());
                 registry.push(handle);
             }
-            Err(_) => serve_connection(&mut stream, &handler, &config, &token, &db),
+            Err(_) => serve_connection(&mut stream, &handler, &config, &token, &state),
         }
     }
 }
@@ -225,7 +225,7 @@ fn serve_connection(
     handler: &Arc<dyn ToolHandler>,
     config: &ServerConfig,
     token: &str,
-    db: &Database,
+    state: &ServerState,
 ) {
     let _ = stream.set_read_timeout(Some(SOCKET_TIMEOUT));
     let _ = stream.set_write_timeout(Some(SOCKET_TIMEOUT));
@@ -284,7 +284,7 @@ fn serve_connection(
             return;
         }
         let (status, payload) = match read_body(stream, &head, &buffered) {
-            Ok(body) => api::handle(db, operation, &body),
+            Ok(body) => api::handle(state, operation, &body),
             Err((status, message)) => api::rejection(status, &message),
         };
         let _ = http::write_response(stream, status, Some("application/json"), &[], &payload);
@@ -553,20 +553,21 @@ mod tests {
         }
     }
 
-    /// A fresh database the API route can answer from; the listener tests
+    /// A fresh server state the API route can answer from; the listener tests
     /// exercise MCP and auth, so an empty planner is enough.
-    fn database() -> Arc<Database> {
+    fn state() -> Arc<ServerState> {
         static NEXT: AtomicUsize = AtomicUsize::new(0);
         let tag = format!("listener-db-{}", NEXT.fetch_add(1, Ordering::Relaxed));
         let root = justplan_core::db::temp_dir(&tag);
-        Arc::new(
-            Database::open_at(&root.join(justplan_core::db::DB_FILE_NAME))
+        let db = Arc::new(
+            crate::database::Database::open_at(&root.join(justplan_core::db::DB_FILE_NAME))
                 .expect("the temporary database must open"),
-        )
+        );
+        Arc::new(ServerState::new(db, crate::state::Mode::Portable))
     }
 
     fn start_with(handler: Arc<dyn ToolHandler>) -> ServerHandle {
-        start(&config(0), handler, TOKEN.to_string(), database())
+        start(&config(0), handler, TOKEN.to_string(), state())
             .expect("the ephemeral bind must succeed")
     }
 
@@ -769,7 +770,7 @@ mod tests {
             &config(port),
             Arc::new(Echo),
             TOKEN.to_string(),
-            database(),
+            state(),
         ) {
             Ok(_) => panic!("a taken port must fail the synchronous bind"),
             Err(error) => error,
@@ -784,7 +785,7 @@ mod tests {
     fn stop_releases_the_port_for_a_restart() {
         let listener = Listener::new();
         let addr = listener
-            .start(&config(0), Arc::new(Echo), TOKEN.to_string(), database())
+            .start(&config(0), Arc::new(Echo), TOKEN.to_string(), state())
             .unwrap();
         assert!(listener.is_running());
         listener.stop();
@@ -795,7 +796,7 @@ mod tests {
                 &config(addr.port()),
                 Arc::new(Echo),
                 TOKEN.to_string(),
-                database(),
+                state(),
             )
             .expect("the stopped listener must release the port");
         assert_eq!(rebound.port(), addr.port());
