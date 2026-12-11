@@ -3,23 +3,20 @@
 //!
 //! Dispatch, interrupt, status resolution, the event fan-out to the frontend
 //! as `agent-event` events and the resync policy live here; `lib.rs` keeps
-//! thin delegating commands and state wiring. The task-to-session mapping is
-//! server data now (design D12): every read and write goes through the
-//! mapping API operations, and the dispatch working directory resolves
-//! through `agent_dispatch_target` (design D15). What still reads the
-//! client's transitional local connection is the integration preference
-//! pair — task 4.3 moves it to the API as well.
+//! thin delegating commands and state wiring. The agent integration reads
+//! nothing locally (design D15): the task-to-session mapping goes through
+//! the mapping API operations (design D12), the dispatch working directory
+//! through `agent_dispatch_target`, and the integration preference pair
+//! through `setting_get`/`setting_set` — the module opens no database.
 
 use std::collections::HashSet;
 use std::path::{Path, PathBuf};
 use std::sync::Mutex;
 use std::sync::mpsc;
 
-use rusqlite::Connection;
 use serde_json::{Value, json};
 use tauri::{AppHandle, Emitter, Manager};
 
-use justplan_core::settings;
 use justplan_protocol::{
     AgentConnectionDto, AgentMappingDto, AgentPermissionDto, AgentStatusDto, BoardDto,
 };
@@ -74,11 +71,13 @@ fn describe(error: ClientError) -> String {
 
 // ---- integration settings ----
 
-/// Settings keys for the agent integration, stored through the same
-/// `settings` table as every other preference (design D2): the choice
-/// belongs to the active database and persists immediately. The enabled
-/// flag is off by default ("1" turns it on); the provider defaults to
-/// OpenCode, the only implemented provider.
+/// Settings keys for the agent integration, stored in the server's
+/// `settings` table like every other preference (design D2): the choice
+/// belongs to the active database and persists immediately. The client reads
+/// and writes them through the `setting_get`/`setting_set` API operations —
+/// the agent integration opens no database of its own (design D15, task 4.3).
+/// The enabled flag is off by default ("1" turns it on); the provider
+/// defaults to OpenCode, the only implemented provider.
 pub(crate) const INTEGRATION_ENABLED_KEY: &str = "agent_integration_enabled";
 pub(crate) const PROVIDER_KEY: &str = "agent_provider";
 pub(crate) const DEFAULT_PROVIDER: &str = "opencode";
@@ -109,53 +108,76 @@ impl Provider {
     }
 }
 
+/// Reads one stored setting through the server API. An unset key answers
+/// `null`; the server's failure message passes through unchanged.
+fn read_setting(server: &ServerClient, key: &str) -> Result<Option<String>, String> {
+    let body = server
+        .call("setting_get", json!({ "key": key }))
+        .map_err(|failure| failure.to_string())?;
+    serde_json::from_value(body).map_err(|error| {
+        format!("setting_get returned an unexpected payload: {error}")
+    })
+}
+
+/// Writes one stored setting through the server API; the change persists
+/// immediately, there is no save action.
+fn write_setting(server: &ServerClient, key: &str, value: &str) -> Result<(), String> {
+    server
+        .call("setting_set", json!({ "key": key, "value": value }))
+        .map_err(|failure| failure.to_string())?;
+    Ok(())
+}
+
 /// Reads the stored integration preference: the enabled flag and the
-/// selected provider. A missing flag or an empty provider falls back to the
-/// defaults — off / OpenCode — the same absent-means-default rule the MCP
-/// settings follow, so existing databases work untouched.
-pub(crate) fn read_integration(conn: &Connection) -> Result<(bool, String), String> {
-    let enabled =
-        settings::get_setting(conn, INTEGRATION_ENABLED_KEY)?.as_deref() == Some("1");
-    let provider = settings::get_setting(conn, PROVIDER_KEY)?
+/// selected provider, through the server API. A missing flag or an empty
+/// provider falls back to the defaults — off / OpenCode — the same
+/// absent-means-default rule the MCP settings follow, so existing databases
+/// work untouched.
+pub(crate) fn read_integration(server: &ServerClient) -> Result<(bool, String), String> {
+    let enabled = read_setting(server, INTEGRATION_ENABLED_KEY)?.as_deref() == Some("1");
+    let provider = read_setting(server, PROVIDER_KEY)?
         .filter(|value| !value.is_empty())
         .unwrap_or_else(|| DEFAULT_PROVIDER.to_string());
     Ok((enabled, provider))
 }
 
-/// Persists the enabled flag. The change takes effect immediately, there is
-/// no save action; turning it off sends no interrupt — sessions already
-/// running on the provider keep running untracked (spec).
-pub(crate) fn set_integration_enabled(conn: &Connection, enabled: bool) -> Result<(), String> {
-    settings::set_setting(
-        conn,
+/// Persists the enabled flag through the server API. The change takes effect
+/// immediately, there is no save action; turning it off sends no interrupt —
+/// sessions already running on the provider keep running untracked (spec).
+pub(crate) fn set_integration_enabled(
+    server: &ServerClient,
+    enabled: bool,
+) -> Result<(), String> {
+    write_setting(
+        server,
         INTEGRATION_ENABLED_KEY,
         if enabled { "1" } else { "0" },
     )
 }
 
-/// Persists the selected provider. The write path validates through
-/// [`Provider::parse`]: an unimplemented value is refused and the stored
-/// selection remains (spec). The read side keeps the absent/empty-means-
-/// default fallback for hand-edited databases, so existing databases are
-/// untouched.
-pub(crate) fn set_provider(conn: &Connection, provider: &str) -> Result<(), String> {
+/// Persists the selected provider through the server API. The write path
+/// validates through [`Provider::parse`]: an unimplemented value is refused
+/// and the stored selection remains (spec). The read side keeps the
+/// absent/empty-means-default fallback for hand-edited databases, so existing
+/// databases are untouched.
+pub(crate) fn set_provider(server: &ServerClient, provider: &str) -> Result<(), String> {
     Provider::parse(provider)?;
-    settings::set_setting(conn, PROVIDER_KEY, provider)
+    write_setting(server, PROVIDER_KEY, provider)
 }
 
 /// The single provider check for all five agent commands (design D2): reads
 /// the stored provider through [`read_integration`]'s fallback and parses it.
 /// An unimplemented stored selection is refused before any service call.
-pub(crate) fn require_supported_provider(conn: &Connection) -> Result<Provider, String> {
-    let (_, provider) = read_integration(conn)?;
+pub(crate) fn require_supported_provider(server: &ServerClient) -> Result<Provider, String> {
+    let (_, provider) = read_integration(server)?;
     Provider::parse(&provider)
 }
 
 /// The gate every agent command passes first (design D3): while the
 /// integration is off the command refuses with a clear error, before any
 /// service call. The rest of the application keeps working.
-pub(crate) fn require_integration_enabled(conn: &Connection) -> Result<(), String> {
-    let (enabled, _) = read_integration(conn)?;
+pub(crate) fn require_integration_enabled(server: &ServerClient) -> Result<(), String> {
+    let (enabled, _) = read_integration(server)?;
     if enabled {
         Ok(())
     } else {
@@ -167,24 +189,26 @@ pub(crate) fn require_integration_enabled(conn: &Connection) -> Result<(), Strin
 /// must be on, and the stored provider must be implemented. The four service
 /// commands run this first, before any service call; the connection test runs
 /// only the provider half — testing is how the integration gets turned on.
-pub(crate) fn integration_gate(conn: &Connection) -> Result<(), String> {
-    require_integration_enabled(conn)?;
-    require_supported_provider(conn)?;
+pub(crate) fn integration_gate(server: &ServerClient) -> Result<(), String> {
+    require_integration_enabled(server)?;
+    require_supported_provider(server)?;
     Ok(())
 }
 
 /// The four service commands' shared wiring (design D3): gate, then resolve
 /// the registration, then act. The resolver and the action are injected so
 /// the ordering is unit-testable behaviorally — the refusal happens before
-/// either runs, and the action receives the resolved path.
+/// either runs, and the action receives the resolved path. The gate reads the
+/// stored pair through the server API (design D15, task 4.3): nothing on the
+/// dispatch path opens a database.
 pub(crate) fn gated_call<T>(
-    conn: &Connection,
+    server: &ServerClient,
     resolve_registration: impl FnOnce() -> Result<PathBuf, String>,
-    action: impl FnOnce(&Connection, &Path) -> Result<T, String>,
+    action: impl FnOnce(&Path) -> Result<T, String>,
 ) -> Result<T, String> {
-    integration_gate(conn)?;
+    integration_gate(server)?;
     let registration = resolve_registration()?;
-    action(conn, &registration)
+    action(&registration)
 }
 
 // ---- the connection test ----
@@ -638,8 +662,8 @@ fn drain_until_stopped(
 /// Returns the stream's stop handle for the managed lifecycle state (design
 /// D4), or `None` when the registration path cannot be resolved: without it
 /// the stream can never connect, so there is nothing to hold. The pipeline
-/// runs only while the integration is enabled — [`sync_pipeline_slot`] is
-/// the decision.
+/// runs only while the integration is enabled — [`sync_pipeline_on_connect`]
+/// is the startup decision, taken on the server-connection transition.
 pub(crate) fn spawn_event_pipeline(app: AppHandle) -> Option<EventHandle> {
     let registration_path = match crate::opencode::service::registration_path() {
         Ok(path) => path,
@@ -705,6 +729,28 @@ pub(crate) fn sync_pipeline_slot(
     }
 }
 
+/// The connection-transition spawn decision (design D15, task 4.3): the
+/// stored pair reads through the server API, so the pipeline can only be
+/// spawned while the server answers — the slot stays empty while the server
+/// is unavailable, which is honest because the pipeline reads its mappings
+/// through the API anyway. A failed read leaves the slot untouched; an
+/// enabled pair spawns when none runs yet, a disabled pair releases a
+/// running handle (the state a server restart re-derives).
+pub(crate) fn sync_pipeline_on_connect(
+    server: &ServerClient,
+    slot: &mut Option<EventHandle>,
+    spawn: impl FnOnce() -> Option<EventHandle>,
+) {
+    let (enabled, _) = match read_integration(server) {
+        Ok(pair) => pair,
+        Err(error) => {
+            eprintln!("agent_dispatch: could not read the integration preference: {error}");
+            return;
+        }
+    };
+    sync_pipeline_slot(slot, enabled, spawn);
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -712,24 +758,15 @@ mod tests {
         RecordedRequest, read_request, registration_json, status_response, Stub,
         TempRegistration,
     };
-    use crate::server_test_harness::TestServer;
+    use crate::server_client::Mode;
+    use crate::server_test_harness::{TestServer, client_folder, resolver_for, shutdown};
     use justplan_core::db;
     use justplan_protocol::{ProjectDto, TaskDto};
-    use rusqlite::Connection;
     use std::io::Write;
     use std::net::{SocketAddr, TcpListener, TcpStream};
     use std::sync::Arc;
     use std::sync::atomic::{AtomicBool, Ordering};
     use std::sync::mpsc::RecvTimeoutError;
-
-    /// A migrated database in a fresh temp directory, foreign keys on.
-    fn seeded_db(tag: &str) -> Connection {
-        let dir = db::temp_dir(tag);
-        let conn = Connection::open(dir.join("planner.db")).unwrap();
-        conn.pragma_update(None, "foreign_keys", "ON").unwrap();
-        db::migrate(&conn).unwrap();
-        conn
-    }
 
     /// A real directory to point a project at.
     fn real_dir(tag: &str) -> String {
@@ -1661,31 +1698,31 @@ mod tests {
 
     #[test]
     fn the_integration_defaults_to_off_and_opencode() {
-        let conn = seeded_db("integration-defaults");
-        let (enabled, provider) = read_integration(&conn).unwrap();
+        let server = TestServer::start("integration-defaults-server");
+        let (enabled, provider) = read_integration(&server.client).unwrap();
         assert!(!enabled, "the flag is off until stored as on");
         assert_eq!(provider, DEFAULT_PROVIDER);
         assert_eq!(provider, "opencode");
     }
 
     #[test]
-    fn the_integration_settings_round_trip() {
-        let conn = seeded_db("integration-round-trip");
-        set_integration_enabled(&conn, true).unwrap();
-        set_provider(&conn, "opencode").unwrap();
+    fn the_integration_settings_round_trip_through_the_api() {
+        let server = TestServer::start("integration-round-trip-server");
+        set_integration_enabled(&server.client, true).unwrap();
+        set_provider(&server.client, "opencode").unwrap();
         assert_eq!(
-            read_integration(&conn).unwrap(),
+            read_integration(&server.client).unwrap(),
             (true, "opencode".to_string())
         );
         // Turning the flag off persists; the stored values are read back.
-        set_integration_enabled(&conn, false).unwrap();
-        assert!(!read_integration(&conn).unwrap().0);
+        set_integration_enabled(&server.client, false).unwrap();
+        assert!(!read_integration(&server.client).unwrap().0);
         // The write path refuses an unimplemented value (the selector never
         // sends one, but the database can be hand-edited); the read side
         // keeps the empty-means-default fallback, so an empty stored value
         // reads as the default, never empty.
-        settings::set_setting(&conn, PROVIDER_KEY, "").unwrap();
-        assert_eq!(read_integration(&conn).unwrap().1, DEFAULT_PROVIDER);
+        write_setting(&server.client, PROVIDER_KEY, "").unwrap();
+        assert_eq!(read_integration(&server.client).unwrap().1, DEFAULT_PROVIDER);
     }
 
     #[test]
@@ -1702,53 +1739,63 @@ mod tests {
 
     #[test]
     fn set_provider_refuses_an_unimplemented_value_and_keeps_the_selection() {
-        let conn = seeded_db("integration-provider-refused");
-        set_provider(&conn, "opencode").unwrap();
-        let error = set_provider(&conn, "claude").unwrap_err();
+        let server = TestServer::start("integration-provider-refused-server");
+        set_provider(&server.client, "opencode").unwrap();
+        let error = set_provider(&server.client, "claude").unwrap_err();
         assert_eq!(error, "the agent provider claude is not implemented");
         // The refused write left the stored selection untouched.
-        assert_eq!(read_integration(&conn).unwrap().1, DEFAULT_PROVIDER);
+        assert_eq!(read_integration(&server.client).unwrap().1, DEFAULT_PROVIDER);
     }
 
     #[test]
     fn the_provider_check_reads_the_stored_selection_through_its_fallback() {
-        let conn = seeded_db("integration-provider-check");
+        let server = TestServer::start("integration-provider-check-server");
         // Absent: the default parses.
-        assert_eq!(require_supported_provider(&conn).unwrap(), Provider::OpenCode);
-        // Hand-edited empty: the read-side fallback parses as the default.
-        settings::set_setting(&conn, PROVIDER_KEY, "").unwrap();
-        assert_eq!(require_supported_provider(&conn).unwrap(), Provider::OpenCode);
-        // An unimplemented stored value is refused.
-        settings::set_setting(&conn, PROVIDER_KEY, "claude").unwrap();
         assert_eq!(
-            require_supported_provider(&conn).unwrap_err(),
+            require_supported_provider(&server.client).unwrap(),
+            Provider::OpenCode
+        );
+        // Hand-edited empty: the read-side fallback parses as the default.
+        write_setting(&server.client, PROVIDER_KEY, "").unwrap();
+        assert_eq!(
+            require_supported_provider(&server.client).unwrap(),
+            Provider::OpenCode
+        );
+        // An unimplemented stored value is refused.
+        write_setting(&server.client, PROVIDER_KEY, "claude").unwrap();
+        assert_eq!(
+            require_supported_provider(&server.client).unwrap_err(),
             "the agent provider claude is not implemented"
         );
     }
 
     #[test]
-    fn the_integration_choice_survives_a_reopen_and_belongs_to_its_database() {
-        let dir = db::temp_dir("integration-reopen");
-        let path = dir.join("planner.db");
-        {
-            let conn = Connection::open(&path).unwrap();
-            conn.pragma_update(None, "foreign_keys", "ON").unwrap();
-            db::migrate(&conn).unwrap();
-            set_integration_enabled(&conn, true).unwrap();
-            set_provider(&conn, "opencode").unwrap();
+    fn the_integration_choice_survives_a_server_restart() {
+        // The preference pair is server data now (design D15): it lives in
+        // the server's database, so a restart keeps it and a different
+        // database starts from the defaults (the defaults test).
+        let server = TestServer::start("integration-restart-server");
+        set_integration_enabled(&server.client, true).unwrap();
+        set_provider(&server.client, "opencode").unwrap();
+
+        // The only clean stop is the authenticated shutdown; the respawn
+        // reads the same folder, config and database.
+        shutdown(&server.dir).unwrap();
+        crate::server_process::spawn(&server.dir).unwrap();
+        let deadline = std::time::Instant::now() + std::time::Duration::from_secs(15);
+        while !matches!(
+            server.client.refresh(),
+            crate::server_client::ConnectionState::Connected { .. }
+        ) {
+            assert!(
+                std::time::Instant::now() < deadline,
+                "the client must reconnect to the restarted server"
+            );
+            std::thread::sleep(std::time::Duration::from_millis(50));
         }
-        // The reopen reads the stored pair back: the choice persists.
-        let conn = Connection::open(&path).unwrap();
         assert_eq!(
-            read_integration(&conn).unwrap(),
+            read_integration(&server.client).unwrap(),
             (true, "opencode".to_string())
-        );
-        // A different database starts from the defaults: the choice belongs
-        // to the database that stored it, not to the installation.
-        let other = seeded_db("integration-other-db");
-        assert_eq!(
-            read_integration(&other).unwrap(),
-            (false, "opencode".to_string())
         );
     }
 
@@ -1756,25 +1803,25 @@ mod tests {
 
     #[test]
     fn the_gate_refuses_while_the_integration_is_off_and_passes_when_on() {
-        let conn = seeded_db("integration-gate");
-        let error = require_integration_enabled(&conn).unwrap_err();
+        let server = TestServer::start("integration-gate-server");
+        let error = require_integration_enabled(&server.client).unwrap_err();
         assert_eq!(error, DISABLED_ERROR);
-        set_integration_enabled(&conn, true).unwrap();
-        require_integration_enabled(&conn).unwrap();
+        set_integration_enabled(&server.client, true).unwrap();
+        require_integration_enabled(&server.client).unwrap();
     }
 
     #[test]
     fn the_gate_refuses_while_off_and_calls_neither_the_resolver_nor_the_action() {
-        let conn = seeded_db("gated-call-off");
+        let server = TestServer::start("gated-call-off-server");
         let mut resolved = 0;
         let mut acted = 0;
         let error = gated_call(
-            &conn,
+            &server.client,
             || {
                 resolved += 1;
                 Ok(PathBuf::from("service.json"))
             },
-            |_conn, _registration| {
+            |_registration| {
                 acted += 1;
                 Ok(())
             },
@@ -1787,20 +1834,20 @@ mod tests {
 
     #[test]
     fn the_gate_refuses_an_unimplemented_provider_and_calls_neither_seam() {
-        let conn = seeded_db("gated-call-bad-provider");
-        set_integration_enabled(&conn, true).unwrap();
+        let server = TestServer::start("gated-call-bad-provider-server");
+        set_integration_enabled(&server.client, true).unwrap();
         // The stored selection is unimplemented (hand-edited database): the
         // refusal is the provider error, before the registration or the call.
-        settings::set_setting(&conn, PROVIDER_KEY, "claude").unwrap();
+        write_setting(&server.client, PROVIDER_KEY, "claude").unwrap();
         let mut resolved = 0;
         let mut acted = 0;
         let error = gated_call(
-            &conn,
+            &server.client,
             || {
                 resolved += 1;
                 Ok(PathBuf::from("service.json"))
             },
-            |_conn, _registration| {
+            |_registration| {
                 acted += 1;
                 Ok(())
             },
@@ -1813,13 +1860,13 @@ mod tests {
 
     #[test]
     fn a_resolver_error_propagates_and_the_action_is_not_called() {
-        let conn = seeded_db("gated-call-resolver-error");
-        set_integration_enabled(&conn, true).unwrap();
+        let server = TestServer::start("gated-call-resolver-error-server");
+        set_integration_enabled(&server.client, true).unwrap();
         let mut acted = 0;
         let error = gated_call(
-            &conn,
+            &server.client,
             || Err("the OpenCode service registration is not usable".to_string()),
-            |_conn, _registration| {
+            |_registration| {
                 acted += 1;
                 Ok(())
             },
@@ -1831,14 +1878,14 @@ mod tests {
 
     #[test]
     fn a_resolved_path_reaches_the_action_and_its_result_returns() {
-        let conn = seeded_db("gated-call-ok");
-        set_integration_enabled(&conn, true).unwrap();
+        let server = TestServer::start("gated-call-ok-server");
+        set_integration_enabled(&server.client, true).unwrap();
         let path = real_dir("gated-call-ok-registration");
         let mut seen: Option<PathBuf> = None;
         let result: String = gated_call(
-            &conn,
+            &server.client,
             || Ok(PathBuf::from(&path)),
-            |_conn, registration| {
+            |registration| {
                 seen = Some(registration.to_path_buf());
                 Ok("done".to_string())
             },
@@ -2025,5 +2072,48 @@ mod tests {
         });
         assert_eq!(spawns, 2);
         assert!(slot.is_some());
+    }
+
+    #[test]
+    fn the_connect_sync_spawns_when_the_stored_pair_is_enabled() {
+        let server = TestServer::start("pipeline-on-connect-server");
+        set_integration_enabled(&server.client, true).unwrap();
+        let mut slot = None;
+        let mut spawns = 0;
+        sync_pipeline_on_connect(&server.client, &mut slot, || {
+            spawns += 1;
+            Some(EventHandle::detached())
+        });
+        assert_eq!(spawns, 1);
+        assert!(slot.is_some());
+        // The decision re-derives the state on every transition: a pair
+        // disabled on the server releases a running handle (the state a
+        // server restart re-derives).
+        set_integration_enabled(&server.client, false).unwrap();
+        sync_pipeline_on_connect(&server.client, &mut slot, || {
+            panic!("a disabled pair must not spawn");
+        });
+        assert!(slot.is_none());
+    }
+
+    #[test]
+    fn the_connect_sync_stays_idle_while_the_server_is_unavailable() {
+        // A folder with a config but no server behind it: the preference
+        // read fails, so the spawn decision cannot run and the slot stays
+        // empty (design D15) — honest, because the pipeline reads its
+        // mappings through the API anyway.
+        let dir = client_folder("pipeline-server-down");
+        let client = Arc::new(ServerClient::spawn_in(
+            Mode::Portable,
+            resolver_for(dir.clone()),
+            std::time::Duration::from_millis(50),
+            Some(dir),
+        ));
+        client.refresh();
+        let mut slot = None;
+        sync_pipeline_on_connect(&client, &mut slot, || {
+            panic!("a failed preference read must not spawn");
+        });
+        assert!(slot.is_none());
     }
 }

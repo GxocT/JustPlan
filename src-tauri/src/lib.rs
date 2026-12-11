@@ -29,12 +29,12 @@ use crate::opencode::events::EventHandle;
 use crate::server_client::{ConnectionState, Mode, ServerClient};
 
 /// The client's local database connection — transitional: the agent
-/// integration still reads its preference pair through it (task 4.1 moved
-/// the task-to-session mappings to the server API, task 4.2 moved the
-/// dispatch working directory to `agent_dispatch_target`; task 4.3 moves
-/// the preference pair as well). In portable mode this is the server's own
-/// file; the data commands never touch it. Swapped as a unit by the picker
-/// until the settings rework removes the picker.
+/// integration reads nothing through it any more (tasks 4.1–4.3 moved the
+/// mappings, the dispatch working directory and the preference pair to the
+/// server API); the remaining users are the database controls the settings
+/// rework (5.2) removes. In portable mode this is the server's own file;
+/// the data commands never touch it. Swapped as a unit by the picker until
+/// the settings rework removes the picker.
 pub struct DatabaseState {
     pub conn: Connection,
     pub path: PathBuf,
@@ -52,17 +52,6 @@ pub struct AppState {
 }
 
 impl AppState {
-    /// Runs `f` with the live connection under the database mutex: the
-    /// integration preference reads serialize behind it, like every other
-    /// access to the transitional local database.
-    pub(crate) fn with_conn<T, F: FnOnce(&Connection) -> Result<T, String>>(
-        &self,
-        f: F,
-    ) -> Result<T, String> {
-        let db = self.db.lock().map_err(|e| e.to_string())?;
-        f(&db.conn)
-    }
-
     /// The connection service the agent integration reads its mappings
     /// through (design D12).
     pub(crate) fn server(&self) -> &Arc<ServerClient> {
@@ -467,13 +456,11 @@ fn start_service() -> Result<(), String> {
 }
 
 /// The agent integration state: the stored preference pair the settings
-/// screen renders.
+/// screen renders, read through the server API (design D15).
 #[tauri::command]
 fn agent_integration_status(state: State<AppState>) -> Result<AgentIntegrationDto, String> {
-    state.with_conn(|conn| {
-        let (enabled, provider) = agent_dispatch::read_integration(conn)?;
-        Ok(AgentIntegrationDto { enabled, provider })
-    })
+    let (enabled, provider) = agent_dispatch::read_integration(&state.server)?;
+    Ok(AgentIntegrationDto { enabled, provider })
 }
 
 /// Persists the integration switch and syncs the event pipeline with it
@@ -487,15 +474,13 @@ fn agent_set_integration_enabled(
     pipeline: State<Mutex<Option<EventHandle>>>,
     enabled: bool,
 ) -> Result<AgentIntegrationDto, String> {
-    state.with_conn(|conn| agent_dispatch::set_integration_enabled(conn, enabled))?;
+    agent_dispatch::set_integration_enabled(&state.server, enabled)?;
     let mut slot = pipeline.lock().map_err(|e| e.to_string())?;
     agent_dispatch::sync_pipeline_slot(&mut slot, enabled, || {
         agent_dispatch::spawn_event_pipeline(app.clone())
     });
-    state.with_conn(|conn| {
-        let (enabled, provider) = agent_dispatch::read_integration(conn)?;
-        Ok(AgentIntegrationDto { enabled, provider })
-    })
+    let (enabled, provider) = agent_dispatch::read_integration(&state.server)?;
+    Ok(AgentIntegrationDto { enabled, provider })
 }
 
 /// Persists the selected provider. The selector offers the implemented
@@ -506,11 +491,9 @@ fn agent_set_provider(
     state: State<AppState>,
     provider: String,
 ) -> Result<AgentIntegrationDto, String> {
-    state.with_conn(|conn| {
-        agent_dispatch::set_provider(conn, &provider)?;
-        let (enabled, provider) = agent_dispatch::read_integration(conn)?;
-        Ok(AgentIntegrationDto { enabled, provider })
-    })
+    agent_dispatch::set_provider(&state.server, &provider)?;
+    let (enabled, provider) = agent_dispatch::read_integration(&state.server)?;
+    Ok(AgentIntegrationDto { enabled, provider })
 }
 
 /// Runs the one-shot connection test for the selected provider and reports
@@ -523,7 +506,7 @@ fn agent_set_provider(
 /// outcome (`not-running`), not a command failure.
 #[tauri::command]
 fn agent_test_connection(state: State<AppState>) -> Result<AgentConnectionDto, String> {
-    state.with_conn(agent_dispatch::require_supported_provider)?;
+    agent_dispatch::require_supported_provider(&state.server)?;
     Ok(agent_dispatch::connection_result(
         crate::opencode::service::verify(),
     ))
@@ -539,24 +522,22 @@ fn agent_dispatch(
     task_id: i64,
     prompt_text: String,
 ) -> Result<(), String> {
-    state.with_conn(|conn| {
-        agent_dispatch::gated_call(
-            conn,
-            || crate::opencode::service::registration_path().map_err(|error| error.to_string()),
-            // The dispatch itself reads nothing locally any more: the
-            // working directory resolves through `agent_dispatch_target`
-            // (design D15); the gate on `conn` stays until task 4.3.
-            |_conn, registration| {
-                agent_dispatch::dispatch(
-                    &state.server,
-                    registration,
-                    task_id,
-                    &prompt_text,
-                    &state.agent_in_flight,
-                )
-            },
-        )
-    })
+    agent_dispatch::gated_call(
+        &state.server,
+        || crate::opencode::service::registration_path().map_err(|error| error.to_string()),
+        // The dispatch reads nothing locally (design D15): the working
+        // directory resolves through `agent_dispatch_target`, the gate
+        // through `setting_get`.
+        |registration| {
+            agent_dispatch::dispatch(
+                &state.server,
+                registration,
+                task_id,
+                &prompt_text,
+                &state.agent_in_flight,
+            )
+        },
+    )
 }
 
 /// Interrupts the running session of a task; the task stays in its column.
@@ -564,15 +545,11 @@ fn agent_dispatch(
 /// (design D3).
 #[tauri::command]
 fn agent_interrupt(state: State<AppState>, task_id: i64) -> Result<(), String> {
-    state.with_conn(|conn| {
-        agent_dispatch::gated_call(
-            conn,
-            || crate::opencode::service::registration_path().map_err(|error| error.to_string()),
-            |_conn, registration| {
-                agent_dispatch::interrupt(&state.server, registration, task_id)
-            },
-        )
-    })
+    agent_dispatch::gated_call(
+        &state.server,
+        || crate::opencode::service::registration_path().map_err(|error| error.to_string()),
+        |registration| agent_dispatch::interrupt(&state.server, registration, task_id),
+    )
 }
 
 /// Sends the user's decision for one of a task's pending permission requests.
@@ -586,21 +563,19 @@ fn agent_reply_permission(
     request_id: String,
     allow: bool,
 ) -> Result<(), String> {
-    state.with_conn(|conn| {
-        agent_dispatch::gated_call(
-            conn,
-            || crate::opencode::service::registration_path().map_err(|error| error.to_string()),
-            |_conn, registration| {
-                agent_dispatch::reply_permission(
-                    &state.server,
-                    registration,
-                    task_id,
-                    &request_id,
-                    allow,
-                )
-            },
-        )
-    })
+    agent_dispatch::gated_call(
+        &state.server,
+        || crate::opencode::service::registration_path().map_err(|error| error.to_string()),
+        |registration| {
+            agent_dispatch::reply_permission(
+                &state.server,
+                registration,
+                task_id,
+                &request_id,
+                allow,
+            )
+        },
+    )
 }
 
 /// Resolves every mapped task's current agent state from the service — the
@@ -608,13 +583,11 @@ fn agent_reply_permission(
 /// integration is off or the provider is unimplemented (design D3).
 #[tauri::command]
 fn agent_statuses(state: State<AppState>) -> Result<Vec<AgentStatusDto>, String> {
-    state.with_conn(|conn| {
-        agent_dispatch::gated_call(
-            conn,
-            || crate::opencode::service::registration_path().map_err(|error| error.to_string()),
-            |_conn, registration| agent_dispatch::agent_statuses(&state.server, registration),
-        )
-    })
+    agent_dispatch::gated_call(
+        &state.server,
+        || crate::opencode::service::registration_path().map_err(|error| error.to_string()),
+        |registration| agent_dispatch::agent_statuses(&state.server, registration),
+    )
 }
 
 #[cfg_attr(mobile, tauri::mobile_entry_point)]
@@ -652,17 +625,30 @@ pub fn run() {
                 None => db::open_database(&primary, &fallback)?,
             };
             let server = Arc::new(ServerClient::start());
+            // The agent event pipeline slot (design D4): managed before the
+            // transition hook, because the hook's spawn decision touches it.
+            app.manage(Mutex::new(None::<EventHandle>));
             // The connection state is a live UI surface (design D7): every
             // change is pushed as the `server:state` event, so the
             // server-unavailable state appears and disappears without the
             // frontend polling. The mode is fixed for the process lifetime;
-            // the event carries the fresh state.
+            // the event carries the fresh state. The same transition drives
+            // the pipeline spawn decision (design D15): the stored pair
+            // reads through the API, so the decision can only run while the
+            // server answers — the slot stays empty while it is down.
             let event_app = app.handle().clone();
             let event_mode = server.mode();
+            let hook_server = Arc::clone(&server);
             server.set_transition_hook(move |state| {
                 let status = status_dto(event_mode, &state);
                 if let Err(error) = event_app.emit("server:state", status) {
                     eprintln!("could not emit server:state: {error}");
+                }
+                let pipeline = event_app.state::<Mutex<Option<EventHandle>>>();
+                if let Ok(mut slot) = pipeline.lock() {
+                    agent_dispatch::sync_pipeline_on_connect(&hook_server, &mut slot, || {
+                        agent_dispatch::spawn_event_pipeline(event_app.clone())
+                    });
                 }
             });
             app.manage(AppState {
@@ -684,6 +670,7 @@ pub fn run() {
             // from the client folder. A failure stays in the connection
             // state, which the UI reports; data commands fail fast until
             // the server answers.
+            let catchup_server = Arc::clone(&server);
             std::thread::Builder::new()
                 .name("justplan-server-start".to_string())
                 .spawn(move || {
@@ -691,17 +678,16 @@ pub fn run() {
                         db::log_message(&fallback, &format!("could not start the server: {error}"));
                     }
                 })?;
-            let state = app.state::<AppState>();
-            // The agent event pipeline (design D4): it runs only while the
-            // integration is enabled — the stored preference spawns it at
-            // startup, the switch spawns and stops it while the app runs.
-            // The managed slot holds the stop handle; with no registration
-            // the pipeline stays idle and the commands keep working.
-            app.manage(Mutex::new(None::<EventHandle>));
-            let (integration_enabled, _) = state.with_conn(agent_dispatch::read_integration)?;
+            // The agent event pipeline startup catch-up (design D15): the
+            // transition hook covers every later change, but the first probe
+            // may have connected before the hook was attached — the same
+            // decision runs once here and stays idle while the server is
+            // down. The switch keeps spawning and stopping the pipeline
+            // while the app runs (design D4); with no registration the
+            // pipeline stays idle and the commands keep working.
             let pipeline_state = app.state::<Mutex<Option<EventHandle>>>();
             let mut pipeline = pipeline_state.lock().map_err(|e| e.to_string())?;
-            agent_dispatch::sync_pipeline_slot(&mut pipeline, integration_enabled, || {
+            agent_dispatch::sync_pipeline_on_connect(&catchup_server, &mut pipeline, || {
                 agent_dispatch::spawn_event_pipeline(app.handle().clone())
             });
             Ok(())
@@ -1031,11 +1017,11 @@ mod tests {
         let project = app_state.add_project("Garden".to_string()).unwrap();
 
         // The exact string the domain operation produces, unchanged through
-        // the API (design D4): the same validators run on the client's local
-        // connection and reject identically, before any project lookup.
-        let expected = app_state
-            .with_conn(|conn| tasks::add_task(conn, project.id, "todo", "  ", "D"))
-            .unwrap_err();
+        // the API (design D4): the same core validators the server runs
+        // reject identically, before any project lookup.
+        let dir = temp_dir("domain-failure-local");
+        let conn = open_database(&dir, &dir).unwrap().conn;
+        let expected = tasks::add_task(&conn, project.id, "todo", "  ", "D").unwrap_err();
         let error = app_state
             .add_task(
                 project.id,
