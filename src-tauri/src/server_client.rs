@@ -1,0 +1,541 @@
+//! The client service that owns the connection to the planner server.
+//!
+//! One place speaks to the server: it holds the deployment mode (through the
+//! SCM seam in [`crate::service_mode`]), resolves the server config from the
+//! mode's folder, probes the liveness endpoint on a background thread and
+//! keeps the connected/unavailable state every surface reads. Data commands
+//! go through [`ServerClient::call`]; nothing else in the client opens a
+//! socket. An unreachable server is always a state, never a crash (design
+//! D2, client-connection spec).
+
+use std::path::PathBuf;
+use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::{Arc, Mutex};
+use std::time::{Duration, Instant};
+
+use justplan_core::server_config::{self, ConfigRead, ServerConfig};
+
+use crate::server_http;
+
+/// How often the background thread probes the liveness endpoint.
+const POLL_INTERVAL: Duration = Duration::from_secs(2);
+
+/// The folder the service mode keeps its data in, under `%ProgramData%`.
+const SERVICE_DATA_FOLDER: &str = "JustPlan";
+
+/// The deployment mode the service detection selected.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Mode {
+    Portable,
+    Service,
+}
+
+/// The connection state every UI surface and command reads.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum ConnectionState {
+    Connected { version: String },
+    Unavailable { reason: String },
+}
+
+/// What a failed [`ServerClient::call`] means.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum CallFailure {
+    /// The request never reached a healthy server.
+    Unavailable(String),
+    /// The server answered a failure; the message is the server's own.
+    Api(String),
+}
+
+/// Where the config comes from: the production resolver reads the mode's
+/// folder, tests inject one. The `Err` string is the reason the server is
+/// unavailable, ready for the state.
+type Resolve = Arc<dyn Fn() -> Result<ServerConfig, String> + Send + Sync>;
+
+pub struct ServerClient {
+    mode: Mode,
+    resolve: Resolve,
+    state: Arc<Mutex<ConnectionState>>,
+    stop: Arc<AtomicBool>,
+    thread: Option<std::thread::JoinHandle<()>>,
+}
+
+impl ServerClient {
+    /// The production client: detects the mode through the service manager
+    /// and starts probing in the background.
+    pub fn start() -> Self {
+        let mode = crate::service_mode::mode_for(crate::service_mode::installed());
+        let resolve: Resolve = Arc::new(move || read_mode_config(mode));
+        Self::spawn(mode, resolve, POLL_INTERVAL)
+    }
+
+    /// Spawns the background probe with an explicit mode, config resolver and
+    /// cadence. The production path uses [`ServerClient::start`]; tests pass
+    /// stubs and a short interval.
+    fn spawn(mode: Mode, resolve: Resolve, interval: Duration) -> Self {
+        let state = Arc::new(Mutex::new(ConnectionState::Unavailable {
+            reason: "the server has not been reached yet".to_string(),
+        }));
+        let stop = Arc::new(AtomicBool::new(false));
+        let thread = {
+            let (resolve, state, stop) = (
+                Arc::clone(&resolve),
+                Arc::clone(&state),
+                Arc::clone(&stop),
+            );
+            std::thread::Builder::new()
+                .name("justplan-connection".to_string())
+                .spawn(move || poll_loop(&resolve, &state, &stop, interval))
+                .expect("the connection thread must start")
+        };
+        Self {
+            mode,
+            resolve,
+            state,
+            stop,
+            thread: Some(thread),
+        }
+    }
+
+    /// The deployment mode this client resolved at startup.
+    pub fn mode(&self) -> Mode {
+        self.mode
+    }
+
+    /// A snapshot of the current connection state.
+    pub fn state(&self) -> ConnectionState {
+        self.state
+            .lock()
+            .unwrap_or_else(|error| error.into_inner())
+            .clone()
+    }
+
+    /// Runs one probe round now and stores the outcome, exactly as the
+    /// background thread does; callers use it to force a refresh.
+    pub fn refresh(&self) -> ConnectionState {
+        let outcome = probe(&self.resolve);
+        *self.state.lock().unwrap_or_else(|error| error.into_inner()) = outcome.clone();
+        outcome
+    }
+
+    /// Calls one server operation: `POST /api/{operation}` with the token
+    /// from the resolved config and a JSON argument object, answering with
+    /// the server's DTO body. A failure that means the server is down is
+    /// also recorded in the connection state; a domain failure (HTTP 400)
+    /// leaves the state alone, because the server is plainly alive.
+    pub fn call(
+        &self,
+        operation: &str,
+        arguments: serde_json::Value,
+    ) -> Result<serde_json::Value, CallFailure> {
+        let config = match (self.resolve)() {
+            Ok(config) => config,
+            Err(reason) => {
+                self.mark_unavailable(&reason);
+                return Err(CallFailure::Unavailable(reason));
+            }
+        };
+        let payload = serde_json::to_vec(&arguments)
+            .map_err(|error| CallFailure::Api(error.to_string()))?;
+        let path = format!("/api/{operation}");
+        match server_http::request(config.port, "POST", &path, Some(&config.token), Some(&payload))
+        {
+            Ok(answer) if answer.status == 200 => serde_json::from_slice(&answer.body)
+                .map_err(|error| CallFailure::Api(error.to_string())),
+            Ok(answer) => Err(CallFailure::Api(failure_message(
+                answer.status,
+                &answer.body,
+            ))),
+            Err(error) => {
+                let reason = error.to_string();
+                self.mark_unavailable(&reason);
+                Err(CallFailure::Unavailable(reason))
+            }
+        }
+    }
+
+    fn mark_unavailable(&self, reason: &str) {
+        *self.state.lock().unwrap_or_else(|error| error.into_inner()) =
+            ConnectionState::Unavailable {
+                reason: reason.to_string(),
+            };
+    }
+}
+
+impl Drop for ServerClient {
+    fn drop(&mut self) {
+        // The server keeps running when the client exits (design D8); only
+        // this client's own probing stops.
+        self.stop.store(true, Ordering::Release);
+        if let Some(thread) = self.thread.take() {
+            let _ = thread.join();
+        }
+    }
+}
+
+/// The background loop: probe, store, sleep, until stopped.
+fn poll_loop(
+    resolve: &Resolve,
+    state: &Mutex<ConnectionState>,
+    stop: &AtomicBool,
+    interval: Duration,
+) {
+    while !stop.load(Ordering::Acquire) {
+        let outcome = probe(resolve);
+        *state.lock().unwrap_or_else(|error| error.into_inner()) = outcome;
+        sleep_until_next(stop, interval);
+    }
+}
+
+/// One probe round: resolve the config, then ask the liveness endpoint.
+fn probe(resolve: &Resolve) -> ConnectionState {
+    match (resolve)() {
+        Ok(config) => probe_endpoint(&config),
+        Err(reason) => unavailable(&reason),
+    }
+}
+
+fn probe_endpoint(config: &ServerConfig) -> ConnectionState {
+    match server_http::request(config.port, "GET", "/api/health", None, None) {
+        Ok(answer) if answer.status == 200 => match health_version(&answer.body) {
+            Some(version) => ConnectionState::Connected { version },
+            None => unavailable("the server did not report a healthy state"),
+        },
+        Ok(answer) => unavailable(&format!("the server answered {}", answer.status)),
+        Err(error) => unavailable(&error.to_string()),
+    }
+}
+
+/// The liveness body: `{"alive": true, "version": "..."}`. Anything else —
+/// a dead flag, a missing version, garbage — is not a healthy server.
+fn health_version(body: &[u8]) -> Option<String> {
+    let body: serde_json::Value = serde_json::from_slice(body).ok()?;
+    let alive = body
+        .get("alive")
+        .and_then(serde_json::Value::as_bool)
+        .unwrap_or(false);
+    let version = body.get("version")?.as_str()?;
+    alive.then(|| version.to_string())
+}
+
+/// The failure body the server writes: `{"error": message}`. A body without
+/// it falls back to the status code.
+fn failure_message(status: u16, body: &[u8]) -> String {
+    if let Ok(parsed) = serde_json::from_slice::<serde_json::Value>(body) {
+        if let Some(error) = parsed.get("error").and_then(serde_json::Value::as_str) {
+            return error.to_string();
+        }
+    }
+    format!("the server answered {status}")
+}
+
+fn unavailable(reason: &str) -> ConnectionState {
+    ConnectionState::Unavailable {
+        reason: reason.to_string(),
+    }
+}
+
+/// Reads the config from the detected mode's folder. The error string says
+/// why the server is unavailable, naming the folder the client looked in.
+fn read_mode_config(mode: Mode) -> Result<ServerConfig, String> {
+    let Some(dir) = mode_dir(mode) else {
+        return Err("the server location could not be resolved".to_string());
+    };
+    match server_config::read_from(&dir) {
+        ConfigRead::Loaded(config) => Ok(config),
+        ConfigRead::Missing => Err(format!("no server config in {}", dir.display())),
+        ConfigRead::Corrupt(error) => Err(format!(
+            "the server config in {} is unreadable: {error}",
+            dir.display()
+        )),
+    }
+}
+
+/// The data folder of the mode: the application folder next to the client
+/// executable in portable mode, `%ProgramData%\JustPlan` in service mode.
+fn mode_dir(mode: Mode) -> Option<PathBuf> {
+    match mode {
+        Mode::Portable => server_config::ServerPaths::portable()
+            .ok()
+            .map(|paths| paths.application_dir),
+        Mode::Service => std::env::var_os("ProgramData")
+            .map(|dir| PathBuf::from(dir).join(SERVICE_DATA_FOLDER)),
+    }
+}
+
+/// Sleeps `total` in small steps so a stop request ends the loop promptly.
+fn sleep_until_next(stop: &AtomicBool, total: Duration) {
+    let started = Instant::now();
+    let step = Duration::from_millis(25);
+    loop {
+        let elapsed = started.elapsed();
+        if elapsed >= total || stop.load(Ordering::Acquire) {
+            return;
+        }
+        std::thread::sleep(step.min(total - elapsed));
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::server_test_stub::{Behavior, Stub, response};
+    use serde_json::json;
+
+    fn resolve_config(port: u16) -> Resolve {
+        Arc::new(move || -> Result<ServerConfig, String> {
+            Ok(ServerConfig {
+                token: "test-token".to_string(),
+                database_path: PathBuf::from("planner.db"),
+                port,
+            })
+        })
+    }
+
+    fn resolve_missing() -> Resolve {
+        Arc::new(|| -> Result<ServerConfig, String> {
+            Err("no server config in C:\\nowhere".to_string())
+        })
+    }
+
+    /// Waits until `condition` holds or the deadline passes; returns the last
+    /// state either way.
+    fn wait_for_state(
+        client: &ServerClient,
+        condition: impl Fn(&ConnectionState) -> bool,
+    ) -> ConnectionState {
+        let deadline = Instant::now() + Duration::from_secs(5);
+        let mut state = client.state();
+        while !condition(&state) && Instant::now() < deadline {
+            std::thread::sleep(Duration::from_millis(20));
+            state = client.state();
+        }
+        state
+    }
+
+    fn is_connected(state: &ConnectionState) -> bool {
+        matches!(state, ConnectionState::Connected { .. })
+    }
+
+    #[test]
+    fn the_background_thread_reports_connected_with_the_server_version() {
+        let stub = Stub::start(Behavior::Respond(response(
+            200,
+            r#"{"alive":true,"version":"0.3.0"}"#,
+        )));
+        let client = ServerClient::spawn(
+            Mode::Portable,
+            resolve_config(stub.port()),
+            Duration::from_millis(50),
+        );
+
+        let state = wait_for_state(&client, is_connected);
+        assert_eq!(
+            state,
+            ConnectionState::Connected {
+                version: "0.3.0".to_string()
+            }
+        );
+        drop(client);
+        stub.stop();
+    }
+
+    #[test]
+    fn the_state_follows_the_server_up_and_down() {
+        let stub = Stub::start(Behavior::Respond(response(
+            200,
+            r#"{"alive":true,"version":"0.3.0"}"#,
+        )));
+        let client = ServerClient::spawn(
+            Mode::Portable,
+            resolve_config(stub.port()),
+            Duration::from_millis(50),
+        );
+
+        let state = wait_for_state(&client, is_connected);
+        assert!(is_connected(&state), "{state:?}");
+
+        // The server goes quiet: the next probe marks the client down.
+        stub.set_behavior(Behavior::Silence);
+        let state = wait_for_state(
+            &client,
+            |state| matches!(state, ConnectionState::Unavailable { .. }),
+        );
+        match state {
+            ConnectionState::Unavailable { reason } => {
+                assert!(reason.contains("not reachable") || reason.contains("malformed"), "{reason}");
+            }
+            other => panic!("expected unavailable, got {other:?}"),
+        }
+
+        // The server comes back: the client recovers on its own.
+        stub.set_behavior(Behavior::Respond(response(
+            200,
+            r#"{"alive":true,"version":"0.3.1"}"#,
+        )));
+        let state = wait_for_state(&client, is_connected);
+        assert_eq!(
+            state,
+            ConnectionState::Connected {
+                version: "0.3.1".to_string()
+            }
+        );
+        drop(client);
+        stub.stop();
+    }
+
+    #[test]
+    fn an_unavailable_server_is_a_state_and_never_a_crash() {
+        // No config at all: the reason names the failure.
+        let client =
+            ServerClient::spawn(Mode::Portable, resolve_missing(), Duration::from_millis(50));
+        match client.refresh() {
+            ConnectionState::Unavailable { reason } => assert!(reason.contains("no server config"), "{reason}"),
+            other => panic!("expected unavailable, got {other:?}"),
+        }
+        drop(client);
+
+        // A dead port: unreachable, still a state. The exact error text
+        // depends on how the OS answers a dead loopback port (an immediate
+        // refusal or a timed-out connect); both are unavailable.
+        let probe = std::net::TcpListener::bind(("127.0.0.1", 0)).unwrap();
+        let port = probe.local_addr().unwrap().port();
+        drop(probe);
+        let client =
+            ServerClient::spawn(Mode::Portable, resolve_config(port), Duration::from_millis(50));
+        match client.refresh() {
+            ConnectionState::Unavailable { reason } => assert!(
+                reason.contains("not reachable") || reason.contains("did not answer"),
+                "{reason}"
+            ),
+            other => panic!("expected unavailable, got {other:?}"),
+        }
+        drop(client);
+
+        // A server that answers garbage: malformed, still a state.
+        let stub = Stub::start(Behavior::Respond("NOT-HTTP\r\n\r\n".to_string()));
+        let client =
+            ServerClient::spawn(Mode::Portable, resolve_config(stub.port()), Duration::from_millis(50));
+        match client.refresh() {
+            ConnectionState::Unavailable { reason } => assert!(reason.contains("malformed"), "{reason}"),
+            other => panic!("expected unavailable, got {other:?}"),
+        }
+        drop(client);
+        stub.stop();
+
+        // A server that is up but not healthy: refused by the probe.
+        let stub = Stub::start(Behavior::Respond(response(
+            200,
+            r#"{"alive":false,"version":"0.3.0"}"#,
+        )));
+        let client =
+            ServerClient::spawn(Mode::Portable, resolve_config(stub.port()), Duration::from_millis(50));
+        match client.refresh() {
+            ConnectionState::Unavailable { reason } => {
+                assert!(reason.contains("did not report a healthy state"), "{reason}")
+            }
+            other => panic!("expected unavailable, got {other:?}"),
+        }
+        drop(client);
+        stub.stop();
+    }
+
+    #[test]
+    fn call_carries_the_token_and_returns_the_server_dto() {
+        let stub = Stub::start(Behavior::Respond(response(
+            200,
+            r#"{"id":1,"name":"Garden","label":"GA"}"#,
+        )));
+        let client = ServerClient::spawn(
+            Mode::Portable,
+            resolve_config(stub.port()),
+            Duration::from_millis(50),
+        );
+
+        let result = client.call("project_add", json!({ "name": "Garden" }));
+        assert_eq!(
+            result.unwrap(),
+            json!({ "id": 1, "name": "Garden", "label": "GA" })
+        );
+
+        // The background poller probes the same stub; only the call itself
+        // is the POST under test.
+        let requests = stub.requests();
+        let posts: Vec<&String> = requests
+            .iter()
+            .filter(|request| request.starts_with("POST"))
+            .collect();
+        assert_eq!(posts.len(), 1);
+        let request = posts[0];
+        assert!(request.starts_with("POST /api/project_add HTTP/1.1"), "{request}");
+        assert!(request.contains("Authorization: Bearer test-token"), "{request}");
+        assert!(request.ends_with(r#"{"name":"Garden"}"#), "{request}");
+        drop(client);
+        stub.stop();
+    }
+
+    #[test]
+    fn a_domain_failure_keeps_the_servers_own_message() {
+        let stub = Stub::start(Behavior::Respond(response(
+            400,
+            r#"{"error":"task title must not be empty"}"#,
+        )));
+        let client = ServerClient::spawn(
+            Mode::Portable,
+            resolve_config(stub.port()),
+            Duration::from_millis(50),
+        );
+
+        let failure = client.call("task_add", json!({})).unwrap_err();
+        assert_eq!(
+            failure,
+            CallFailure::Api("task title must not be empty".to_string())
+        );
+        // The server answered, so this is a domain failure, not a lost
+        // connection: the state must not pretend otherwise.
+        assert!(
+            !is_connected(&client.state()),
+            "a failing server must not show as connected"
+        );
+        drop(client);
+        stub.stop();
+    }
+
+    #[test]
+    fn a_call_against_a_dead_server_is_unavailable_and_marks_the_state() {
+        let probe = std::net::TcpListener::bind(("127.0.0.1", 0)).unwrap();
+        let port = probe.local_addr().unwrap().port();
+        drop(probe);
+        let client = ServerClient::spawn(Mode::Portable, resolve_config(port), Duration::from_millis(50));
+
+        let failure = client.call("project_list", json!({})).unwrap_err();
+        assert!(matches!(failure, CallFailure::Unavailable(_)), "{failure:?}");
+        assert!(matches!(client.state(), ConnectionState::Unavailable { .. }));
+
+        // Without a config the call fails the same way, before any socket.
+        let client = ServerClient::spawn(Mode::Portable, resolve_missing(), Duration::from_millis(50));
+        let failure = client.call("project_list", json!({})).unwrap_err();
+        match failure {
+            CallFailure::Unavailable(reason) => assert!(reason.contains("no server config"), "{reason}"),
+            other => panic!("expected unavailable, got {other:?}"),
+        }
+    }
+
+    #[test]
+    fn dropping_the_client_stops_the_background_thread() {
+        let stub = Stub::start(Behavior::default());
+        let client = ServerClient::spawn(
+            Mode::Portable,
+            resolve_config(stub.port()),
+            Duration::from_millis(50),
+        );
+        wait_for_state(&client, is_connected);
+        drop(client);
+        // Any probe already in flight finishes; then the stub must stay
+        // untouched — a live thread would probe every 50 ms.
+        std::thread::sleep(Duration::from_millis(100));
+        let before = stub.requests().len();
+        std::thread::sleep(Duration::from_millis(300));
+        assert_eq!(stub.requests().len(), before, "the probe thread outlived the client");
+        stub.stop();
+    }
+}

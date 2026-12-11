@@ -154,6 +154,47 @@ pub fn load_or_create(paths: &ServerPaths) -> Result<LoadedConfig, String> {
     })
 }
 
+/// What reading a config directory produced. The client distinguishes the
+/// three outcomes so it can say *why* the server is unavailable instead of
+/// collapsing every failure into one state.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum ConfigRead {
+    /// No `planner.config.json` in the directory.
+    Missing,
+    /// The file exists but could not be read or parsed.
+    Corrupt(String),
+    /// The file parsed; the concrete values with the portable defaults
+    /// filled in, exactly like a start would resolve them.
+    Loaded(ServerConfig),
+}
+
+/// Reads `planner.config.json` from one directory without writing anything.
+/// The client uses it to find the server's endpoint and token: it never
+/// creates, fills in or repairs a config — that is the server's job at
+/// startup. A missing directory or an unreadable file is just an outcome.
+pub fn read_from(dir: &Path) -> ConfigRead {
+    let path = dir.join(CONFIG_FILE_NAME);
+    let raw = match fs::read_to_string(&path) {
+        Ok(raw) => raw,
+        Err(error) if error.kind() == std::io::ErrorKind::NotFound => return ConfigRead::Missing,
+        Err(error) => return ConfigRead::Corrupt(error.to_string()),
+    };
+    match serde_json::from_str::<ServerFileConfig>(&raw) {
+        Ok(file) => {
+            // The preview path never creates the `data` folder: reading a
+            // config must not touch the disk beyond the read itself.
+            let database_path = configured_database_path(&file)
+                .unwrap_or_else(|| dir.join(DATA_DIR_NAME).join(db::DB_FILE_NAME));
+            ConfigRead::Loaded(ServerConfig {
+                token: file.token.unwrap_or_default(),
+                database_path,
+                port: file.port.unwrap_or(DEFAULT_PORT),
+            })
+        }
+        Err(error) => ConfigRead::Corrupt(error.to_string()),
+    }
+}
+
 /// 256 bits of randomness as 64 lowercase hex characters.
 pub fn generate_token() -> String {
     use rand::RngCore;
@@ -426,5 +467,79 @@ mod tests {
             port: 47821,
         };
         assert_eq!(config.mcp_endpoint(), "http://127.0.0.1:47821/mcp");
+    }
+
+    #[test]
+    fn read_from_reports_a_missing_config_without_touching_the_disk() {
+        let (root, _) = fresh("server-config-read-missing");
+        let dir = root.join("empty");
+        fs::create_dir_all(&dir).unwrap();
+
+        let read = read_from(&dir);
+
+        assert_eq!(read, ConfigRead::Missing);
+        // The read creates nothing, not even the data folder.
+        assert!(!dir.join(DATA_DIR_NAME).exists());
+    }
+
+    #[test]
+    fn read_from_reports_a_corrupt_config_as_an_outcome() {
+        let (root, _) = fresh("server-config-read-corrupt");
+        let dir = root.join("app");
+        fs::create_dir_all(&dir).unwrap();
+        fs::write(dir.join(CONFIG_FILE_NAME), b"{ not json").unwrap();
+
+        let read = read_from(&dir);
+
+        assert!(matches!(read, ConfigRead::Corrupt(_)), "{read:?}");
+    }
+
+    #[test]
+    fn read_from_resolves_a_complete_config_and_fills_the_defaults() {
+        let (root, _) = fresh("server-config-read-loaded");
+        let dir = root.join("app");
+        fs::create_dir_all(&dir).unwrap();
+        fs::write(
+            dir.join(CONFIG_FILE_NAME),
+            serde_json::json!({
+                "token": "ab".repeat(32),
+                "databasePath": root.join("elsewhere").join("my-planner.db"),
+                "port": 50_000,
+            })
+            .to_string(),
+        )
+        .unwrap();
+
+        match read_from(&dir) {
+            ConfigRead::Loaded(config) => {
+                assert_eq!(config.token, "ab".repeat(32));
+                assert_eq!(config.port, 50_000);
+                assert_eq!(
+                    config.database_path,
+                    root.join("elsewhere").join("my-planner.db")
+                );
+            }
+            other => panic!("expected a loaded config, got {other:?}"),
+        }
+
+        // A file without the optional fields still resolves concretely: the
+        // default port and the portable database preview path, created in
+        // name only.
+        fs::write(
+            dir.join(CONFIG_FILE_NAME),
+            serde_json::json!({ "token": "cd".repeat(32) }).to_string(),
+        )
+        .unwrap();
+        match read_from(&dir) {
+            ConfigRead::Loaded(config) => {
+                assert_eq!(config.port, DEFAULT_PORT);
+                assert_eq!(
+                    config.database_path,
+                    dir.join(DATA_DIR_NAME).join(db::DB_FILE_NAME)
+                );
+            }
+            other => panic!("expected a loaded config, got {other:?}"),
+        }
+        assert!(!dir.join(DATA_DIR_NAME).exists());
     }
 }

@@ -1,6 +1,12 @@
 mod agent_dispatch;
 mod mcp_justplan;
 mod opencode;
+pub mod server_client;
+mod server_http;
+mod service_mode;
+
+#[cfg(test)]
+mod server_test_stub;
 
 use std::collections::HashSet;
 use std::path::{Path, PathBuf};
