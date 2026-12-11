@@ -1,6 +1,11 @@
 //! Listener lifecycle: synchronous bind, thread-per-connection serving,
 //! wake-up stop.
 //!
+//! The standalone server does not use this runtime: its routed listener must
+//! check the bearer token before the MCP parser runs, so it owns its accept
+//! loop. This module stays the embedded client's listener until the thin
+//! client stops embedding one.
+//!
 //! The runtime owns at most one [`ServerHandle`]. `start` binds in the
 //! calling thread, so a busy or invalid port is reported to the caller
 //! immediately instead of failing silently on a worker thread; `stop` sets a
