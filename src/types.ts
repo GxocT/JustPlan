@@ -69,7 +69,6 @@ export interface McpChangedEvent {
 }
 
 export interface McpStatusDto {
-  enabled: boolean;
   port: number;
   running: boolean;
   endpoint: string;

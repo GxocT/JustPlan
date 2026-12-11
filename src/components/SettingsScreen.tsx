@@ -72,57 +72,12 @@ export function SettingsScreen({
   const [loadError, setLoadError] = useState("");
   const selection = useRef(0);
   const [mcpStatus, setMcpStatus] = useState<McpStatusDto | null>(null);
-  const [portDraft, setPortDraft] = useState("");
-  const [portError, setPortError] = useState("");
-  const [mcpChangeError, setMcpChangeError] = useState(false);
-  const [mcpBusy, setMcpBusy] = useState(false);
 
-  // The MCP state is read fresh every time the screen mounts and rewritten by
-  // every mutation, so the section never shows a stale listener state.
+  // The MCP state is read fresh every time the screen mounts, so the
+  // section never shows a stale server state.
   useEffect(() => {
-    void api.mcpStatus().then((status) => {
-      setMcpStatus(status);
-      setPortDraft(String(status.port));
-    });
+    void api.mcpStatus().then(setMcpStatus);
   }, []);
-
-  async function applyMcpChange(change: { enabled?: boolean; port?: number }) {
-    setMcpBusy(true);
-    setMcpChangeError(false);
-    try {
-      const next =
-        change.port !== undefined
-          ? await api.setMcpPort(change.port)
-          : await api.setMcpEnabled(change.enabled ?? false);
-      setMcpStatus(next);
-      setPortDraft(String(next.port));
-      setPortError("");
-    } catch (error) {
-      // Persistence failures surface as Err; the previous setting stays active.
-      console.error("mcp change rejected", error);
-      setMcpChangeError(true);
-    } finally {
-      setMcpBusy(false);
-    }
-  }
-
-  function commitPort() {
-    if (mcpStatus === null) return;
-    const parsed = Number(portDraft);
-    if (
-      portDraft.trim() === "" ||
-      !Number.isInteger(parsed) ||
-      parsed < 1024 ||
-      parsed > 65535
-    ) {
-      // Validation only runs after the interaction, never on load.
-      setPortError(t("settings.mcp.portInvalid"));
-      setPortDraft(String(mcpStatus.port));
-      return;
-    }
-    if (parsed === mcpStatus.port) return;
-    void applyMcpChange({ port: parsed });
-  }
 
   const canLoad =
     pendingPath !== null &&
@@ -269,8 +224,9 @@ export function SettingsScreen({
               </div>
 
               <div className="min-w-0">
-                {/* A native switch keeps keyboard and screen-reader semantics,
-                    the same pattern the MCP section uses. */}
+                {/* A native switch keeps keyboard and screen-reader
+                    semantics, the pattern the Agent Integration switch
+                    uses. */}
                 <label className="flex w-fit cursor-pointer items-center gap-3 text-sm">
                   <input
                     type="checkbox"
@@ -354,84 +310,47 @@ export function SettingsScreen({
             <h2 className="text-base font-semibold">{t("settings.section.mcp")}</h2>
             <div className="mt-4 flex max-w-xl flex-col gap-6">
               {mcpStatus && (
-                <fieldset className="min-w-0" disabled={mcpBusy}>
+                <fieldset className="min-w-0">
                   <legend className="mb-2 text-xs font-medium text-muted">
                     {t("settings.mcp.title")}
                   </legend>
-                  {/* A native switch keeps keyboard and screen-reader semantics.
-                      The `switch` attribute is not in @types/react yet, so it
-                      goes in through a spread; latest Chromium supports it.
-                      An empty string renders the attribute as present. */}
-                  <label className="flex w-fit cursor-pointer items-center gap-3 text-sm">
-                    <input
-                      type="checkbox"
-                      {...{ switch: "" }}
-                      checked={mcpStatus.enabled}
-                      onChange={(e) =>
-                        void applyMcpChange({ enabled: e.target.checked })
-                      }
-                      className="size-4 accent-accent"
+                  {/* The endpoint renders as labelled static text for
+                      copying into an agent configuration: the port and the
+                      token are server configuration, not client settings
+                      (design D14), so the section offers no enable switch
+                      and no port control. */}
+                  <span className="block text-xs text-muted">
+                    {t("settings.mcp.endpoint")}
+                  </span>
+                  <span id="mcp-endpoint" className="block text-sm text-ink">
+                    {mcpStatus.endpoint}
+                  </span>
+                  {/* The server-reported running state: the liveness
+                      probe's answer, read fresh when the screen mounts.
+                      The dot is decorative; the label carries the meaning,
+                      and the polite status region announces a change. */}
+                  <span role="status" className="mt-3 flex items-center gap-1.5">
+                    <span
+                      aria-hidden="true"
+                      className={cn(
+                        "size-1.5 shrink-0 rounded-full",
+                        mcpStatus.running ? "bg-success" : "bg-danger",
+                      )}
                     />
-                    {t("settings.mcp.enable")}
-                  </label>
-
-                  {/* The endpoint renders as labelled static text, not an
-                      input: the port control sits immediately to its right,
-                      vertically centered against the endpoint text, for copying
-                      into an agent configuration. The two-column grid keeps
-                      both labels aligned on the top row while the endpoint
-                      text centers on the port input's height on the second.
-                      Manual selection still copies it; port validation, the
-                      inline error and the immediate persistence stay as they
-                      were. */}
-                  <div className="mt-4">
-                    <div className="grid grid-cols-[minmax(0,max-content)_max-content] gap-x-3 gap-y-1">
-                      <span className="text-xs text-muted">
-                        {t("settings.mcp.endpoint")}
-                      </span>
-                      <label htmlFor="mcp-port" className="text-xs text-muted">
-                        {t("settings.mcp.port")}
-                      </label>
-                      <span id="mcp-endpoint" className="self-center text-sm text-ink">
-                        {mcpStatus.endpoint}
-                      </span>
-                      <input
-                        id="mcp-port"
-                        type="number"
-                        min={1024}
-                        max={65535}
-                        value={portDraft}
-                        aria-invalid={portError !== ""}
-                        aria-describedby="mcp-port-hint"
-                        onChange={(e) => {
-                          setPortDraft(e.target.value);
-                          setPortError("");
-                        }}
-                        onBlur={commitPort}
-                        onKeyDown={(e) => {
-                          if (e.key === "Enter") e.currentTarget.blur();
-                        }}
-                        className="w-32 rounded-lg border border-line bg-input px-3 py-2 text-sm text-ink"
-                      />
-                    </div>
-                    <p id="mcp-port-hint" className="mt-1 text-xs text-muted">
-                      {t("settings.mcp.portHint")}
-                    </p>
-                    {portError && (
-                      <p role="alert" className="mt-1 text-xs text-danger">
-                        {portError}
-                      </p>
-                    )}
-                  </div>
-
+                    <span
+                      className={cn(
+                        "text-xs",
+                        mcpStatus.running ? "text-muted" : "text-danger",
+                      )}
+                    >
+                      {mcpStatus.running
+                        ? t("settings.mcp.running")
+                        : t("server.unavailable")}
+                    </span>
+                  </span>
                   {mcpStatus.error && (
                     <p role="alert" className="mt-2 text-xs text-danger">
                       {mcpStatus.error}
-                    </p>
-                  )}
-                  {mcpChangeError && (
-                    <p role="alert" className="mt-2 text-xs text-danger">
-                      {t("settings.mcp.changeFailed")}
                     </p>
                   )}
                   <p className="mt-2 text-xs text-muted">{t("settings.mcp.hint")}</p>
@@ -441,10 +360,10 @@ export function SettingsScreen({
                 <legend className="mb-2 text-xs font-medium text-muted">
                   {t("settings.integration.title")}
                 </legend>
-                {/* A native switch keeps keyboard and screen-reader semantics,
-                    the same pattern the MCP enable switch uses. Turning it on
-                    runs the connection test once, so the indicator reflects
-                    reality without an extra activation. */}
+                {/* A native switch keeps keyboard and screen-reader
+                    semantics. Turning it on runs the connection test once,
+                    so the indicator reflects reality without an extra
+                    activation. */}
                 <label className="flex w-fit cursor-pointer items-center gap-3 text-sm">
                   <input
                     type="checkbox"

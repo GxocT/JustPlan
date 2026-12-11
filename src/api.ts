@@ -174,14 +174,6 @@ export const api = {
     hasTauriIpc
       ? invoke<void>("start_service")
       : (mock(m => m.startService()) as Promise<void>),
-  setMcpEnabled: (enabled: boolean) =>
-    hasTauriIpc
-      ? invoke<McpStatusDto>("mcp_set_enabled", { enabled })
-      : (mock(m => m.setMcpEnabled(enabled)) as Promise<McpStatusDto>),
-  setMcpPort: (port: number) =>
-    hasTauriIpc
-      ? invoke<McpStatusDto>("mcp_set_port", { port })
-      : (mock(m => m.setMcpPort(port)) as Promise<McpStatusDto>),
   // Native file picker under Tauri: any file name is allowed, only the file
   // content decides whether it is a JustPlan database. The harness has no
   // filesystem, so it prompts for a simulated path instead.

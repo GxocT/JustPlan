@@ -90,21 +90,20 @@ pub struct WeekViewDto {
     pub days: Vec<DayColumnDto>,
 }
 
-/// The MCP listener state as the settings screen sees it. `error` carries a
-/// bind failure as a normal outcome: the switch stays consistent because
-/// `enabled` and `running` are already false.
+/// The MCP server status as the settings screen sees it, composed on the
+/// client (design D14): the endpoint is the server's static `/mcp`, the
+/// running flag is the liveness probe. `error` carries the probe's failure
+/// reason when the server does not answer.
 #[derive(Serialize, Deserialize, Clone, Debug, PartialEq)]
 #[serde(rename_all = "camelCase")]
 pub struct McpStatusDto {
-    /// The stored `mcp.enabled` preference.
-    pub enabled: bool,
-    /// The stored `mcp.port`, default 47821.
+    /// The server's MCP port, from its config.
     pub port: u16,
-    /// Whether the listener is currently bound.
+    /// Whether the server currently answers the liveness probe.
     pub running: bool,
     /// The endpoint URL shown in settings, e.g. `http://127.0.0.1:47821/mcp`.
     pub endpoint: String,
-    /// The last bind failure message, when there is one.
+    /// The probe's failure reason, when the server does not answer.
     pub error: Option<String>,
 }
 

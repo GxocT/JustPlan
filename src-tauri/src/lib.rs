@@ -296,7 +296,6 @@ impl AppState {
             ConnectionState::Unavailable { reason } => (false, Some(reason)),
         };
         Ok(McpStatusDto {
-            enabled: true,
             port: config.port,
             running,
             endpoint: format!("http://127.0.0.1:{}/mcp", config.port),
@@ -1040,7 +1039,6 @@ mod tests {
 
         let status = app_state.mcp_status().unwrap();
         let config = app_state.server.config().unwrap();
-        assert!(status.enabled, "the endpoint is the server itself now");
         assert!(status.running);
         assert_eq!(status.port, config.port);
         assert_eq!(

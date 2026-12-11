@@ -624,40 +624,19 @@ export function pickDirectory(): string | null {
   return trimmed === "" ? null : trimmed;
 }
 
-// MCP lifecycle mirror (ports.rs settings rules): there is no real listener in
-// the browser harness, so `running` simply tracks the stored preference. The
-// port range and the defaults match the backend commands.
-const MCP_ENABLED_KEY = "mcp.enabled";
-const MCP_PORT_KEY = "mcp.port";
+// MCP status mirror (composed client-side since the server took over the
+// endpoint): the harness has one fixed port, `running` tracks the scripted
+// server availability, and the error mirrors the outage reason — the same
+// shape the backend composes from the config and the liveness probe.
 const DEFAULT_MCP_PORT = 47821;
-const MIN_MCP_PORT = 1024;
-const MAX_MCP_PORT = 65535;
 
 export function mcpStatus(): McpStatusDto {
-  const enabled = state.settings[MCP_ENABLED_KEY] === "1";
-  const port = Number(state.settings[MCP_PORT_KEY] ?? DEFAULT_MCP_PORT);
   return {
-    enabled,
-    port,
-    running: enabled,
-    endpoint: `http://127.0.0.1:${port}/mcp`,
-    error: null,
+    port: DEFAULT_MCP_PORT,
+    running: serverStatusState.connected,
+    endpoint: `http://127.0.0.1:${DEFAULT_MCP_PORT}/mcp`,
+    error: serverStatusState.connected ? null : serverStatusState.reason,
   };
-}
-
-export function setMcpEnabled(enabled: boolean): McpStatusDto {
-  state.settings[MCP_ENABLED_KEY] = enabled ? "1" : "0";
-  persist();
-  return mcpStatus();
-}
-
-export function setMcpPort(port: number): McpStatusDto {
-  if (!Number.isInteger(port) || port < MIN_MCP_PORT || port > MAX_MCP_PORT) {
-    throw new Error(`port ${port} is outside the accepted range`);
-  }
-  state.settings[MCP_PORT_KEY] = String(port);
-  persist();
-  return mcpStatus();
 }
 
 // Server connection mirror: the harness's server is always "connected",
