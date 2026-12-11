@@ -20,6 +20,13 @@ use crate::server_http;
 /// How often the background thread probes the liveness endpoint.
 const POLL_INTERVAL: Duration = Duration::from_secs(2);
 
+/// How long [`ServerClient::ensure_server`] waits for a freshly started
+/// server to answer the liveness probe.
+const READY_TIMEOUT: Duration = Duration::from_secs(10);
+
+/// How often the readiness wait re-resolves the config and probes.
+const READY_POLL: Duration = Duration::from_millis(100);
+
 /// The folder the service mode keeps its data in, under `%ProgramData%`.
 const SERVICE_DATA_FOLDER: &str = "JustPlan";
 
@@ -53,6 +60,9 @@ type Resolve = Arc<dyn Fn() -> Result<ServerConfig, String> + Send + Sync>;
 
 pub struct ServerClient {
     mode: Mode,
+    /// The folder the portable server binary is spawned from. The production
+    /// client resolves it from the mode; a test points it at a fixture.
+    spawn_dir: Option<PathBuf>,
     resolve: Resolve,
     state: Arc<Mutex<ConnectionState>>,
     stop: Arc<AtomicBool>,
@@ -72,6 +82,17 @@ impl ServerClient {
     /// cadence. The production path uses [`ServerClient::start`]; tests pass
     /// stubs and a short interval.
     fn spawn(mode: Mode, resolve: Resolve, interval: Duration) -> Self {
+        Self::spawn_in(mode, resolve, interval, mode_dir(mode))
+    }
+
+    /// The full constructor: the spawn folder is injected so a test runs the
+    /// whole portable-startup flow against its own fixture folder.
+    fn spawn_in(
+        mode: Mode,
+        resolve: Resolve,
+        interval: Duration,
+        spawn_dir: Option<PathBuf>,
+    ) -> Self {
         let state = Arc::new(Mutex::new(ConnectionState::Unavailable {
             reason: "the server has not been reached yet".to_string(),
         }));
@@ -89,6 +110,7 @@ impl ServerClient {
         };
         Self {
             mode,
+            spawn_dir,
             resolve,
             state,
             stop,
@@ -115,6 +137,46 @@ impl ServerClient {
         let outcome = probe(&self.resolve);
         *self.state.lock().unwrap_or_else(|error| error.into_inner()) = outcome.clone();
         outcome
+    }
+
+    /// Brings a server up and connected. A running server — started by this
+    /// or another client — is reused untouched. Only in portable mode, when
+    /// nobody answers, the server binary is spawned detached from the client
+    /// folder (design D8); the service mode never starts a portable server
+    /// and reports why it stays unavailable.
+    pub fn ensure_server(&self) -> Result<(), String> {
+        if matches!(self.refresh(), ConnectionState::Connected { .. }) {
+            return Ok(());
+        }
+        if self.mode != Mode::Portable {
+            return Err(
+                "the service is installed but not running; start it from Windows".to_string(),
+            );
+        }
+        let dir = self
+            .spawn_dir
+            .as_ref()
+            .ok_or_else(|| "the server location could not be resolved".to_string())?;
+        crate::server_process::spawn(dir)?;
+        self.wait_until_ready()
+    }
+
+    /// Waits for the started server: the config appears on its first start,
+    /// then the liveness probe answers. The state is refreshed every round,
+    /// so the UI sees the transition as soon as the server is up.
+    fn wait_until_ready(&self) -> Result<(), String> {
+        let deadline = Instant::now() + READY_TIMEOUT;
+        loop {
+            if matches!(self.refresh(), ConnectionState::Connected { .. }) {
+                return Ok(());
+            }
+            if Instant::now() >= deadline {
+                return Err(
+                    "the server did not answer the liveness probe in time".to_string(),
+                );
+            }
+            std::thread::sleep(READY_POLL);
+        }
     }
 
     /// Calls one server operation: `POST /api/{operation}` with the token
@@ -280,6 +342,8 @@ mod tests {
     use super::*;
     use crate::server_test_stub::{Behavior, Stub, response};
     use serde_json::json;
+    use std::fs;
+    use std::path::Path;
 
     fn resolve_config(port: u16) -> Resolve {
         Arc::new(move || -> Result<ServerConfig, String> {
@@ -537,5 +601,150 @@ mod tests {
         std::thread::sleep(Duration::from_millis(300));
         assert_eq!(stub.requests().len(), before, "the probe thread outlived the client");
         stub.stop();
+    }
+
+    /// The workspace server binary, built on demand so this integration test
+    /// is self-contained.
+    fn server_binary() -> PathBuf {
+        let manifest = Path::new(env!("CARGO_MANIFEST_DIR"));
+        let profile = if cfg!(debug_assertions) { "debug" } else { "release" };
+        let exe = manifest
+            .join("target")
+            .join(profile)
+            .join(crate::server_process::SERVER_BINARY);
+        if exe.is_file() {
+            return exe;
+        }
+        let output = std::process::Command::new("cargo")
+            .args(["build", "-p", "justplan-server", "--quiet"])
+            .current_dir(manifest)
+            .output()
+            .expect("cargo must run to build the server binary");
+        assert!(
+            output.status.success(),
+            "cargo build -p justplan-server failed:\n{}",
+            String::from_utf8_lossy(&output.stderr)
+        );
+        assert!(
+            exe.is_file(),
+            "the server binary is still missing at {}",
+            exe.display()
+        );
+        exe
+    }
+
+    /// A loopback port that is free at this moment: bind, read, drop.
+    fn free_port() -> u16 {
+        let probe = std::net::TcpListener::bind(("127.0.0.1", 0)).unwrap();
+        let port = probe.local_addr().unwrap().port();
+        drop(probe);
+        port
+    }
+
+    /// The client folder the integration test runs against: the real server
+    /// binary with a config pinning an ephemeral port and a valid token, so
+    /// the test never collides with a server the developer runs.
+    fn client_folder(tag: &str) -> PathBuf {
+        let dir = justplan_core::db::temp_dir(tag).join("client");
+        fs::create_dir_all(&dir).unwrap();
+        fs::copy(
+            server_binary(),
+            dir.join(crate::server_process::SERVER_BINARY),
+        )
+        .unwrap();
+        fs::write(
+            dir.join(justplan_core::server_config::CONFIG_FILE_NAME),
+            json!({ "token": "ab".repeat(32), "port": free_port() }).to_string(),
+        )
+        .unwrap();
+        dir
+    }
+
+    /// The production resolver shape, pointed at the test's client folder.
+    fn resolver_for(dir: PathBuf) -> Resolve {
+        Arc::new(move || -> Result<ServerConfig, String> {
+            match server_config::read_from(&dir) {
+                ConfigRead::Loaded(config) => Ok(config),
+                ConfigRead::Missing => Err("no server config yet".to_string()),
+                ConfigRead::Corrupt(error) => {
+                    Err(format!("the server config is unreadable: {error}"))
+                }
+            }
+        })
+    }
+
+    #[test]
+    fn the_first_client_starts_the_server_and_the_second_reuses_it() {
+        let dir = client_folder("portable-startup");
+        let resolve = resolver_for(dir.clone());
+
+        // The first client finds nobody answering and starts the server from
+        // its folder.
+        let first = ServerClient::spawn_in(
+            Mode::Portable,
+            Arc::clone(&resolve),
+            Duration::from_millis(200),
+            Some(dir.clone()),
+        );
+        assert!(matches!(first.state(), ConnectionState::Unavailable { .. }));
+        first
+            .ensure_server()
+            .expect("the first client must start the server");
+        assert!(
+            matches!(first.state(), ConnectionState::Connected { .. }),
+            "{:?}",
+            first.state()
+        );
+
+        // The second client probes, finds the running server and reuses it —
+        // no second process: the log names exactly one start and no
+        // "already running" exit.
+        let second = ServerClient::spawn_in(
+            Mode::Portable,
+            Arc::clone(&resolve),
+            Duration::from_millis(200),
+            Some(dir.clone()),
+        );
+        second
+            .ensure_server()
+            .expect("the second client must connect");
+        assert!(matches!(second.state(), ConnectionState::Connected { .. }));
+        let log = fs::read_to_string(dir.join("planner.log")).unwrap();
+        assert_eq!(log.matches("server started").count(), 1, "{log}");
+        assert!(
+            !log.contains("another server is already running"),
+            "{log}"
+        );
+
+        // Closing both clients leaves the server running (design D8).
+        drop(first);
+        drop(second);
+        std::thread::sleep(Duration::from_millis(300));
+        let config = match server_config::read_from(&dir) {
+            ConfigRead::Loaded(config) => config,
+            other => panic!("the server config disappeared: {other:?}"),
+        };
+        let answer = server_http::request(config.port, "GET", "/api/health", None, None).unwrap();
+        assert_eq!(answer.status, 200);
+
+        // Stop it the only clean way: the authenticated shutdown.
+        let answer = server_http::request(
+            config.port,
+            "POST",
+            "/api/shutdown",
+            Some(&config.token),
+            Some(b"{}"),
+        )
+        .unwrap();
+        assert_eq!(answer.status, 200);
+    }
+
+    #[test]
+    fn the_service_mode_never_starts_a_portable_server() {
+        let client =
+            ServerClient::spawn(Mode::Service, resolve_missing(), Duration::from_millis(50));
+        let error = client.ensure_server().unwrap_err();
+        assert!(error.contains("service"), "{error}");
+        assert!(matches!(client.state(), ConnectionState::Unavailable { .. }));
     }
 }

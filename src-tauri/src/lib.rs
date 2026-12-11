@@ -3,6 +3,7 @@ mod mcp_justplan;
 mod opencode;
 pub mod server_client;
 mod server_http;
+mod server_process;
 mod service_mode;
 
 #[cfg(test)]
