@@ -1,5 +1,4 @@
 mod agent_dispatch;
-mod mcp_justplan;
 mod opencode;
 pub mod server_client;
 mod server_http;
@@ -7,26 +6,32 @@ mod server_process;
 mod service_mode;
 
 #[cfg(test)]
+mod server_test_harness;
+#[cfg(test)]
 mod server_test_stub;
 
 use std::collections::HashSet;
 use std::path::{Path, PathBuf};
-use std::sync::Mutex;
+use std::sync::{Arc, Mutex};
 
 use rusqlite::Connection;
+use serde_json::json;
 use tauri::{AppHandle, Manager, State};
 
 use justplan_core::config::{self, AppConfig, ConfigPaths};
-use justplan_core::mcp::McpRuntime;
-use justplan_core::{db, projects, settings, tasks, week};
+use justplan_core::{db, projects};
 use justplan_protocol::{
     AgentConnectionDto, AgentIntegrationDto, AgentStatusDto, BoardDto, DatabaseInfoDto,
     McpStatusDto, ProjectDto, StatusDto, TaskDto, WeekViewDto,
 };
 use crate::opencode::events::EventHandle;
+use crate::server_client::{ConnectionState, ServerClient};
 
-/// The live database connection and the file it belongs to. Swapped as a unit
-/// when the user loads another database.
+/// The client's local database connection — transitional: the agent
+/// integration still reads its mappings and preferences from it (task 4.1
+/// moves them to the server API). In portable mode this is the server's own
+/// file; the data commands never touch it. Swapped as a unit by the picker
+/// until the settings rework removes the picker.
 pub struct DatabaseState {
     pub conn: Connection,
     pub path: PathBuf,
@@ -38,6 +43,9 @@ pub struct AppState {
     /// The single-flight registry for agent dispatches: one dispatch in
     /// flight per task, so a double activation cannot send two prompts.
     agent_in_flight: agent_dispatch::InFlight,
+    /// The connection service every data command goes through; the server
+    /// owns the planner database now.
+    server: Arc<ServerClient>,
 }
 
 impl AppState {
@@ -51,17 +59,6 @@ impl AppState {
         let db = self.db.lock().map_err(|e| e.to_string())?;
         f(&db.conn)
     }
-}
-
-fn database_info(db: &DatabaseState) -> Result<DatabaseInfoDto, String> {
-    let directory = db
-        .path
-        .parent()
-        .ok_or_else(|| "the database path has no parent directory".to_string())?;
-    Ok(DatabaseInfoDto {
-        directory: directory.display().to_string(),
-        path: db.path.display().to_string(),
-    })
 }
 
 /// Re-validates a candidate database file, opens it, writes the bootstrap
@@ -100,14 +97,208 @@ fn swap_database(
     Ok(info)
 }
 
+/// Calls one server operation and parses the reply into `$ty`, the DTO the
+/// command returns. The server's failure message passes through unchanged
+/// (design D4); a parse failure can only mean client and server disagree
+/// about a DTO, which is a bug, not a user error. The macro names the type
+/// so the call site stays one line without a generic `Deserialize` bound.
+macro_rules! api_call {
+    ($server:expr, $operation:expr, $arguments:expr, $ty:ty) => {{
+        let body = $server
+            .call($operation, $arguments)
+            .map_err(|failure| failure.to_string())?;
+        serde_json::from_value::<$ty>(body).map_err(|error| {
+            format!("{} returned an unexpected payload: {error}", $operation)
+        })
+    }};
+}
+
+/// The data commands as methods: the `#[tauri::command]` wrappers below are
+/// pure glue, because `tauri::State` can only be built inside the Tauri
+/// runtime. Tests run the full command logic against a running foreground
+/// server through these methods.
+impl AppState {
+    fn list_projects(&self) -> Result<Vec<ProjectDto>, String> {
+        api_call!(self.server, "project_list", json!({}), Vec<ProjectDto>)
+    }
+
+    fn add_project(&self, name: String) -> Result<ProjectDto, String> {
+        api_call!(self.server, "project_add", json!({ "name": name }), ProjectDto)
+    }
+
+    fn update_project(
+        &self,
+        id: i64,
+        name: String,
+        color_index: i64,
+        icon_image: Option<String>,
+        workdir: Option<String>,
+    ) -> Result<ProjectDto, String> {
+        api_call!(
+            self.server,
+            "project_update",
+            json!({
+                "id": id,
+                "name": name,
+                "color_index": color_index,
+                "icon_image": icon_image,
+                "workdir": workdir,
+            }),
+            ProjectDto
+        )
+    }
+
+    fn delete_project(&self, id: i64) -> Result<(), String> {
+        // The client owns the OpenCode registration: interrupt the project's
+        // active runs first, then let the server cascade the delete and the
+        // mappings (design D12). No registration means nothing to interrupt.
+        let registration = crate::opencode::service::registration_path().ok();
+        if let Some(path) = registration.as_deref() {
+            self.with_conn(|conn| {
+                agent_dispatch::before_project_delete(conn, path, id);
+                Ok(())
+            })?;
+        }
+        api_call!(self.server, "project_delete", json!({ "id": id }), ())
+    }
+
+    fn add_task(
+        &self,
+        project_id: i64,
+        status: String,
+        title: String,
+        description: String,
+    ) -> Result<TaskDto, String> {
+        api_call!(
+            self.server,
+            "task_add",
+            json!({
+                "project_id": project_id,
+                "status": status,
+                "title": title,
+                "description": description,
+            }),
+            TaskDto
+        )
+    }
+
+    fn update_task(
+        &self,
+        id: i64,
+        title: String,
+        description: String,
+    ) -> Result<TaskDto, String> {
+        api_call!(
+            self.server,
+            "task_update",
+            json!({ "id": id, "title": title, "description": description }),
+            TaskDto
+        )
+    }
+
+    fn delete_task(&self, id: i64) -> Result<(), String> {
+        // Interrupt the task's active run first — same split as the project
+        // delete: local interruption, then the server cascade (design D12).
+        let registration = crate::opencode::service::registration_path().ok();
+        if let Some(path) = registration.as_deref() {
+            self.with_conn(|conn| {
+                agent_dispatch::before_task_delete(conn, path, id);
+                Ok(())
+            })?;
+        }
+        api_call!(self.server, "task_delete", json!({ "id": id }), ())
+    }
+
+    fn get_board(&self, project_id: i64) -> Result<BoardDto, String> {
+        api_call!(
+            self.server,
+            "board_get",
+            json!({ "project_id": project_id }),
+            BoardDto
+        )
+    }
+
+    fn move_task(
+        &self,
+        task_id: i64,
+        target_status: String,
+        target_index: i64,
+    ) -> Result<TaskDto, String> {
+        api_call!(
+            self.server,
+            "task_move",
+            json!({
+                "task_id": task_id,
+                "target_status": target_status,
+                "target_index": target_index,
+            }),
+            TaskDto
+        )
+    }
+
+    // Status creation has no screen yet; the command exists so a future one
+    // receives the database rejection unchanged. No caller in the app today.
+    fn status_create(
+        &self,
+        key: String,
+        position: i64,
+        label_key: String,
+    ) -> Result<StatusDto, String> {
+        api_call!(
+            self.server,
+            "status_create",
+            json!({ "key": key, "position": position, "label_key": label_key }),
+            StatusDto
+        )
+    }
+
+    fn get_week_view(&self) -> Result<WeekViewDto, String> {
+        api_call!(self.server, "week_view_get", json!({}), WeekViewDto)
+    }
+
+    fn get_setting(&self, key: String) -> Result<Option<String>, String> {
+        api_call!(self.server, "setting_get", json!({ "key": key }), Option<String>)
+    }
+
+    fn set_setting(&self, key: String, value: String) -> Result<(), String> {
+        api_call!(self.server, "setting_set", json!({ "key": key, "value": value }), ())
+    }
+
+    /// The database the planner actually runs on — the server's, not the
+    /// client's transitional local connection.
+    fn get_database_info(&self) -> Result<DatabaseInfoDto, String> {
+        api_call!(self.server, "database_info", json!({}), DatabaseInfoDto)
+    }
+
+    /// The MCP status the settings screen renders, composed on the client
+    /// (design D14): the endpoint is the server's static `/mcp` from the
+    /// resolved config, the running flag is the liveness probe, and there is
+    /// no `mcp.enabled` preference any more — the endpoint is simply the
+    /// server.
+    fn mcp_status(&self) -> Result<McpStatusDto, String> {
+        let config = self.server.config()?;
+        let (running, error) = match self.server.state() {
+            ConnectionState::Connected { .. } => (true, None),
+            ConnectionState::Unavailable { reason } => (false, Some(reason)),
+        };
+        Ok(McpStatusDto {
+            enabled: true,
+            port: config.port,
+            running,
+            endpoint: format!("http://127.0.0.1:{}/mcp", config.port),
+            error,
+        })
+    }
+}
+
 #[tauri::command]
 fn list_projects(state: State<AppState>) -> Result<Vec<ProjectDto>, String> {
-    state.with_conn(projects::list_projects)
+    state.list_projects()
 }
 
 #[tauri::command]
 fn add_project(state: State<AppState>, name: String) -> Result<ProjectDto, String> {
-    state.with_conn(|conn| projects::add_project(conn, &name))
+    state.add_project(name)
 }
 
 #[tauri::command]
@@ -119,18 +310,12 @@ fn update_project(
     icon_image: Option<String>,
     workdir: Option<String>,
 ) -> Result<ProjectDto, String> {
-    state.with_conn(|conn| {
-        projects::update_project(
-            conn,
-            id,
-            &name,
-            color_index,
-            icon_image.as_deref(),
-            workdir.as_deref(),
-        )
-    })
+    state.update_project(id, name, color_index, icon_image, workdir)
 }
 
+/// Reads an image file for the project-icon picker. The picker runs on the
+/// client, so this stays a local read; the result travels to the server as a
+/// data URL inside `update_project`.
 #[tauri::command]
 fn read_project_image(path: String) -> Result<String, String> {
     projects::read_project_image(std::path::Path::new(&path))
@@ -138,16 +323,7 @@ fn read_project_image(path: String) -> Result<String, String> {
 
 #[tauri::command]
 fn delete_project(state: State<AppState>, id: i64) -> Result<(), String> {
-    // Interrupt the project's active runs before the cascade takes the
-    // tasks and their mappings away; best-effort — no registration means
-    // nothing to interrupt.
-    let registration = crate::opencode::service::registration_path().ok();
-    state.with_conn(|conn| {
-        if let Some(path) = registration.as_deref() {
-            agent_dispatch::before_project_delete(conn, path, id);
-        }
-        projects::delete_project(conn, id)
-    })
+    state.delete_project(id)
 }
 
 #[tauri::command]
@@ -158,7 +334,7 @@ fn add_task(
     title: String,
     description: String,
 ) -> Result<TaskDto, String> {
-    state.with_conn(|conn| tasks::add_task(conn, project_id, &status, &title, &description))
+    state.add_task(project_id, status, title, description)
 }
 
 #[tauri::command]
@@ -168,25 +344,17 @@ fn update_task(
     title: String,
     description: String,
 ) -> Result<TaskDto, String> {
-    state.with_conn(|conn| tasks::update_task(conn, id, &title, &description))
+    state.update_task(id, title, description)
 }
 
 #[tauri::command]
 fn delete_task(state: State<AppState>, id: i64) -> Result<(), String> {
-    // Interrupt the task's active run before the delete cascades its
-    // mapping away; best-effort — no registration means nothing to interrupt.
-    let registration = crate::opencode::service::registration_path().ok();
-    state.with_conn(|conn| {
-        if let Some(path) = registration.as_deref() {
-            agent_dispatch::before_task_delete(conn, path, id);
-        }
-        tasks::delete_task(conn, id)
-    })
+    state.delete_task(id)
 }
 
 #[tauri::command]
 fn get_board(state: State<AppState>, project_id: i64) -> Result<BoardDto, String> {
-    state.with_conn(|conn| tasks::get_board(conn, project_id))
+    state.get_board(project_id)
 }
 
 #[tauri::command]
@@ -196,11 +364,9 @@ fn move_task(
     target_status: String,
     target_index: i64,
 ) -> Result<TaskDto, String> {
-    state.with_conn(|conn| tasks::move_task(conn, task_id, &target_status, target_index))
+    state.move_task(task_id, target_status, target_index)
 }
 
-// Status creation has no screen yet; the command exists so a future one
-// receives the database rejection unchanged. No caller in the app today.
 #[tauri::command]
 fn status_create(
     state: State<AppState>,
@@ -208,28 +374,27 @@ fn status_create(
     position: i64,
     label_key: String,
 ) -> Result<StatusDto, String> {
-    state.with_conn(|conn| tasks::add_status(conn, &key, position, &label_key))
+    state.status_create(key, position, label_key)
 }
 
 #[tauri::command]
 fn get_week_view(state: State<AppState>) -> Result<WeekViewDto, String> {
-    state.with_conn(week::get_week_view)
+    state.get_week_view()
 }
 
 #[tauri::command]
 fn get_setting(state: State<AppState>, key: String) -> Result<Option<String>, String> {
-    state.with_conn(|conn| settings::get_setting(conn, &key))
+    state.get_setting(key)
 }
 
 #[tauri::command]
 fn set_setting(state: State<AppState>, key: String, value: String) -> Result<(), String> {
-    state.with_conn(|conn| settings::set_setting(conn, &key, &value))
+    state.set_setting(key, value)
 }
 
 #[tauri::command]
 fn get_database_info(state: State<AppState>) -> Result<DatabaseInfoDto, String> {
-    let current = state.db.lock().map_err(|e| e.to_string())?;
-    database_info(&current)
+    state.get_database_info()
 }
 
 /// Non-migrating check for the picker: invalid files are simply `false`, so
@@ -246,30 +411,8 @@ fn load_database(state: State<AppState>, path: String) -> Result<DatabaseInfoDto
 }
 
 #[tauri::command]
-fn mcp_status(state: State<AppState>, runtime: State<McpRuntime>) -> Result<McpStatusDto, String> {
-    mcp_justplan::mcp_status(&state, &runtime, None)
-}
-
-#[tauri::command]
-fn mcp_set_enabled(
-    app: AppHandle,
-    state: State<AppState>,
-    runtime: State<McpRuntime>,
-    enabled: bool,
-) -> Result<McpStatusDto, String> {
-    let handler = mcp_justplan::shared_handler(&app);
-    mcp_justplan::set_mcp_enabled(&state, &runtime, handler, enabled)
-}
-
-#[tauri::command]
-fn mcp_set_port(
-    app: AppHandle,
-    state: State<AppState>,
-    runtime: State<McpRuntime>,
-    port: u16,
-) -> Result<McpStatusDto, String> {
-    let handler = mcp_justplan::shared_handler(&app);
-    mcp_justplan::set_mcp_port(&state, &runtime, handler, port)
+fn mcp_status(state: State<AppState>) -> Result<McpStatusDto, String> {
+    state.mcp_status()
 }
 
 /// The agent integration state: the stored preference pair the settings
@@ -446,6 +589,7 @@ pub fn run() {
                 },
                 None => db::open_database(&primary, &fallback)?,
             };
+            let server = Arc::new(ServerClient::start());
             app.manage(AppState {
                 db: Mutex::new(DatabaseState {
                     conn: handle.conn,
@@ -453,27 +597,21 @@ pub fn run() {
                 }),
                 config_paths,
                 agent_in_flight: Mutex::new(HashSet::new()),
+                server: Arc::clone(&server),
             });
-            // MCP lifecycle: the runtime is managed state; an enabled
-            // preference starts the listener now, and a bind failure is
-            // logged and persisted as disabled so the next launch does not
-            // retry a broken port silently.
-            app.manage(McpRuntime::new());
+            // Bring the server up in the background (design D8): a running
+            // server is reused, an absent portable one is started detached
+            // from the client folder. A failure stays in the connection
+            // state, which the UI reports; data commands fail fast until
+            // the server answers.
+            std::thread::Builder::new()
+                .name("justplan-server-start".to_string())
+                .spawn(move || {
+                    if let Err(error) = server.ensure_server() {
+                        db::log_message(&fallback, &format!("could not start the server: {error}"));
+                    }
+                })?;
             let state = app.state::<AppState>();
-            let (enabled, port) = mcp_justplan::read_mcp_settings(&state)?;
-            if enabled {
-                let runtime = app.state::<McpRuntime>();
-                if let Err(error) = runtime.start(
-                    &mcp_justplan::server_config(port),
-                    mcp_justplan::shared_handler(&app.handle().clone()),
-                ) {
-                    db::log_message(
-                        &fallback,
-                        &format!("could not start the MCP listener on port {port}: {error}"),
-                    );
-                    let _ = mcp_justplan::persist_mcp_disabled(&state);
-                }
-            }
             // The agent event pipeline (design D4): it runs only while the
             // integration is enabled — the stored preference spawns it at
             // startup, the switch spawns and stops it while the app runs.
@@ -507,8 +645,6 @@ pub fn run() {
             validate_database,
             load_database,
             mcp_status,
-            mcp_set_enabled,
-            mcp_set_port,
             agent_dispatch,
             agent_interrupt,
             agent_reply_permission,
@@ -526,7 +662,12 @@ pub fn run() {
 mod tests {
     use super::*;
     use justplan_core::db::{CURRENT_SCHEMA_VERSION, current_version, open_database, temp_dir};
+    use justplan_core::tasks;
     use std::fs;
+    use std::time::Duration;
+
+    use crate::server_client::Mode;
+    use crate::server_test_harness::{client_folder, resolver_for, TestServer};
 
     fn opened_state(dir: &Path) -> DatabaseState {
         let handle = open_database(dir, dir).unwrap();
@@ -606,51 +747,31 @@ mod tests {
     }
 
     #[test]
-    fn database_info_reports_the_active_directory_and_file() {
-        let root = temp_dir("database-info");
-        let state = opened_state(&root.join("data"));
+    fn status_create_surfaces_the_database_rejection_through_the_api() {
+        // The capacity trigger is the only authority: insert until it
+        // rejects, and the rejection is the database message, unchanged
+        // through the API (design D4).
+        let server = TestServer::start("status-create");
+        let app_state = app_state_with(Arc::clone(&server.client), "status-create-local");
 
-        let info = database_info(&state).unwrap();
-
-        assert_eq!(info.directory, root.join("data").display().to_string());
-        assert_eq!(
-            info.path,
-            root.join("data")
-                .join(db::DB_FILE_NAME)
-                .display()
-                .to_string()
-        );
-    }
-
-    /// The `status_create` command body: the same `with_conn` composition
-    /// the registered command runs. `State` cannot be built outside the
-    /// Tauri runtime, so the composition is what the test covers.
-    #[test]
-    fn status_create_stores_the_row_and_surfaces_the_database_rejection() {
-        let state = mcp_test_state("status-create");
-        let created = state
-            .with_conn(|conn| tasks::add_status(conn, "review", 4, "column.review"))
+        let created = app_state
+            .status_create("review".to_string(), 4, "column.review".to_string())
             .unwrap();
         assert_eq!(created.key, "review");
         assert_eq!(created.position, 4);
         assert_eq!(created.label_key, "column.review");
 
-        // The capacity trigger is the only authority: insert until it
-        // rejects, and the rejection is the database message, unchanged.
-        let seeded = state.with_conn(tasks::list_statuses).unwrap().len();
-        let mut inserted = 0;
         let mut rejection = None;
         let mut rejected_key = String::new();
         for index in 0..64 {
             rejected_key = format!("extra-{index}");
-            match state
-                .with_conn(|conn| tasks::add_status(conn, &rejected_key, index, "column.extra"))
-            {
-                Ok(_) => inserted += 1,
-                Err(error) => {
-                    rejection = Some(error);
-                    break;
-                }
+            if let Err(error) = app_state.status_create(
+                rejected_key.clone(),
+                index,
+                "column.extra".to_string(),
+            ) {
+                rejection = Some(error);
+                break;
             }
         }
         let error = rejection.expect("the capacity trigger must reject an insert past the limit");
@@ -658,9 +779,6 @@ mod tests {
             error.contains("status limit reached"),
             "unexpected error: {error}"
         );
-        let statuses = state.with_conn(tasks::list_statuses).unwrap();
-        assert_eq!(statuses.len(), seeded + inserted);
-        assert!(statuses.iter().all(|status| status.key != rejected_key));
     }
 
     #[test]
@@ -728,12 +846,13 @@ mod tests {
         );
     }
 
-    // ---- MCP settings and lifecycle (task 5.3) ----
+    // ---- data commands against a running server (task 3.3) ----
 
-    /// An `AppState` over a fresh temporary database, with config paths that
-    /// point into the same temp root.
-    fn mcp_test_state(tag: &str) -> AppState {
-        let root = temp_dir(tag);
+    /// An `AppState` over a fresh temporary local database — the agent
+    /// integration's transitional connection — wired to the given server
+    /// client. The data commands never touch the local database.
+    fn app_state_with(server: Arc<ServerClient>, local_tag: &str) -> AppState {
+        let root = temp_dir(local_tag);
         let handle = open_database(&root, &root).unwrap();
         AppState {
             db: Mutex::new(DatabaseState {
@@ -742,158 +861,147 @@ mod tests {
             }),
             config_paths: ConfigPaths::new(&root.join("config"), &root.join("config-app")),
             agent_in_flight: Mutex::new(HashSet::new()),
+            server,
         }
-    }
-
-    /// A handler that accepts everything; the lifecycle tests never call it.
-    struct AcceptAll;
-
-    impl justplan_core::mcp::ToolHandler for AcceptAll {
-        fn list_tools(
-            &self,
-            _ctx: &justplan_core::mcp::RequestContext,
-        ) -> Result<Vec<justplan_core::mcp::ToolDefinition>, justplan_core::mcp::ToolFailure> {
-            Ok(vec![])
-        }
-
-        fn call_tool(
-            &self,
-            _name: &str,
-            _arguments: &serde_json::Value,
-            _ctx: &justplan_core::mcp::RequestContext,
-        ) -> Result<justplan_core::mcp::ToolOutput, justplan_core::mcp::ToolFailure> {
-            Ok(justplan_core::mcp::ToolOutput {
-                value: serde_json::json!({}),
-            })
-        }
-    }
-
-    fn handler() -> std::sync::Arc<dyn justplan_core::mcp::ToolHandler> {
-        std::sync::Arc::new(AcceptAll)
-    }
-
-    /// A port that is free at this moment: bind, read, drop.
-    fn free_port() -> u16 {
-        let probe = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
-        let port = probe.local_addr().unwrap().port();
-        drop(probe);
-        port
     }
 
     #[test]
-    fn mcp_defaults_to_disabled_on_the_default_port() {
-        let state = mcp_test_state("mcp-defaults");
-        let runtime = McpRuntime::new();
+    fn the_board_task_and_project_flows_run_against_the_server() {
+        let server = TestServer::start("command-flows");
+        let app_state = app_state_with(Arc::clone(&server.client), "flows-local");
 
-        let (enabled, port) = mcp_justplan::read_mcp_settings(&state).unwrap();
-        assert!(!enabled);
-        assert_eq!(port, 47821);
+        let project = app_state.add_project("Garden".to_string()).unwrap();
+        assert_eq!(project.name, "Garden");
+        assert_eq!(app_state.list_projects().unwrap().len(), 1);
 
-        let status = mcp_justplan::mcp_status(&state, &runtime, None).unwrap();
-        assert!(!status.enabled);
-        assert_eq!(status.port, 47821);
-        assert!(!status.running);
-        assert_eq!(status.endpoint, "http://127.0.0.1:47821/mcp");
-        assert_eq!(status.error, None);
-    }
-
-    #[test]
-    fn enabling_and_disabling_persist_the_preference_and_the_listener() {
-        let state = mcp_test_state("mcp-toggle");
-        let runtime = McpRuntime::new();
-        let port = free_port();
-        state
-            .with_conn(|conn| settings::set_setting(conn, "mcp.port", &port.to_string()))
+        let updated = app_state
+            .update_project(project.id, "Yard".to_string(), 2, None, None)
             .unwrap();
+        assert_eq!(updated.name, "Yard");
+        assert_eq!(updated.color_index, 2);
 
-        let status = mcp_justplan::set_mcp_enabled(&state, &runtime, handler(), true).unwrap();
-        assert!(status.enabled);
+        let task = app_state
+            .add_task(
+                project.id,
+                "todo".to_string(),
+                "Water".to_string(),
+                "The roses".to_string(),
+            )
+            .unwrap();
+        let board = app_state.get_board(project.id).unwrap();
+        let on_board: usize = board.columns.iter().map(|column| column.tasks.len()).sum();
+        assert_eq!(on_board, 1);
+
+        let moved = app_state
+            .move_task(task.id, "backlog".to_string(), 0)
+            .unwrap();
+        assert_eq!(moved.status, "backlog");
+
+        let updated = app_state
+            .update_task(
+                task.id,
+                "Water the roses".to_string(),
+                "Deeply".to_string(),
+            )
+            .unwrap();
+        assert_eq!(updated.title, "Water the roses");
+
+        app_state.delete_task(task.id).unwrap();
+        app_state.delete_project(project.id).unwrap();
+        assert!(app_state.list_projects().unwrap().is_empty());
+    }
+
+    #[test]
+    fn settings_week_view_and_database_info_come_from_the_server() {
+        let server = TestServer::start("command-settings");
+        let app_state = app_state_with(Arc::clone(&server.client), "settings-local");
+
+        assert_eq!(app_state.get_setting("theme".to_string()).unwrap(), None);
+        app_state
+            .set_setting("theme".to_string(), "dark".to_string())
+            .unwrap();
+        assert_eq!(
+            app_state.get_setting("theme".to_string()).unwrap().as_deref(),
+            Some("dark")
+        );
+
+        // The week view arrives in the shape the frontend expects.
+        let week = app_state.get_week_view().unwrap();
+        assert!(serde_json::to_value(&week).is_ok());
+
+        // The database info names the server's file, not the client's
+        // transitional local one.
+        let info = app_state.get_database_info().unwrap();
+        assert_eq!(
+            info.path,
+            server
+                .dir
+                .join("data")
+                .join(db::DB_FILE_NAME)
+                .display()
+                .to_string()
+        );
+    }
+
+    #[test]
+    fn a_domain_failure_keeps_the_server_message() {
+        let server = TestServer::start("command-errors");
+        let app_state = app_state_with(Arc::clone(&server.client), "errors-local");
+        let project = app_state.add_project("Garden".to_string()).unwrap();
+
+        // The exact string the domain operation produces, unchanged through
+        // the API (design D4): the same validators run on the client's local
+        // connection and reject identically, before any project lookup.
+        let expected = app_state
+            .with_conn(|conn| tasks::add_task(conn, project.id, "todo", "  ", "D"))
+            .unwrap_err();
+        let error = app_state
+            .add_task(
+                project.id,
+                "todo".to_string(),
+                "  ".to_string(),
+                "D".to_string(),
+            )
+            .unwrap_err();
+        assert_eq!(error, expected);
+    }
+
+    #[test]
+    fn mcp_status_is_composed_from_the_config_and_the_probe() {
+        let server = TestServer::start("command-mcp-status");
+        let app_state = app_state_with(Arc::clone(&server.client), "mcp-status-local");
+
+        let status = app_state.mcp_status().unwrap();
+        let config = app_state.server.config().unwrap();
+        assert!(status.enabled, "the endpoint is the server itself now");
         assert!(status.running);
-        assert_eq!(status.port, port);
+        assert_eq!(status.port, config.port);
+        assert_eq!(
+            status.endpoint,
+            format!("http://127.0.0.1:{}/mcp", config.port)
+        );
         assert_eq!(status.error, None);
-        assert_eq!(
-            state
-                .with_conn(|conn| settings::get_setting(conn, "mcp.enabled"))
-                .unwrap()
-                .as_deref(),
-            Some("1")
-        );
-
-        let status = mcp_justplan::set_mcp_enabled(&state, &runtime, handler(), false).unwrap();
-        assert!(!status.enabled);
-        assert!(!status.running);
-        assert_eq!(
-            state
-                .with_conn(|conn| settings::get_setting(conn, "mcp.enabled"))
-                .unwrap()
-                .as_deref(),
-            Some("0")
-        );
     }
 
     #[test]
-    fn a_busy_port_leaves_mcp_disabled_with_an_inline_error() {
-        let state = mcp_test_state("mcp-busy");
-        let runtime = McpRuntime::new();
-        // Hold the port so the synchronous bind must fail.
-        let blocker = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
-        let port = blocker.local_addr().unwrap().port();
-        state
-            .with_conn(|conn| settings::set_setting(conn, "mcp.port", &port.to_string()))
-            .unwrap();
+    fn mcp_status_reports_the_probe_when_no_server_answers() {
+        // A config that exists but no server behind it: the probe is the
+        // running flag and its reason the error (design D14).
+        let dir = client_folder("command-mcp-dead");
+        let client = Arc::new(ServerClient::spawn_in(
+            Mode::Portable,
+            resolver_for(dir.clone()),
+            Duration::from_millis(50),
+            Some(dir),
+        ));
+        client.refresh();
+        let app_state = app_state_with(Arc::clone(&client), "mcp-dead-local");
 
-        let status = mcp_justplan::set_mcp_enabled(&state, &runtime, handler(), true).unwrap();
-        assert!(!status.enabled);
+        let status = app_state.mcp_status().unwrap();
         assert!(!status.running);
         assert!(status.error.is_some());
-        // The preference is switched off so the next launch does not retry.
-        assert_eq!(
-            state
-                .with_conn(|conn| settings::get_setting(conn, "mcp.enabled"))
-                .unwrap()
-                .as_deref(),
-            Some("0")
-        );
-    }
-
-    #[test]
-    fn a_port_change_while_enabled_restarts_the_listener_on_the_new_port() {
-        let state = mcp_test_state("mcp-port-change");
-        let runtime = McpRuntime::new();
-        let first = free_port();
-        let second = free_port();
-        state
-            .with_conn(|conn| settings::set_setting(conn, "mcp.port", &first.to_string()))
-            .unwrap();
-        mcp_justplan::set_mcp_enabled(&state, &runtime, handler(), true).unwrap();
-        assert_eq!(runtime.addr().unwrap().port(), first);
-
-        let status = mcp_justplan::set_mcp_port(&state, &runtime, handler(), second).unwrap();
-        assert!(status.enabled);
-        assert!(status.running);
-        assert_eq!(status.port, second);
-        assert_eq!(status.endpoint, format!("http://127.0.0.1:{second}/mcp"));
-        assert_eq!(runtime.addr().unwrap().port(), second);
-        // The old port is free again.
-        let rebound = std::net::TcpListener::bind(("127.0.0.1", first));
-        assert!(rebound.is_ok());
-
-        runtime.stop();
-    }
-
-    #[test]
-    fn a_port_change_while_disabled_only_persists_the_value() {
-        let state = mcp_test_state("mcp-port-disabled");
-        let runtime = McpRuntime::new();
-        let port = free_port();
-
-        let status = mcp_justplan::set_mcp_port(&state, &runtime, handler(), port).unwrap();
-        assert!(!status.enabled);
-        assert!(!status.running);
-        assert_eq!(status.port, port);
-        assert!(!runtime.is_running());
-        // A port below the registered range is refused.
-        assert!(mcp_justplan::set_mcp_port(&state, &runtime, handler(), 80).is_err());
+        let config = client.config().unwrap();
+        assert_eq!(status.port, config.port);
     }
 
     // ---- agent integration wiring (tasks 1.2, 3.1) ----

@@ -56,7 +56,7 @@ pub enum CallFailure {
 /// Where the config comes from: the production resolver reads the mode's
 /// folder, tests inject one. The `Err` string is the reason the server is
 /// unavailable, ready for the state.
-type Resolve = Arc<dyn Fn() -> Result<ServerConfig, String> + Send + Sync>;
+pub(crate) type Resolve = Arc<dyn Fn() -> Result<ServerConfig, String> + Send + Sync>;
 
 pub struct ServerClient {
     mode: Mode,
@@ -87,7 +87,7 @@ impl ServerClient {
 
     /// The full constructor: the spawn folder is injected so a test runs the
     /// whole portable-startup flow against its own fixture folder.
-    fn spawn_in(
+    pub(crate) fn spawn_in(
         mode: Mode,
         resolve: Resolve,
         interval: Duration,
@@ -215,11 +215,29 @@ impl ServerClient {
         }
     }
 
+    /// The server config the client resolves right now — port and token.
+    /// The status command composes the MCP endpoint from it; the error is
+    /// the reason the server is unavailable.
+    pub fn config(&self) -> Result<ServerConfig, String> {
+        (self.resolve)()
+    }
+
     fn mark_unavailable(&self, reason: &str) {
         *self.state.lock().unwrap_or_else(|error| error.into_inner()) =
             ConnectionState::Unavailable {
                 reason: reason.to_string(),
             };
+    }
+}
+
+impl std::fmt::Display for CallFailure {
+    /// The failure message itself: the server's own error text for an API
+    /// failure, the connection reason for an unreachable server. Commands
+    /// pass these through unchanged, so the string is the message (D4).
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        match self {
+            CallFailure::Unavailable(reason) | CallFailure::Api(reason) => f.write_str(reason),
+        }
     }
 }
 
@@ -343,7 +361,6 @@ mod tests {
     use crate::server_test_stub::{Behavior, Stub, response};
     use serde_json::json;
     use std::fs;
-    use std::path::Path;
 
     fn resolve_config(port: u16) -> Resolve {
         Arc::new(move || -> Result<ServerConfig, String> {
@@ -603,75 +620,10 @@ mod tests {
         stub.stop();
     }
 
-    /// The workspace server binary, built on demand so this integration test
-    /// is self-contained.
-    fn server_binary() -> PathBuf {
-        let manifest = Path::new(env!("CARGO_MANIFEST_DIR"));
-        let profile = if cfg!(debug_assertions) { "debug" } else { "release" };
-        let exe = manifest
-            .join("target")
-            .join(profile)
-            .join(crate::server_process::SERVER_BINARY);
-        if exe.is_file() {
-            return exe;
-        }
-        let output = std::process::Command::new("cargo")
-            .args(["build", "-p", "justplan-server", "--quiet"])
-            .current_dir(manifest)
-            .output()
-            .expect("cargo must run to build the server binary");
-        assert!(
-            output.status.success(),
-            "cargo build -p justplan-server failed:\n{}",
-            String::from_utf8_lossy(&output.stderr)
-        );
-        assert!(
-            exe.is_file(),
-            "the server binary is still missing at {}",
-            exe.display()
-        );
-        exe
-    }
-
-    /// A loopback port that is free at this moment: bind, read, drop.
-    fn free_port() -> u16 {
-        let probe = std::net::TcpListener::bind(("127.0.0.1", 0)).unwrap();
-        let port = probe.local_addr().unwrap().port();
-        drop(probe);
-        port
-    }
-
-    /// The client folder the integration test runs against: the real server
-    /// binary with a config pinning an ephemeral port and a valid token, so
-    /// the test never collides with a server the developer runs.
-    fn client_folder(tag: &str) -> PathBuf {
-        let dir = justplan_core::db::temp_dir(tag).join("client");
-        fs::create_dir_all(&dir).unwrap();
-        fs::copy(
-            server_binary(),
-            dir.join(crate::server_process::SERVER_BINARY),
-        )
-        .unwrap();
-        fs::write(
-            dir.join(justplan_core::server_config::CONFIG_FILE_NAME),
-            json!({ "token": "ab".repeat(32), "port": free_port() }).to_string(),
-        )
-        .unwrap();
-        dir
-    }
-
-    /// The production resolver shape, pointed at the test's client folder.
-    fn resolver_for(dir: PathBuf) -> Resolve {
-        Arc::new(move || -> Result<ServerConfig, String> {
-            match server_config::read_from(&dir) {
-                ConfigRead::Loaded(config) => Ok(config),
-                ConfigRead::Missing => Err("no server config yet".to_string()),
-                ConfigRead::Corrupt(error) => {
-                    Err(format!("the server config is unreadable: {error}"))
-                }
-            }
-        })
-    }
+    /// The workspace server binary and the fixture folder helpers live in the
+    /// shared test harness, so the command tests and this integration test
+    /// start the real binary the same way.
+    use crate::server_test_harness::{client_folder, resolver_for};
 
     #[test]
     fn the_first_client_starts_the_server_and_the_second_reuses_it() {
