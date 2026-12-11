@@ -820,7 +820,7 @@ export default function App() {
             language={language}
             onLanguageChange={changeLanguage}
             databasePath={dbInfo?.path ?? ""}
-            onDatabaseLoaded={() => void reloadAll()}
+            serverStatus={serverStatus}
             clampEnabled={clampEnabled}
             clampLines={clampLines}
             onClampChange={changeClamp}

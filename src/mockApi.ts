@@ -207,6 +207,11 @@ declare global {
       // Simulates the server outage so the server-unavailable state can be
       // exercised; the event goes out like the backend's `server:state`.
       setServerAvailable(available: boolean): void;
+      // Scripts the deployment mode (the Server group's mode text and its
+      // mode action) and the server-reported version (the update-required
+      // state against the client mirror); both emit like `server:state`.
+      setServerMode(mode: "portable" | "service"): void;
+      setServerVersion(version: string | null): void;
       agent: {
         // The registration presence: false makes the agent commands report
         // "OpenCode is not running", like the backend without a registration.
@@ -239,6 +244,8 @@ window.__tpMock = {
   addStatus,
   removeStatus,
   setServerAvailable,
+  setServerMode,
+  setServerVersion,
   agent: {
     setServiceRunning,
     setServiceFailure,
@@ -592,32 +599,6 @@ export function getDatabaseInfo(): DatabaseInfoDto {
   return { directory: parentDirectory(path), path };
 }
 
-// Any non-empty path without the word "invalid" validates, so the disabled
-// Load path stays testable in the harness.
-export function validateDatabase(path: string): boolean {
-  const trimmed = path.trim();
-  return trimmed !== "" && !trimmed.toLowerCase().includes("invalid");
-}
-
-export function loadDatabase(path: string): DatabaseInfoDto {
-  const trimmed = path.trim();
-  if (!validateDatabase(trimmed)) {
-    throw new Error("not a valid JustPlan database file");
-  }
-  state.settings[DB_PATH_KEY] = trimmed;
-  persist();
-  return getDatabaseInfo();
-}
-
-export function pickDatabaseFile(): string | null {
-  const next = window.prompt(
-    'Simulated database file (include "invalid" to test a rejected path)',
-    getDatabaseInfo().path,
-  );
-  const trimmed = next?.trim() ?? "";
-  return trimmed === "" ? null : trimmed;
-}
-
 export function pickDirectory(): string | null {
   const next = window.prompt("Simulated working directory");
   const trimmed = next?.trim() ?? "";
@@ -639,10 +620,12 @@ export function mcpStatus(): McpStatusDto {
   };
 }
 
-// Server connection mirror: the harness's server is always "connected",
-// and window.__tpMock.setServerAvailable(false) simulates the outage so the
-// server-unavailable state can be exercised in the browser. The event goes
-// out through the same wrapper api.ts uses.
+// Server connection mirror: the harness's server is "connected" by default,
+// and window.__tpMock scripts the states the settings Server group renders:
+// setServerAvailable(false) for the outage, setServerMode("service") for the
+// service deployment and setServerVersion(...) for the version mismatch that
+// triggers the update-required state. The event goes out through the same
+// wrapper api.ts uses.
 const serverListeners = new Set<{ handler: (status: ServerStatusDto) => void }>();
 const serverStatusState: ServerStatusDto = {
   mode: "portable",
@@ -650,6 +633,18 @@ const serverStatusState: ServerStatusDto = {
   version: "mock",
   reason: null,
 };
+
+// The client-version mirror: the harness has one fixed version, equal to the
+// mock server's by default so the update-required state stays off until
+// setServerVersion scripts a mismatch.
+export function clientVersion(): string {
+  return "mock";
+}
+
+function emitServerState(): void {
+  const snapshot = serverStatus();
+  for (const entry of [...serverListeners]) entry.handler(snapshot);
+}
 
 export function serverStatus(): ServerStatusDto {
   return { ...serverStatusState };
@@ -666,8 +661,17 @@ export function onServerState(handler: (status: ServerStatusDto) => void): () =>
 export function setServerAvailable(available: boolean): void {
   serverStatusState.connected = available;
   serverStatusState.reason = available ? null : "simulated outage (browser harness)";
-  const snapshot = serverStatus();
-  for (const entry of [...serverListeners]) entry.handler(snapshot);
+  emitServerState();
+}
+
+export function setServerMode(mode: "portable" | "service"): void {
+  serverStatusState.mode = mode;
+  emitServerState();
+}
+
+export function setServerVersion(version: string | null): void {
+  serverStatusState.version = version;
+  emitServerState();
 }
 
 export function startService(): void {

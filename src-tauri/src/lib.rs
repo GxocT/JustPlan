@@ -12,14 +12,11 @@ mod server_test_harness;
 mod server_test_stub;
 
 use std::collections::HashSet;
-use std::path::{Path, PathBuf};
 use std::sync::{Arc, Mutex};
 
-use rusqlite::Connection;
 use serde_json::json;
 use tauri::{AppHandle, Emitter, Manager, State};
 
-use justplan_core::config::{self, AppConfig, ConfigPaths};
 use justplan_core::{db, projects};
 use justplan_protocol::{
     AgentConnectionDto, AgentIntegrationDto, AgentStatusDto, BoardDto, DatabaseInfoDto,
@@ -28,21 +25,7 @@ use justplan_protocol::{
 use crate::opencode::events::EventHandle;
 use crate::server_client::{ConnectionState, Mode, ServerClient};
 
-/// The client's local database connection — transitional: the agent
-/// integration reads nothing through it any more (tasks 4.1–4.3 moved the
-/// mappings, the dispatch working directory and the preference pair to the
-/// server API); the remaining users are the database controls the settings
-/// rework (5.2) removes. In portable mode this is the server's own file;
-/// the data commands never touch it. Swapped as a unit by the picker until
-/// the settings rework removes the picker.
-pub struct DatabaseState {
-    pub conn: Connection,
-    pub path: PathBuf,
-}
-
 pub struct AppState {
-    db: Mutex<DatabaseState>,
-    config_paths: ConfigPaths,
     /// The single-flight registry for agent dispatches: one dispatch in
     /// flight per task, so a double activation cannot send two prompts.
     agent_in_flight: agent_dispatch::InFlight,
@@ -57,42 +40,6 @@ impl AppState {
     pub(crate) fn server(&self) -> &Arc<ServerClient> {
         &self.server
     }
-}
-
-/// Re-validates a candidate database file, opens it, writes the bootstrap
-/// config and only then swaps the live connection. Any failure leaves the
-/// current database active and untouched.
-fn swap_database(
-    current: &mut DatabaseState,
-    config_paths: &ConfigPaths,
-    path: &str,
-) -> Result<DatabaseInfoDto, String> {
-    let file = Path::new(path);
-    if !db::validate_database(file) {
-        return Err(format!("{path} is not a supported JustPlan database"));
-    }
-    let handle = db::open_existing(file)?;
-    let config = AppConfig {
-        database_path: Some(path.to_string()),
-    };
-    config::write_config(config_paths, &config)?;
-    let info = DatabaseInfoDto {
-        directory: file
-            .parent()
-            .ok_or_else(|| "the database path has no parent directory".to_string())?
-            .display()
-            .to_string(),
-        path: handle.path.display().to_string(),
-    };
-    let previous = std::mem::replace(
-        current,
-        DatabaseState {
-            conn: handle.conn,
-            path: handle.path,
-        },
-    );
-    drop(previous);
-    Ok(info)
 }
 
 /// Calls one server operation and parses the reply into `$ty`, the DTO the
@@ -278,8 +225,9 @@ impl AppState {
         api_call!(self.server, "setting_set", json!({ "key": key, "value": value }), ())
     }
 
-    /// The database the planner actually runs on — the server's, not the
-    /// client's transitional local connection.
+    /// The database the planner runs on: the server's own file (design D14).
+    /// The client owns no database connection any more, so this is purely the
+    /// server's view.
     fn get_database_info(&self) -> Result<DatabaseInfoDto, String> {
         api_call!(self.server, "database_info", json!({}), DatabaseInfoDto)
     }
@@ -414,19 +362,6 @@ fn set_setting(state: State<AppState>, key: String, value: String) -> Result<(),
 #[tauri::command]
 fn get_database_info(state: State<AppState>) -> Result<DatabaseInfoDto, String> {
     state.get_database_info()
-}
-
-/// Non-migrating check for the picker: invalid files are simply `false`, so
-/// the UI can keep Load inactive without an error dialog.
-#[tauri::command]
-fn validate_database(path: String) -> bool {
-    db::validate_database(Path::new(&path))
-}
-
-#[tauri::command]
-fn load_database(state: State<AppState>, path: String) -> Result<DatabaseInfoDto, String> {
-    let mut current = state.db.lock().map_err(|e| e.to_string())?;
-    swap_database(&mut current, &state.config_paths, &path)
 }
 
 #[tauri::command]
@@ -595,34 +530,10 @@ pub fn run() {
         .plugin(tauri_plugin_dialog::init())
         .plugin(tauri_plugin_opener::init())
         .setup(|app| {
-            // Portable first: `data\planner.db` next to the executable; fall
-            // back to the OS app-data directory when it is not writable.
-            let exe_dir = std::env::current_exe()?
-                .parent()
-                .ok_or("could not resolve the executable directory")?
-                .to_path_buf();
-            let primary = exe_dir.join("data");
+            // The client owns no database file any more (design D14): the
+            // server opens and migrates it. The app-data directory stays as
+            // the fallback log location for the server-start failure below.
             let fallback = app.path().app_data_dir()?;
-            let config_paths = ConfigPaths::new(&exe_dir, &fallback);
-            let configured = config::read_config(&config_paths).and_then(|config| config.database_path);
-            // A configured database wins; if it cannot be opened the portable
-            // default is used and the failure is logged, so the drive can
-            // return later without losing the choice.
-            let handle = match configured.as_deref() {
-                Some(path) => match db::open_existing(Path::new(path)) {
-                    Ok(handle) => handle,
-                    Err(error) => {
-                        db::log_message(
-                            &fallback,
-                            &format!(
-                                "could not open configured database {path}: {error}; using the portable database"
-                            ),
-                        );
-                        db::open_database(&primary, &fallback)?
-                    }
-                },
-                None => db::open_database(&primary, &fallback)?,
-            };
             let server = Arc::new(ServerClient::start());
             // The agent event pipeline slot (design D4): managed before the
             // transition hook, because the hook's spawn decision touches it.
@@ -651,11 +562,6 @@ pub fn run() {
                 }
             });
             app.manage(AppState {
-                db: Mutex::new(DatabaseState {
-                    conn: handle.conn,
-                    path: handle.path,
-                }),
-                config_paths,
                 agent_in_flight: Mutex::new(HashSet::new()),
                 server: Arc::clone(&server),
             });
@@ -707,8 +613,6 @@ pub fn run() {
             get_setting,
             set_setting,
             get_database_info,
-            validate_database,
-            load_database,
             mcp_status,
             server_status,
             start_service,
@@ -728,91 +632,13 @@ pub fn run() {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use justplan_core::db::{CURRENT_SCHEMA_VERSION, current_version, open_database, temp_dir};
+    use justplan_core::db::{open_database, temp_dir};
     use justplan_core::tasks;
-    use std::fs;
     use std::time::{Duration, Instant};
 
     use crate::revision_poll::{poll_once, Round};
     use crate::server_client::Mode;
     use crate::server_test_harness::{client_folder, resolver_for, shutdown, TestServer};
-
-    fn opened_state(dir: &Path) -> DatabaseState {
-        let handle = open_database(dir, dir).unwrap();
-        DatabaseState {
-            conn: handle.conn,
-            path: handle.path,
-        }
-    }
-
-    #[test]
-    fn switching_between_two_databases_uses_and_reports_the_new_one() {
-        let root = temp_dir("swap-two");
-        let first = root.join("first");
-        let second = root.join("second");
-        let mut current = opened_state(&first);
-        // Create the second database separately and close it before the switch.
-        drop(open_database(&second, &second).unwrap());
-        let config = ConfigPaths::new(&root.join("config"), &root.join("config-app"));
-        let second_file = second.join(db::DB_FILE_NAME);
-        let second_file_text = second_file.to_string_lossy().to_string();
-
-        let info = swap_database(&mut current, &config, &second_file_text).unwrap();
-
-        assert_eq!(info.directory, second.display().to_string());
-        assert_eq!(info.path, second_file_text);
-        assert_eq!(current.path, second_file);
-        assert_eq!(
-            current_version(&current.conn).unwrap(),
-            CURRENT_SCHEMA_VERSION
-        );
-        assert_eq!(
-            config::read_config(&config).unwrap().database_path,
-            Some(second_file_text)
-        );
-    }
-
-    #[test]
-    fn a_switch_accepts_a_renamed_database_file() {
-        let root = temp_dir("swap-renamed");
-        let first = root.join("first");
-        let mut current = opened_state(&first);
-        let moved = root.join("archive").join("my plan.sqlite");
-        drop(open_database(&root.join("archive"), &root.join("archive")).unwrap());
-        fs::rename(root.join("archive").join(db::DB_FILE_NAME), &moved).unwrap();
-        let config = ConfigPaths::new(&root.join("config"), &root.join("config-app"));
-        let moved_text = moved.to_string_lossy().to_string();
-
-        let info = swap_database(&mut current, &config, &moved_text).unwrap();
-
-        assert_eq!(info.path, moved_text);
-        assert_eq!(current.path, moved);
-    }
-
-    #[test]
-    fn a_failed_switch_keeps_the_current_database_and_the_config() {
-        let root = temp_dir("swap-abort");
-        let first = root.join("first");
-        let initial = opened_state(&first);
-        let original_path = initial.path.clone();
-        let mut current = initial;
-        let config = ConfigPaths::new(&root.join("config"), &root.join("config-app"));
-        let missing = root
-            .join("missing")
-            .join(db::DB_FILE_NAME)
-            .to_string_lossy()
-            .to_string();
-
-        let error = swap_database(&mut current, &config, &missing).unwrap_err();
-
-        assert!(!error.is_empty());
-        assert_eq!(current.path, original_path);
-        assert_eq!(
-            current_version(&current.conn).unwrap(),
-            CURRENT_SCHEMA_VERSION
-        );
-        assert!(config::read_config(&config).is_none());
-    }
 
     #[test]
     fn status_create_surfaces_the_database_rejection_through_the_api() {
@@ -820,7 +646,7 @@ mod tests {
         // rejects, and the rejection is the database message, unchanged
         // through the API (design D4).
         let server = TestServer::start("status-create");
-        let app_state = app_state_with(Arc::clone(&server.client), "status-create-local");
+        let app_state = app_state_with(Arc::clone(&server.client));
 
         let created = app_state
             .status_create("review".to_string(), 4, "column.review".to_string())
@@ -882,50 +708,13 @@ mod tests {
         }
     }
 
-    #[test]
-    fn a_switch_is_aborted_when_the_bootstrap_config_cannot_be_written() {
-        let root = temp_dir("swap-config-failure");
-        let first = root.join("first");
-        let second = root.join("second");
-        let initial = opened_state(&first);
-        let original_path = initial.path.clone();
-        let mut current = initial;
-        drop(open_database(&second, &second).unwrap());
-
-        std::fs::write(root.join("config"), b"not a directory").unwrap();
-        std::fs::write(root.join("config-app"), b"not a directory").unwrap();
-        let config = ConfigPaths {
-            primary: root.join("config").join(config::CONFIG_FILE_NAME),
-            fallback: root
-                .join("config-app")
-                .join(config::CONFIG_FILE_NAME),
-        };
-        let second_file_text = second.join(db::DB_FILE_NAME).to_string_lossy().to_string();
-
-        let error = swap_database(&mut current, &config, &second_file_text).unwrap_err();
-
-        assert!(error.contains("config"), "unexpected error: {error}");
-        assert_eq!(current.path, original_path);
-        assert_eq!(
-            current_version(&current.conn).unwrap(),
-            CURRENT_SCHEMA_VERSION
-        );
-    }
-
     // ---- data commands against a running server (task 3.3) ----
 
-    /// An `AppState` over a fresh temporary local database — the agent
-    /// integration's transitional connection — wired to the given server
-    /// client. The data commands never touch the local database.
-    fn app_state_with(server: Arc<ServerClient>, local_tag: &str) -> AppState {
-        let root = temp_dir(local_tag);
-        let handle = open_database(&root, &root).unwrap();
+    /// An `AppState` wired to the given server client. The client owns no
+    /// database file any more (design D14): every data command goes through
+    /// the server API, so there is no local connection to open.
+    fn app_state_with(server: Arc<ServerClient>) -> AppState {
         AppState {
-            db: Mutex::new(DatabaseState {
-                conn: handle.conn,
-                path: handle.path,
-            }),
-            config_paths: ConfigPaths::new(&root.join("config"), &root.join("config-app")),
             agent_in_flight: Mutex::new(HashSet::new()),
             server,
         }
@@ -934,7 +723,7 @@ mod tests {
     #[test]
     fn the_board_task_and_project_flows_run_against_the_server() {
         let server = TestServer::start("command-flows");
-        let app_state = app_state_with(Arc::clone(&server.client), "flows-local");
+        let app_state = app_state_with(Arc::clone(&server.client));
 
         let project = app_state.add_project("Garden".to_string()).unwrap();
         assert_eq!(project.name, "Garden");
@@ -980,7 +769,7 @@ mod tests {
     #[test]
     fn settings_week_view_and_database_info_come_from_the_server() {
         let server = TestServer::start("command-settings");
-        let app_state = app_state_with(Arc::clone(&server.client), "settings-local");
+        let app_state = app_state_with(Arc::clone(&server.client));
 
         assert_eq!(app_state.get_setting("theme".to_string()).unwrap(), None);
         app_state
@@ -1012,7 +801,7 @@ mod tests {
     #[test]
     fn a_domain_failure_keeps_the_server_message() {
         let server = TestServer::start("command-errors");
-        let app_state = app_state_with(Arc::clone(&server.client), "errors-local");
+        let app_state = app_state_with(Arc::clone(&server.client));
         let project = app_state.add_project("Garden".to_string()).unwrap();
 
         // The exact string the domain operation produces, unchanged through
@@ -1035,7 +824,7 @@ mod tests {
     #[test]
     fn mcp_status_is_composed_from_the_config_and_the_probe() {
         let server = TestServer::start("command-mcp-status");
-        let app_state = app_state_with(Arc::clone(&server.client), "mcp-status-local");
+        let app_state = app_state_with(Arc::clone(&server.client));
 
         let status = app_state.mcp_status().unwrap();
         let config = app_state.server.config().unwrap();
@@ -1060,7 +849,7 @@ mod tests {
             Some(dir),
         ));
         client.refresh();
-        let app_state = app_state_with(Arc::clone(&client), "mcp-dead-local");
+        let app_state = app_state_with(Arc::clone(&client));
 
         let status = app_state.mcp_status().unwrap();
         assert!(!status.running);
@@ -1072,7 +861,7 @@ mod tests {
     #[test]
     fn the_server_status_reports_the_connection_snapshot() {
         let server = TestServer::start("server-status");
-        let app_state = app_state_with(Arc::clone(&server.client), "server-status-local");
+        let app_state = app_state_with(Arc::clone(&server.client));
 
         let status = app_state.server_status();
         assert_eq!(status.mode, "portable");
@@ -1093,7 +882,7 @@ mod tests {
             Some(dir),
         ));
         client.refresh();
-        let app_state = app_state_with(Arc::clone(&client), "server-status-dead-local");
+        let app_state = app_state_with(Arc::clone(&client));
 
         let status = app_state.server_status();
         assert_eq!(status.mode, "portable");
@@ -1105,7 +894,7 @@ mod tests {
     #[test]
     fn stopping_and_restarting_the_server_restores_the_client() {
         let server = TestServer::start("reconnect-flow");
-        let app_state = app_state_with(Arc::clone(&server.client), "reconnect-local");
+        let app_state = app_state_with(Arc::clone(&server.client));
 
         // Connected and serving data; the revision poll baselines.
         let project = app_state.add_project("Garden".to_string()).unwrap();

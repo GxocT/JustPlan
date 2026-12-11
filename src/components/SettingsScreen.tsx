@@ -1,7 +1,12 @@
-import { useEffect, useRef, useState } from "react";
+import { useEffect, useState } from "react";
 import { api } from "../api";
 import { useT, type Language, type MessageKey } from "../i18n";
-import type { AgentConnectionDto, AgentIntegrationDto, McpStatusDto } from "../types";
+import type {
+  AgentConnectionDto,
+  AgentIntegrationDto,
+  McpStatusDto,
+  ServerStatusDto,
+} from "../types";
 import { cn } from "../utils";
 
 const LANGUAGES: Language[] = ["en", "ru"];
@@ -22,9 +27,13 @@ type Section = "general" | "mcp";
 interface SettingsScreenProps {
   language: Language;
   onLanguageChange(language: Language): void;
+  // The server's data path for the Server group's read-only display; empty
+  // until the first successful load.
   databasePath: string;
-  // App re-reads every piece of state after a successful database switch.
-  onDatabaseLoaded(): void;
+  // The server connection snapshot (design D7): the Server group renders the
+  // deployment mode, the unavailable state and the update-required state
+  // from it.
+  serverStatus: ServerStatusDto | null;
   clampEnabled: boolean;
   clampLines: number;
   onClampChange(enabled: boolean, lines: number): void;
@@ -49,7 +58,7 @@ export function SettingsScreen({
   language,
   onLanguageChange,
   databasePath,
-  onDatabaseLoaded,
+  serverStatus,
   clampEnabled,
   clampLines,
   onClampChange,
@@ -66,53 +75,27 @@ export function SettingsScreen({
 }: SettingsScreenProps) {
   const t = useT();
   const [section, setSection] = useState<Section>("general");
-  const [pendingPath, setPendingPath] = useState<string | null>(null);
-  const [pendingValid, setPendingValid] = useState(false);
-  const [loading, setLoading] = useState(false);
-  const [loadError, setLoadError] = useState("");
-  const selection = useRef(0);
   const [mcpStatus, setMcpStatus] = useState<McpStatusDto | null>(null);
+  // The client's own version, read once: the update-required state compares
+  // it with the server-reported version (design D11).
+  const [clientVersion, setClientVersion] = useState<string | null>(null);
 
-  // The MCP state is read fresh every time the screen mounts, so the
-  // section never shows a stale server state.
+  // The MCP state and the client version are read fresh every time the
+  // screen mounts, so the sections never show a stale server state.
   useEffect(() => {
     void api.mcpStatus().then(setMcpStatus);
+    void api.clientVersion().then(setClientVersion);
   }, []);
 
-  const canLoad =
-    pendingPath !== null &&
-    pendingValid &&
-    pendingPath !== databasePath &&
-    !loading;
-
-  async function chooseFile() {
-    const selected = await api.pickDatabaseFile();
-    if (!selected) return;
-    const request = ++selection.current;
-    setLoadError("");
-    setPendingPath(selected);
-    setPendingValid(false);
-    // Invalid selections leave Load inactive and show no error dialog.
-    const valid = await api.validateDatabase(selected);
-    if (selection.current === request) setPendingValid(valid);
-  }
-
-  async function handleLoad() {
-    if (!canLoad || pendingPath === null) return;
-    setLoading(true);
-    setLoadError("");
-    try {
-      await api.loadDatabase(pendingPath);
-      setPendingPath(null);
-      setPendingValid(false);
-      onDatabaseLoaded();
-    } catch (error) {
-      console.error("database load rejected", error);
-      setLoadError(t("settings.general.loadFailed"));
-    } finally {
-      setLoading(false);
-    }
-  }
+  // The update-required state: the client and the server versions differ
+  // (design D11). Only meaningful while the server answers — the version is
+  // part of the connection snapshot.
+  const updateRequired =
+    serverStatus !== null &&
+    serverStatus.connected &&
+    serverStatus.version !== null &&
+    clientVersion !== null &&
+    serverStatus.version !== clientVersion;
 
   // The connection indicator: off, testing and no-result share the neutral
   // dot, success the green one, failure the red one — the task-card dot's
@@ -260,49 +243,64 @@ export function SettingsScreen({
                 </div>
               </div>
 
-              <fieldset className="min-w-0">
-                <legend className="mb-2 text-xs font-medium text-muted">
-                  {t("settings.general.database")}
-                </legend>
-                <label
-                  htmlFor="database-path"
-                  className="mb-1 block text-xs text-muted"
-                >
-                  {t("settings.general.currentFile")}
-                </label>
-                <div className="flex items-center gap-2">
-                  <input
-                    id="database-path"
-                    readOnly
-                    value={pendingPath ?? databasePath}
-                    aria-describedby="database-hint"
-                    className="min-w-0 flex-1 rounded-lg border border-line bg-input px-3 py-2 text-sm text-ink"
-                  />
-                  <button
-                    type="button"
-                    onClick={chooseFile}
-                    className="shrink-0 rounded-lg border border-line px-3 py-1.5 text-sm hover:bg-sunken"
-                  >
-                    {t("settings.general.chooseFile")}
-                  </button>
-                  <button
-                    type="button"
-                    disabled={!canLoad}
-                    onClick={handleLoad}
-                    className="shrink-0 rounded-lg bg-accent px-3 py-1.5 text-sm font-medium text-on-accent disabled:cursor-not-allowed disabled:opacity-50"
-                  >
-                    {loading ? t("settings.general.loading") : t("settings.general.load")}
-                  </button>
-                </div>
-                <p id="database-hint" className="mt-1 text-xs text-muted">
-                  {t("settings.general.databaseHint")}
-                </p>
-                {loadError && (
-                  <p role="alert" className="mt-1 text-xs text-danger">
-                    {loadError}
-                  </p>
-                )}
-              </fieldset>
+              {serverStatus && (
+                <fieldset className="min-w-0">
+                  <legend className="mb-2 text-xs font-medium text-muted">
+                    {t("settings.server.title")}
+                  </legend>
+                  {/* Deployment mode and data path are read-only: the mode
+                      comes from how the server is deployed, the path from
+                      the server's configuration (design D14) — neither is a
+                      client control. The path shows only while the server
+                      answers; the unavailable state reflects the rest. */}
+                  <span className="block text-xs text-muted">
+                    {t("settings.server.mode")}
+                  </span>
+                  <span className="block text-sm text-ink">
+                    {serverStatus.mode === "service"
+                      ? t("settings.server.modeService")
+                      : t("settings.server.modePortable")}
+                  </span>
+                  {serverStatus.connected && databasePath !== "" && (
+                    <>
+                      <span className="mt-3 block text-xs text-muted">
+                        {t("settings.server.dataPath")}
+                      </span>
+                      <span className="block text-sm text-ink">{databasePath}</span>
+                    </>
+                  )}
+                  {!serverStatus.connected && (
+                    <span role="status" className="mt-3 flex items-center gap-1.5">
+                      <span
+                        aria-hidden="true"
+                        className="size-1.5 shrink-0 rounded-full bg-danger"
+                      />
+                      <span className="text-xs text-danger">
+                        {t("server.unavailable")}
+                      </span>
+                    </span>
+                  )}
+                  {updateRequired && (
+                    <span role="status" className="mt-3 block text-xs text-danger">
+                      {t("settings.server.updateRequired")}
+                    </span>
+                  )}
+                  {/* The mode's action: install in portable mode, uninstall
+                      in service mode. No control stops or restarts the
+                      server (design D14); the confirmation and elevation
+                      flows come with task 5.3. */}
+                  <div className="mt-3">
+                    <button
+                      type="button"
+                      className="rounded-lg border border-line px-3 py-1.5 text-sm hover:bg-sunken"
+                    >
+                      {serverStatus.mode === "service"
+                        ? t("settings.server.uninstallService")
+                        : t("settings.server.installService")}
+                    </button>
+                  </div>
+                </fieldset>
+              )}
             </div>
           </>
         ) : (

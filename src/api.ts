@@ -1,3 +1,4 @@
+import { getVersion } from "@tauri-apps/api/app";
 import { invoke } from "@tauri-apps/api/core";
 import { listen } from "@tauri-apps/api/event";
 import { downscaleImage, pickImageFile } from "./image";
@@ -150,14 +151,6 @@ export const api = {
     hasTauriIpc
       ? invoke<DatabaseInfoDto>("get_database_info")
       : (mock(m => m.getDatabaseInfo()) as Promise<DatabaseInfoDto>),
-  validateDatabase: (path: string) =>
-    hasTauriIpc
-      ? invoke<boolean>("validate_database", { path })
-      : (mock(m => m.validateDatabase(path)) as Promise<boolean>),
-  loadDatabase: (path: string) =>
-    hasTauriIpc
-      ? invoke<DatabaseInfoDto>("load_database", { path })
-      : (mock(m => m.loadDatabase(path)) as Promise<DatabaseInfoDto>),
   mcpStatus: () =>
     hasTauriIpc
       ? invoke<McpStatusDto>("mcp_status")
@@ -168,32 +161,19 @@ export const api = {
     hasTauriIpc
       ? invoke<ServerStatusDto>("server_status")
       : (mock(m => m.serverStatus()) as Promise<ServerStatusDto>),
+  // The client's own version: the Tauri app version under Tauri, the
+  // harness's fixed mirror otherwise. Compared with the server-reported
+  // version for the update-required state (design D11).
+  clientVersion: () =>
+    hasTauriIpc
+      ? getVersion()
+      : (mock(m => m.clientVersion()) as Promise<string>),
   // The stopped-service action: starts the installed service through the
   // SCM; the SCM's answer travels back unchanged.
   startService: () =>
     hasTauriIpc
       ? invoke<void>("start_service")
       : (mock(m => m.startService()) as Promise<void>),
-  // Native file picker under Tauri: any file name is allowed, only the file
-  // content decides whether it is a JustPlan database. The harness has no
-  // filesystem, so it prompts for a simulated path instead.
-  pickDatabaseFile: async (): Promise<string | null> => {
-    if (!hasTauriIpc) {
-      return (await mock(m => m.pickDatabaseFile())) as string | null;
-    }
-    const { open } = await import("@tauri-apps/plugin-dialog");
-    const selected = await open({
-      directory: false,
-      multiple: false,
-      filters: [
-        {
-          name: "JustPlan database",
-          extensions: ["db", "sqlite", "sqlite3"],
-        },
-      ],
-    });
-    return typeof selected === "string" ? selected : null;
-  },
   // The agent commands: dispatch renders nothing here — the caller renders
   // the prompt and sends the text; the backend owns the session lifecycle.
   agentDispatch: (taskId: number, promptText: string) =>
