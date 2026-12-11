@@ -219,13 +219,17 @@ unsafe extern "system" fn control_handler(control: u32) {
 #[cfg(windows)]
 fn report(status: *mut std::ffi::c_void, state: u32, exit_code: u32) {
     use justplan_scm::{
-        SERVICE_ACCEPT_STOP, SERVICE_STATUS, SERVICE_WIN32_OWN_PROCESS, SetServiceStatus,
+        SERVICE_ACCEPT_SHUTDOWN, SERVICE_ACCEPT_STOP, SERVICE_STATUS, SERVICE_WIN32_OWN_PROCESS,
+        SetServiceStatus,
     };
 
     let status_info = SERVICE_STATUS {
         dw_service_type: SERVICE_WIN32_OWN_PROCESS,
         dw_current_state: state,
-        dw_controls_accepted: SERVICE_ACCEPT_STOP,
+        // The handler turns both codes into the shutdown latch, so the
+        // service drains and checkpoints instead of being killed on system
+        // shutdown.
+        dw_controls_accepted: SERVICE_ACCEPT_STOP | SERVICE_ACCEPT_SHUTDOWN,
         dw_win32_exit_code: exit_code,
         dw_service_specific_exit_code: 0,
         dw_check_point: 0,

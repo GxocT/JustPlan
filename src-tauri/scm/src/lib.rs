@@ -31,6 +31,10 @@ pub const SERVICE_CONTROL_INTERROGATE: u32 = 3;
 
 /// The service accepts stop requests.
 pub const SERVICE_ACCEPT_STOP: u32 = 0x0000_0001;
+/// The service accepts system-shutdown notifications: the SCM sends the
+/// shutdown control code and waits for the stop instead of killing the
+/// process outright.
+pub const SERVICE_ACCEPT_SHUTDOWN: u32 = 0x0000_0004;
 /// The service runs in its own process.
 pub const SERVICE_WIN32_OWN_PROCESS: u32 = 0x0000_0010;
 
