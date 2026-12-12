@@ -8,6 +8,7 @@
 
 use std::ffi::c_void;
 use std::path::PathBuf;
+use std::time::{Duration, Instant};
 
 use justplan_core::server_config::{
     INSTALL_ARG, RETURN_DATA_ARG, START_ARG, UNINSTALL_ARG, UPDATE_ARG,
@@ -56,6 +57,37 @@ pub fn uninstall(return_data: bool) -> Result<(), String> {
         args.push(RETURN_DATA_ARG);
     }
     launch(&args)
+}
+
+/// How long the client waits for the elevated uninstaller to bring the
+/// registration down. The one-shot stops, copies and removes in seconds;
+/// the bound exists for a failing uninstaller or a process that never ran.
+const REMOVAL_TIMEOUT: Duration = Duration::from_secs(30);
+/// The wait's cadence: tighter than the connection loop's two seconds, so
+/// the client comes back to portable mode quickly.
+const REMOVAL_POLL: Duration = Duration::from_millis(250);
+
+/// Waits for the service registration to come down — the elevated
+/// uninstaller's observable end state. The one-shot's console carries its
+/// own failures; the client watches the registration, because that is the
+/// fact the deployment turns on: gone means the uninstaller finished, and
+/// the client brings the portable server back up so the app keeps working
+/// without a restart. The wait only ever runs after an approved prompt —
+/// a declined one answers before this.
+pub fn wait_until_uninstalled() -> Result<(), String> {
+    let deadline = Instant::now() + REMOVAL_TIMEOUT;
+    loop {
+        if !crate::service_mode::installed() {
+            return Ok(());
+        }
+        if Instant::now() >= deadline {
+            return Err(
+                "the service is still installed — the elevated uninstall did not finish"
+                    .to_string(),
+            );
+        }
+        std::thread::sleep(REMOVAL_POLL);
+    }
 }
 
 /// Updates the installed service (design D11): the bundled server binary

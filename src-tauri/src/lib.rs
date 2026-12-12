@@ -406,10 +406,15 @@ fn install_service() -> Result<(), String> {
 /// `return_data` is the uninstall data question's answer (design D10): the
 /// database returns to the application folder or stays in ProgramData. The
 /// question is asked before the elevation prompt; the elevated uninstaller
-/// honors the answer.
+/// honors the answer. The client waits for the registration to come down
+/// and brings the portable server back up, so the deployment lands back in
+/// portable mode without an app restart; a declined prompt answers before
+/// anything else happens.
 #[tauri::command]
-fn uninstall_service(return_data: bool) -> Result<(), String> {
-    crate::service_install::uninstall(return_data)
+fn uninstall_service(state: State<AppState>, return_data: bool) -> Result<(), String> {
+    crate::service_install::uninstall(return_data)?;
+    crate::service_install::wait_until_uninstalled()?;
+    state.server.ensure_server()
 }
 
 /// The update-required resolving action for the current mode (design D11).

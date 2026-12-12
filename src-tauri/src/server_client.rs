@@ -150,15 +150,16 @@ impl ServerClient {
         let hook: Arc<Mutex<Option<TransitionHook>>> = Arc::new(Mutex::new(None));
         let stop = Arc::new(AtomicBool::new(false));
         let thread = {
-            let (resolve, state, stop, hook) = (
+            let (resolve, state, stop, hook, mode) = (
                 Arc::clone(&resolve),
                 Arc::clone(&state),
                 Arc::clone(&stop),
                 Arc::clone(&hook),
+                Arc::clone(&mode),
             );
             std::thread::Builder::new()
                 .name("justplan-connection".to_string())
-                .spawn(move || poll_loop(&resolve, &state, &stop, interval, &hook))
+                .spawn(move || poll_loop(&resolve, &state, &stop, interval, &hook, &mode))
                 .expect("the connection thread must start")
         };
         Self {
@@ -299,22 +300,28 @@ impl ServerClient {
             .lock()
             .unwrap_or_else(|error| error.into_inner())
             .clone();
-        apply_state(&self.state, &hook, next);
+        apply_state(&self.state, &hook, next, false);
     }
 }
 
 /// Stores `next` unless it repeats the current state, and fires the hook on
 /// a real change only — the probe re-answering every couple of seconds is
-/// not a change. The hook runs outside the locks: it emits a Tauri event and
-/// must never deadlock against the state it reports.
+/// not a change. `force` fires even on a repeated state: the deployment can
+/// move under the client (install, uninstall) while the connection state
+/// repeats itself — the uninstall regression had both modes answering the
+/// same connection-refused once the service was gone, and a state-only
+/// comparison left the frontend frozen on the old mode's banner. The hook
+/// runs outside the locks: it emits a Tauri event and must never deadlock
+/// against the state it reports.
 fn apply_state(
     state: &Mutex<ConnectionState>,
     hook: &Option<TransitionHook>,
     next: ConnectionState,
+    force: bool,
 ) {
     let changed = {
         let mut current = state.lock().unwrap_or_else(|error| error.into_inner());
-        if *current == next {
+        if *current == next && !force {
             false
         } else {
             *current = next.clone();
@@ -352,21 +359,30 @@ impl Drop for ServerClient {
 
 /// The background loop: probe, store, sleep, until stopped. The hook is
 /// read per round — it is attached right after the client is built, and a
-/// probe round never holds it while locking the state.
+/// probe round never holds it while locking the state. The mode cell is
+/// read after every round: the resolve re-checks the deployment there, so
+/// a mode move under the client (install, uninstall) fires the event even
+/// when the connection state repeats — the event carries the mode the
+/// frontend renders.
 fn poll_loop(
     resolve: &Resolve,
     state: &Mutex<ConnectionState>,
     stop: &AtomicBool,
     interval: Duration,
     hook: &Arc<Mutex<Option<TransitionHook>>>,
+    mode: &AtomicU8,
 ) {
+    let mut last_mode = mode.load(Ordering::Acquire);
     while !stop.load(Ordering::Acquire) {
         let outcome = probe(resolve);
+        let current_mode = mode.load(Ordering::Acquire);
+        let mode_moved = current_mode != last_mode;
+        last_mode = current_mode;
         let hook = hook
             .lock()
             .unwrap_or_else(|error| error.into_inner())
             .clone();
-        apply_state(state, &hook, outcome);
+        apply_state(state, &hook, outcome, mode_moved);
         sleep_until_next(stop, interval);
     }
 }
@@ -759,6 +775,64 @@ mod tests {
         assert!(matches!(seen[1], ConnectionState::Unavailable { .. }));
         drop(client);
         stub.stop();
+    }
+
+    /// Waits until the hook fired `target` times or the deadline passes;
+    /// returns the count either way.
+    fn wait_for_hook_count(seen: &Mutex<Vec<ConnectionState>>, target: usize) -> usize {
+        let deadline = Instant::now() + Duration::from_secs(5);
+        loop {
+            let count = seen
+                .lock()
+                .unwrap_or_else(|error| error.into_inner())
+                .len();
+            if count >= target || Instant::now() >= deadline {
+                return count;
+            }
+            std::thread::sleep(Duration::from_millis(20));
+        }
+    }
+
+    #[test]
+    fn a_mode_move_under_the_client_fires_the_event_even_when_the_state_repeats() {
+        // The stale-banner regression (6.3): the uninstall takes the
+        // service down while the client watches; the mode moves to
+        // portable, and the probe keeps answering the same connection-
+        // refused the service mode already gave. A state-only comparison
+        // never fires the event, and the frontend stays frozen on the old
+        // mode's banner and settings buttons — the mode move itself must
+        // fire it.
+        let probe = std::net::TcpListener::bind(("127.0.0.1", 0)).unwrap();
+        let port = probe.local_addr().unwrap().port();
+        drop(probe);
+
+        let mode = mode_cell(Mode::Service);
+        let client = ServerClient::spawn(
+            Arc::clone(&mode),
+            resolve_config(port),
+            Duration::from_millis(50),
+        );
+        let seen: Arc<Mutex<Vec<ConnectionState>>> = Arc::new(Mutex::new(Vec::new()));
+        let collector = Arc::clone(&seen);
+        client.set_transition_hook(move |state| {
+            collector
+                .lock()
+                .unwrap_or_else(|error| error.into_inner())
+                .push(state);
+        });
+
+        // The first round replaces the startup state and fires once; the
+        // repeating probe stays silent.
+        let first = wait_for_hook_count(&seen, 1);
+        assert_eq!(first, 1, "the first unavailable must fire");
+
+        // The deployment moves under the client while the probe repeats
+        // itself: the next round must fire despite the equal state.
+        mode.store(Mode::Portable.code(), Ordering::Release);
+        let second = wait_for_hook_count(&seen, 2);
+        assert_eq!(second, 2, "the mode move must fire even on a repeated state");
+
+        drop(client);
     }
 
     #[test]

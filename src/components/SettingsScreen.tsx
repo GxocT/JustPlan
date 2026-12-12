@@ -102,9 +102,10 @@ export function SettingsScreen({
     else if (serverAction === "update") updateRef.current?.showModal();
   }, [serverAction]);
 
-  // The seam call behind a confirmed action. The elevated mechanics come
-  // with the installer and upgrade tasks (6.2–6.4, 7.1–7.2); until then
-  // the backend answers with a not-yet-available error, shown in the group.
+  // The seam call behind a confirmed action: the backend launches the
+  // elevated one-shot and reports the prompt's answer (design D10); the
+  // uninstall additionally waits for the registration to come down and
+  // brings the portable server back up. A failure shows in the group.
   async function runSeam(promise: Promise<void>) {
     setServerActionError("");
     try {
