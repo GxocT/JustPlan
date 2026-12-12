@@ -40,23 +40,45 @@ const SID_BUFFER: u32 = 256;
 /// because the domain is read.
 const DOMAIN_BUFFER: usize = 256;
 
-/// The one-shot modes the binary answers to on its command line; `Some` is
-/// the reason a mode failed, ready for the console. Without a mode argument
-/// the answer is `None` and the regular start decides. The argument strings
-/// are the client's contract, held in the shared layout module.
-pub fn dispatch(args: impl Iterator<Item = String>) -> Option<String> {
-    let args: Vec<String> = args.collect();
+/// The one-shot mode the arguments name, if any. The decision reads the
+/// argument list alone, so it is testable without running any mode.
+fn mode_of(args: &[String]) -> Option<OneShot> {
     if args.iter().any(|arg| arg == INSTALL_ARG) {
-        return run().err();
+        return Some(OneShot::Install);
     }
     if args.iter().any(|arg| arg == UNINSTALL_ARG) {
-        let return_data = args.iter().any(|arg| arg == RETURN_DATA_ARG);
-        return uninstall(return_data).err();
+        return Some(OneShot::Uninstall);
     }
     if args.iter().any(|arg| arg == UPDATE_ARG) {
-        return update().err();
+        return Some(OneShot::Update);
     }
     None
+}
+
+/// Which one-shot the arguments ask for.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum OneShot {
+    Install,
+    Uninstall,
+    Update,
+}
+
+/// The one-shot modes the binary answers to on its command line. `None`
+/// means no mode argument was given and the regular start decides; a handled
+/// mode answers `Some` with its result — success or failure — and the caller
+/// exits on either outcome. The result rides inside `Some` on purpose: a
+/// successful one-shot once answered the same `None` as "no mode given", and
+/// the elevated process fell through to the portable loop — a stray server
+/// fighting the freshly installed service for the port. The argument strings
+/// are the client's contract, held in the shared layout module.
+pub fn dispatch(args: impl Iterator<Item = String>) -> Option<Result<(), String>> {
+    let args: Vec<String> = args.collect();
+    match mode_of(&args) {
+        Some(OneShot::Install) => Some(run()),
+        Some(OneShot::Uninstall) => Some(uninstall(args.iter().any(|arg| arg == RETURN_DATA_ARG))),
+        Some(OneShot::Update) => Some(update()),
+        None => None,
+    }
 }
 
 /// Runs the installer. `Ok(())` means the service is registered, started and
@@ -438,25 +460,66 @@ fn register(binary: &Path) -> Result<Registration, String> {
     }
 }
 
-/// Starts the registered service and closes the handle. The data directory
-/// and its ACLs stand by the time this runs, so the service's first start
-/// finds its database already in place.
+/// Starts the registered service and waits for the running report. The data
+/// directory and its ACLs stand by the time this runs, so the service's
+/// first start finds its database already in place. `StartServiceW` answers
+/// once the start is under way, not once the service serves — the wait for
+/// the running report keeps the install honest: a service that dies in
+/// startup fails here instead of leaving a stopped registration behind.
 fn start(registration: Registration) -> Result<(), String> {
     #[cfg(windows)]
     {
-        use justplan_scm::{CloseServiceHandle, StartServiceW};
+        use justplan_scm::{
+            CloseServiceHandle, QueryServiceStatus, StartServiceW, SERVICE_RUNNING,
+            SERVICE_STATUS, SERVICE_STOPPED,
+        };
 
         let Registration(service) = registration;
         let started = unsafe { StartServiceW(service, 0, std::ptr::null()) };
-        unsafe { CloseServiceHandle(service) };
         if started == 0 {
             let error = std::io::Error::last_os_error();
+            unsafe { CloseServiceHandle(service) };
             return Err(format!(
                 "the service is registered but did not start: {error} — \
                  remove it with sc.exe delete {SERVICE_NAME}"
             ));
         }
-        Ok(())
+
+        let mut status = SERVICE_STATUS {
+            dw_service_type: 0,
+            dw_current_state: 0,
+            dw_controls_accepted: 0,
+            dw_win32_exit_code: 0,
+            dw_service_specific_exit_code: 0,
+            dw_check_point: 0,
+            dw_wait_hint: 0,
+        };
+        let deadline = Instant::now() + Duration::from_secs(10);
+        loop {
+            let queried = unsafe { QueryServiceStatus(service, &mut status) };
+            if queried == 0 {
+                let error = std::io::Error::last_os_error();
+                unsafe { CloseServiceHandle(service) };
+                return Err(format!("the service status could not be read: {error}"));
+            }
+            if status.dw_current_state == SERVICE_RUNNING {
+                unsafe { CloseServiceHandle(service) };
+                return Ok(());
+            }
+            if status.dw_current_state == SERVICE_STOPPED {
+                let code = status.dw_win32_exit_code;
+                unsafe { CloseServiceHandle(service) };
+                return Err(format!(
+                    "the service stopped during startup (exit code {code}) — \
+                     remove it with sc.exe delete {SERVICE_NAME}"
+                ));
+            }
+            if Instant::now() >= deadline {
+                unsafe { CloseServiceHandle(service) };
+                return Err("the service did not reach the running state in time".to_string());
+            }
+            std::thread::sleep(Duration::from_millis(50));
+        }
     }
     #[cfg(not(windows))]
     {
@@ -1071,5 +1134,27 @@ mod tests {
         );
 
         std::fs::remove_dir_all(&root).ok();
+    }
+
+    // The argument contract of the one-shot modes: a mode argument always
+    // names its mode, and an argument list without one names none. The
+    // regression behind it: a successful one-shot answered the same `None`
+    // as "no mode given", and the elevated process fell through to the
+    // portable loop — a stray server fighting the service for the port. The
+    // decision is pure, so it is pinned here without running any mode.
+    #[test]
+    fn a_mode_argument_always_names_its_mode() {
+        let args = |list: &[&str]| -> Vec<String> {
+            list.iter().map(|arg| arg.to_string()).collect()
+        };
+        assert_eq!(mode_of(&args(&[INSTALL_ARG])), Some(OneShot::Install));
+        assert_eq!(
+            mode_of(&args(&[UNINSTALL_ARG, RETURN_DATA_ARG])),
+            Some(OneShot::Uninstall)
+        );
+        assert_eq!(mode_of(&args(&[UNINSTALL_ARG])), Some(OneShot::Uninstall));
+        assert_eq!(mode_of(&args(&[UPDATE_ARG])), Some(OneShot::Update));
+        assert_eq!(mode_of(&args(&[])), None);
+        assert_eq!(mode_of(&args(&["--unrelated"])), None);
     }
 }

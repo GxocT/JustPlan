@@ -14,10 +14,17 @@ use justplan_server::{installer, run, service};
 
 fn main() {
     // The installer modes are one-shot elevated runs; they branch before the
-    // SCM handshake, which only a service start goes through.
-    if let Some(error) = installer::dispatch(std::env::args().skip(1)) {
-        eprintln!("{error}");
-        std::process::exit(1);
+    // SCM handshake, which only a service start goes through. A handled mode
+    // exits on either outcome — the process is the one-shot, never a server:
+    // falling through on success would turn the elevated installer into a
+    // stray portable server fighting the service for the port.
+    match installer::dispatch(std::env::args().skip(1)) {
+        Some(Ok(())) => std::process::exit(0),
+        Some(Err(error)) => {
+            eprintln!("{error}");
+            std::process::exit(1);
+        }
+        None => {}
     }
 
     // The SCM handshake is the fork: everything but a service start falls
