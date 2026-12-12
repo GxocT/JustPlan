@@ -20,6 +20,10 @@ use std::os::windows::ffi::OsStrExt;
 pub const SC_MANAGER_CONNECT: u32 = 0x0001;
 /// The right to start the service itself.
 pub const SERVICE_START: u32 = 0x0010;
+/// The right to read the service's status. The most permissive right a
+/// service object grants; the existence check runs on it because opening
+/// with zero access was denied on current Windows builds.
+pub const SERVICE_QUERY_STATUS: u32 = 0x0004;
 
 /// The control code that asks the service to stop.
 pub const SERVICE_CONTROL_STOP: u32 = 1;
@@ -127,6 +131,31 @@ unsafe extern "system" {
 /// A NUL-terminated wide encoding, the shape every `W` call takes.
 pub fn wide(text: &str) -> Vec<u16> {
     std::ffi::OsStr::new(text).encode_wide().chain([0]).collect()
+}
+
+/// Whether a service is registered under `name` — the existence check the
+/// client's mode detection and the installer's stack guard both run. The
+/// query opens the service with [`SERVICE_QUERY_STATUS`]: opening it with
+/// zero access rights was denied (ERROR_ACCESS_DENIED) on current Windows
+/// builds, which made every existence check answer false — the client never
+/// saw the installed service and never left portable mode. A null handle —
+/// manager unreachable, service absent, anything — answers false; the check
+/// never fails the caller.
+pub fn service_exists(name: &str) -> bool {
+    let name = wide(name);
+    unsafe {
+        let manager = OpenSCManagerW(std::ptr::null(), std::ptr::null(), SC_MANAGER_CONNECT);
+        if manager.is_null() {
+            return false;
+        }
+        let handle = OpenServiceW(manager, name.as_ptr(), SERVICE_QUERY_STATUS);
+        let exists = !handle.is_null();
+        if exists {
+            CloseServiceHandle(handle);
+        }
+        CloseServiceHandle(manager);
+        exists
+    }
 }
 
 // ---------------------------------------------------------------------------
@@ -317,6 +346,23 @@ unsafe extern "system" {
 
 #[link(name = "kernel32")]
 unsafe extern "system" {
-    /// Frees memory the system allocated — SID strings, security descriptors.
+    /// Frees memory the system allocated - SID strings, security descriptors.
     pub fn LocalFree(handle: *mut c_void) -> *mut c_void;
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    // The existence check against the real machine. RpcSs is registered on
+    // every Windows machine, so the check must see it; an absent name must
+    // answer false. The regression behind it: the check opened the service
+    // with zero access rights, which current Windows builds deny
+    // (ERROR_ACCESS_DENIED), so every check answered false — the client
+    // never saw the installed service and never left portable mode.
+    #[test]
+    fn the_existence_check_sees_a_registered_service_and_misses_an_absent_one() {
+        assert!(service_exists("RpcSs"), "RpcSs is registered everywhere");
+        assert!(!service_exists("JustPlan-No-Such-Service"));
+    }
 }

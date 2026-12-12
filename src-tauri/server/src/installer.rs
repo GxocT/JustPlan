@@ -219,31 +219,12 @@ fn shutdown_request(port: u16, token: &str) -> Result<(), String> {
     }
 }
 
-/// Whether the service is registered — the same existence check the
+/// Whether the service is registered — the shared existence check the
 /// client's mode detection runs.
 fn service_installed() -> bool {
     #[cfg(windows)]
     {
-        use std::ptr;
-
-        use justplan_scm::{
-            CloseServiceHandle, OpenSCManagerW, OpenServiceW, SC_MANAGER_CONNECT, wide,
-        };
-
-        let name = wide(SERVICE_NAME);
-        unsafe {
-            let manager = OpenSCManagerW(ptr::null(), ptr::null(), SC_MANAGER_CONNECT);
-            if manager.is_null() {
-                return false;
-            }
-            let handle = OpenServiceW(manager, name.as_ptr(), 0);
-            let installed = !handle.is_null();
-            if installed {
-                CloseServiceHandle(handle);
-            }
-            CloseServiceHandle(manager);
-            installed
-        }
+        justplan_scm::service_exists(SERVICE_NAME)
     }
     #[cfg(not(windows))]
     {

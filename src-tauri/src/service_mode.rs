@@ -44,33 +44,15 @@ const ERROR_SERVICE_ALREADY_RUNNING: i32 = 1056;
 /// No service is registered under this name.
 const ERROR_SERVICE_DOES_NOT_EXIST: i32 = 1060;
 
-/// The SCM query itself. Opening the service with access rights of zero is
-/// the existence check: the handle would be useless, but a non-null handle
-/// means the service is registered. A null handle — manager unreachable,
-/// service absent, anything — means "not installed" for the client's
-/// purposes, because portable mode is the safe default.
+/// The SCM query itself: the shared existence check in [`justplan_scm`],
+/// which opens the service with the status right — the zero-access form it
+/// replaced was denied (ERROR_ACCESS_DENIED) on current Windows builds, so
+/// every check answered false. A null answer — manager unreachable, service
+/// absent, anything — means "not installed" for the client's purposes,
+/// because portable mode is the safe default.
 #[cfg(windows)]
 fn query(name: &str) -> bool {
-    use std::ptr;
-
-    use justplan_scm::{
-        CloseServiceHandle, OpenSCManagerW, OpenServiceW, SC_MANAGER_CONNECT, wide,
-    };
-
-    let service = wide(name);
-    unsafe {
-        let manager = OpenSCManagerW(ptr::null(), ptr::null(), SC_MANAGER_CONNECT);
-        if manager.is_null() {
-            return false;
-        }
-        let handle = OpenServiceW(manager, service.as_ptr(), 0);
-        let installed = !handle.is_null();
-        if installed {
-            CloseServiceHandle(handle);
-        }
-        CloseServiceHandle(manager);
-        installed
-    }
+    justplan_scm::service_exists(name)
 }
 
 /// The non-Windows branch. The Linux port detects its service through its
