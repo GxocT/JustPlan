@@ -129,20 +129,26 @@ pub fn run() -> Result<(), String> {
         ));
     }
 
-    // The portable server stops through its authenticated shutdown, which
-    // drains and checkpoints before the database leaves (design D11).
-    stop_portable_server(&config)?;
-
-    // The service data directory must not pre-exist: the install writes
-    // fresh ACLs and a fresh copy into it.
+    // Every guard runs before anything is stopped: a refused install must
+    // leave the running portable server alone. The data directory check
+    // used to sit after the stop, so a refused install killed the server
+    // first and only then refused — the client was left with neither
+    // server. The directory survives an uninstall by design (nothing is
+    // deleted implicitly), so one that exists here is a leftover: the
+    // uninstaller's copies, or a failed install's half-written data.
     let service_paths = ServerPaths::service()?;
     let data_dir = service_paths.application_dir.clone();
     if data_dir.exists() {
         return Err(format!(
-            "the data directory {} already exists — remove it or uninstall the service first",
+            "the data directory {} already exists — it is left over from an \
+             earlier install or uninstall; remove it from an elevated shell first",
             data_dir.display()
         ));
     }
+
+    // The portable server stops through its authenticated shutdown, which
+    // drains and checkpoints before the database leaves (design D11).
+    stop_portable_server(&config)?;
 
     // The binary travels first: the registration points at its protected
     // home.
