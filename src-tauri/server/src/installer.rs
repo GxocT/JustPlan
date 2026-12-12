@@ -130,21 +130,18 @@ pub fn run() -> Result<(), String> {
     }
 
     // Every guard runs before anything is stopped: a refused install must
-    // leave the running portable server alone. The data directory check
-    // used to sit after the stop, so a refused install killed the server
-    // first and only then refused — the client was left with neither
-    // server. The directory survives an uninstall by design (nothing is
-    // deleted implicitly), so one that exists here is a leftover: the
-    // uninstaller's copies, or a failed install's half-written data.
+    // leave the running portable server alone. The leftover directory is
+    // adopted, not refused: uninstall deletes nothing implicitly, so a
+    // reinstall meets the previous database — it moves aside under a
+    // second-precision timestamp (task 6.6), and the only refusal left is
+    // a name collision, which fails here rather than overwriting.
     let service_paths = ServerPaths::service()?;
     let data_dir = service_paths.application_dir.clone();
-    if data_dir.exists() {
-        return Err(format!(
-            "the data directory {} already exists — it is left over from an \
-             earlier install or uninstall; remove it from an elevated shell first",
-            data_dir.display()
-        ));
-    }
+    let seconds = std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .map(|duration| duration.as_secs())
+        .unwrap_or(0);
+    archive_leftover_database(&data_dir, seconds)?;
 
     // The portable server stops through its authenticated shutdown, which
     // drains and checkpoints before the database leaves (design D11).
@@ -259,6 +256,40 @@ fn service_installed() -> bool {
     }
 }
 
+/// Moves a leftover database aside under a second-precision timestamp, with
+/// its write-ahead-log and shared-memory files. Uninstall deletes nothing
+/// implicitly, so a reinstall meets the previous database: it stays on disk
+/// under its own name instead of blocking the install or being overwritten
+/// (task 6.6). A name that already exists fails the install rather than
+/// inventing a second one — two installs inside the same second is the only
+/// collision, and the error is the answer.
+fn archive_leftover_database(data_dir: &Path, seconds: u64) -> Result<(), String> {
+    let data_sub = data_dir.join(DATA_DIR_NAME);
+    let db = data_sub.join(db::DB_FILE_NAME);
+    if !db.exists() {
+        return Ok(());
+    }
+    let archived = data_sub.join(format!("{}.{}", db::DB_FILE_NAME, seconds));
+    if archived.exists() {
+        return Err(format!(
+            "the archive name {} already exists — remove it before installing",
+            archived.display()
+        ));
+    }
+    std::fs::rename(&db, &archived)
+        .map_err(|error| format!("the leftover database could not be moved aside: {error}"))?;
+    for side in ["-wal", "-shm"] {
+        let from = PathBuf::from(format!("{}{side}", db.display()));
+        if from.is_file() {
+            let to = PathBuf::from(format!("{}{side}", archived.display()));
+            std::fs::rename(&from, &to).map_err(|error| {
+                format!("the leftover database log could not be moved aside: {error}")
+            })?;
+        }
+    }
+    Ok(())
+}
+
 /// Creates the data directory and locks it down: the service account gets
 /// full control that inherits into every file and subdirectory it writes,
 /// the local user gets traverse only — enough to reach the config file by
@@ -266,8 +297,17 @@ fn service_installed() -> bool {
 /// parent stops, so the database and the log stay out of the user's reach
 /// (task 6.2).
 fn create_data_dir(data_dir: &Path, service_sid: &str, user_sid: &str) -> Result<(), String> {
-    std::fs::create_dir(data_dir)
-        .map_err(|error| format!("could not create {}: {error}", data_dir.display()))?;
+    // A leftover directory is adopted as it stands: the archive step moved
+    // the old database aside, and the descriptor below is written whole
+    // either way, so the access rules never depend on the folder's age.
+    if data_dir.exists() {
+        if !data_dir.is_dir() {
+            return Err(format!("{} exists but is not a directory", data_dir.display()));
+        }
+    } else {
+        std::fs::create_dir(data_dir)
+            .map_err(|error| format!("could not create {}: {error}", data_dir.display()))?;
+    }
 
     // The traverse right (0x20) lets the user's path walk reach a file by
     // its full name without granting list or read on anything here; the
@@ -1181,6 +1221,67 @@ mod tests {
         );
 
         std::fs::remove_dir_all(&root).ok();
+    }
+
+    // The leftover adoption on real files (task 6.6): a reinstall meets the
+    // previous database under the data directory — it moves aside under its
+    // timestamp together with the side files, a directory without a
+    // database is nothing to archive, and a colliding name fails instead of
+    // overwriting anything.
+    #[test]
+    fn a_leftover_database_is_archived_with_its_side_files() {
+        let root = temp_dir("archive-leftover");
+        let data_sub = root.join(DATA_DIR_NAME);
+        std::fs::create_dir_all(&data_sub).unwrap();
+        let db = data_sub.join(db::DB_FILE_NAME);
+        std::fs::write(&db, b"leftover database").unwrap();
+        let wal = PathBuf::from(format!("{}-wal", db.display()));
+        std::fs::write(&wal, b"leftover wal").unwrap();
+
+        archive_leftover_database(&root, 42).unwrap();
+
+        assert!(!db.exists(), "the leftover database must move aside");
+        assert!(!wal.exists(), "the write-ahead log must move with it");
+        assert_eq!(
+            std::fs::read(data_sub.join("planner.db.42")).unwrap(),
+            b"leftover database"
+        );
+        assert_eq!(
+            std::fs::read(data_sub.join("planner.db.42-wal")).unwrap(),
+            b"leftover wal"
+        );
+
+        std::fs::remove_dir_all(&root).unwrap();
+    }
+
+    #[test]
+    fn a_data_directory_without_a_database_is_nothing_to_archive() {
+        let root = temp_dir("archive-leftover-empty");
+        std::fs::create_dir_all(&root).unwrap();
+        archive_leftover_database(&root, 42).unwrap();
+        assert!(!root.join(DATA_DIR_NAME).exists(), "nothing is created");
+        std::fs::remove_dir_all(&root).unwrap();
+    }
+
+    #[test]
+    fn a_colliding_archive_name_fails_instead_of_overwriting() {
+        let root = temp_dir("archive-leftover-collision");
+        let data_sub = root.join(DATA_DIR_NAME);
+        std::fs::create_dir_all(&data_sub).unwrap();
+        let db = data_sub.join(db::DB_FILE_NAME);
+        std::fs::write(&db, b"leftover database").unwrap();
+        std::fs::write(data_sub.join("planner.db.42"), b"existing archive").unwrap();
+
+        let error = archive_leftover_database(&root, 42).unwrap_err();
+        assert!(error.contains("planner.db.42"), "{error}");
+        // The collision leaves both files untouched.
+        assert_eq!(std::fs::read(&db).unwrap(), b"leftover database");
+        assert_eq!(
+            std::fs::read(data_sub.join("planner.db.42")).unwrap(),
+            b"existing archive"
+        );
+
+        std::fs::remove_dir_all(&root).unwrap();
     }
 
     // The argument contract of the one-shot modes: a mode argument always
