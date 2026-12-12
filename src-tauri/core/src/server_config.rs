@@ -33,6 +33,15 @@ pub const DATA_DIR_NAME: &str = "data";
 /// server's service loop reports against — one identity for all three.
 pub const SERVICE_NAME: &str = "JustPlan";
 
+/// The command-line contract of the elevated service modes: the client
+/// launches the bundled server binary with these arguments, the server's
+/// one-shot modes answer to them. Both halves live on this contract.
+pub const INSTALL_ARG: &str = "--install-service";
+pub const UNINSTALL_ARG: &str = "--uninstall-service";
+/// The uninstall data choice: the database returns to the application
+/// folder instead of staying in the service folder.
+pub const RETURN_DATA_ARG: &str = "--return-data";
+
 /// The folder the service mode keeps its data in, under `%ProgramData%`.
 const SERVICE_DATA_FOLDER: &str = "JustPlan";
 

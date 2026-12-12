@@ -1,0 +1,133 @@
+//! Launching the service one-shots: the client itself never runs elevated —
+//! it asks Windows to run the bundled server binary as an elevated process
+//! through the shell's run-as verb, one UAC prompt per action (design D10).
+//! The install and uninstall the prompts carry are the server binary's own
+//! modes; this module starts them and reports whether the prompt was
+//! answered. A declined prompt changes nothing: the portable server keeps
+//! running, because nothing here ever stopped it.
+
+use std::ffi::c_void;
+use std::path::PathBuf;
+
+use justplan_core::server_config::{INSTALL_ARG, RETURN_DATA_ARG, UNINSTALL_ARG};
+
+use crate::server_process::SERVER_BINARY;
+
+/// The shell verb that asks for elevation.
+const RUN_AS_VERB: &str = "runas";
+/// The elevated process keeps its console: the one-shot modes print their
+/// failures there, and hiding it would hide them.
+const SW_SHOWNORMAL: i32 = 1;
+/// The user clicked No on the UAC prompt.
+const ERROR_CANCELLED: i32 = 1223;
+/// `ShellExecuteW` answers at or below this value on failure; the value is
+/// an `SE_ERR_*` code.
+const SE_ERR_LIMIT: isize = 32;
+
+#[link(name = "shell32")]
+unsafe extern "system" {
+    /// Runs a file with a verb, behind the system's consent prompt when the
+    /// verb asks for elevation.
+    fn ShellExecuteW(
+        window: *mut c_void,
+        verb: *const u16,
+        file: *const u16,
+        parameters: *const u16,
+        directory: *const u16,
+        show_command: i32,
+    ) -> *mut c_void;
+}
+
+/// Installs the Windows service: the bundled server binary runs elevated
+/// with its install mode. The connection service picks the new mode up on
+/// its next probe, so the client reconnects without a restart.
+pub fn install() -> Result<(), String> {
+    launch(&[INSTALL_ARG])
+}
+
+/// Uninstalls the Windows service, returning the database to the
+/// application folder when `return_data` says so — the answer to the
+/// question the client asked before this prompt (design D10).
+pub fn uninstall(return_data: bool) -> Result<(), String> {
+    let mut args = vec![UNINSTALL_ARG];
+    if return_data {
+        args.push(RETURN_DATA_ARG);
+    }
+    launch(&args)
+}
+
+/// The elevated launch itself: the bundled sidecar next to the client
+/// executable, the arguments as one command line, behind a single UAC
+/// prompt.
+fn launch(args: &[&str]) -> Result<(), String> {
+    #[cfg(windows)]
+    {
+        let sidecar = sidecar_path()?;
+        let wide_file = justplan_scm::wide(&sidecar.to_string_lossy());
+        let wide_verb = justplan_scm::wide(RUN_AS_VERB);
+        let wide_parameters = justplan_scm::wide(&parameters(args));
+        let result = unsafe {
+            ShellExecuteW(
+                std::ptr::null_mut(),
+                wide_verb.as_ptr(),
+                wide_file.as_ptr(),
+                wide_parameters.as_ptr(),
+                std::ptr::null_mut(),
+                SW_SHOWNORMAL,
+            )
+        };
+        if (result as isize) <= SE_ERR_LIMIT {
+            let error = std::io::Error::last_os_error();
+            if error.raw_os_error() == Some(ERROR_CANCELLED) {
+                return Err("the elevation was declined".to_string());
+            }
+            return Err(format!("the elevated launch failed: {error}"));
+        }
+        Ok(())
+    }
+    #[cfg(not(windows))]
+    {
+        let _ = args;
+        Err("the service modes are not available on this platform".to_string())
+    }
+}
+
+/// The bundled server binary: the one that sits next to the client
+/// executable, the same folder the portable server starts from.
+fn sidecar_path() -> Result<PathBuf, String> {
+    let executable = std::env::current_exe()
+        .map_err(|error| format!("could not locate the client executable: {error}"))?;
+    let dir = executable
+        .parent()
+        .ok_or_else(|| "the client executable has no folder".to_string())?;
+    let sidecar = dir.join(SERVER_BINARY);
+    if !sidecar.is_file() {
+        return Err(format!("the bundled server {} is missing", sidecar.display()));
+    }
+    Ok(sidecar)
+}
+
+/// The arguments as one command line; the contract's arguments carry no
+/// spaces, so the join needs no quoting.
+fn parameters(args: &[&str]) -> String {
+    args.join(" ")
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn the_install_command_is_the_contract_argument() {
+        assert_eq!(parameters(&[INSTALL_ARG]), "--install-service");
+    }
+
+    #[test]
+    fn the_uninstall_command_carries_the_data_choice() {
+        assert_eq!(
+            parameters(&[UNINSTALL_ARG, RETURN_DATA_ARG]),
+            "--uninstall-service --return-data"
+        );
+        assert_eq!(parameters(&[UNINSTALL_ARG]), "--uninstall-service");
+    }
+}

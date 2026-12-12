@@ -4,6 +4,7 @@ mod revision_poll;
 pub mod server_client;
 mod server_http;
 mod server_process;
+mod service_install;
 mod service_mode;
 
 #[cfg(test)]
@@ -389,23 +390,24 @@ fn start_service() -> Result<(), String> {
     service_mode::start()
 }
 
-/// The Server group's service actions (design D10). The elevated mechanics
-/// — launching the bundled sidecar behind a single UAC prompt — come with
-/// the installer tasks (6.2–6.4), and the version-match upgrade with
-/// 7.1–7.2. Until then the commands answer with a clear not-yet-available
-/// error instead of pretending to act; the client itself never runs
-/// elevated.
+/// The Server group's service actions (design D10): the bundled server
+/// binary runs elevated behind a single UAC prompt — the client itself
+/// never runs elevated. The connection service picks the new mode up on its
+/// next probe, so the client reconnects without a restart; a declined
+/// prompt changes nothing and the portable server keeps running. The
+/// version-match upgrade flow comes with 7.1–7.2.
 #[tauri::command]
 fn install_service() -> Result<(), String> {
-    Err("The Windows service installer is not part of this build yet.".to_string())
+    crate::service_install::install()
 }
 
 /// `return_data` is the uninstall data question's answer (design D10): the
 /// database returns to the application folder or stays in ProgramData. The
-/// elevated uninstaller that would honor it comes with 6.3.
+/// question is asked before the elevation prompt; the elevated uninstaller
+/// honors the answer.
 #[tauri::command]
-fn uninstall_service(_return_data: bool) -> Result<(), String> {
-    Err("The Windows service uninstaller is not part of this build yet.".to_string())
+fn uninstall_service(return_data: bool) -> Result<(), String> {
+    crate::service_install::uninstall(return_data)
 }
 
 /// The update-required resolving action for the current mode (design D11):
@@ -568,16 +570,16 @@ pub fn run() {
             // The connection state is a live UI surface (design D7): every
             // change is pushed as the `server:state` event, so the
             // server-unavailable state appears and disappears without the
-            // frontend polling. The mode is fixed for the process lifetime;
-            // the event carries the fresh state. The same transition drives
+            // frontend polling. The mode can move under the client — an
+            // install or an uninstall — so the event carries the mode the
+            // connection service holds right now. The same transition drives
             // the pipeline spawn decision (design D15): the stored pair
             // reads through the API, so the decision can only run while the
             // server answers — the slot stays empty while it is down.
             let event_app = app.handle().clone();
-            let event_mode = server.mode();
             let hook_server = Arc::clone(&server);
             server.set_transition_hook(move |state| {
-                let status = status_dto(event_mode, &state);
+                let status = status_dto(hook_server.mode(), &state);
                 if let Err(error) = event_app.emit("server:state", status) {
                     eprintln!("could not emit server:state: {error}");
                 }
@@ -667,7 +669,7 @@ mod tests {
     use std::time::{Duration, Instant};
 
     use crate::revision_poll::{poll_once, Round};
-    use crate::server_client::Mode;
+    use crate::server_client::{mode_cell, Mode};
     use crate::server_test_harness::{client_folder, resolver_for, shutdown, TestServer};
 
     #[test]
@@ -873,7 +875,7 @@ mod tests {
         // running flag and its reason the error (design D14).
         let dir = client_folder("command-mcp-dead");
         let client = Arc::new(ServerClient::spawn_in(
-            Mode::Portable,
+            mode_cell(Mode::Portable),
             resolver_for(dir.clone()),
             Duration::from_millis(50),
             Some(dir),
@@ -906,7 +908,7 @@ mod tests {
         // the probe's reason, never an error (spec: a state, not a crash).
         let dir = client_folder("server-status-dead");
         let client = Arc::new(ServerClient::spawn_in(
-            Mode::Portable,
+            mode_cell(Mode::Portable),
             resolver_for(dir.clone()),
             Duration::from_millis(50),
             Some(dir),

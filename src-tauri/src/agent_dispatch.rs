@@ -758,7 +758,7 @@ mod tests {
         RecordedRequest, read_request, registration_json, status_response, Stub,
         TempRegistration,
     };
-    use crate::server_client::Mode;
+    use crate::server_client::{mode_cell, Mode};
     use crate::server_test_harness::{TestServer, client_folder, resolver_for, shutdown};
     use justplan_core::db;
     use justplan_protocol::{ProjectDto, TaskDto};
@@ -2104,7 +2104,7 @@ mod tests {
         // mappings through the API anyway.
         let dir = client_folder("pipeline-server-down");
         let client = Arc::new(ServerClient::spawn_in(
-            Mode::Portable,
+            mode_cell(Mode::Portable),
             resolver_for(dir.clone()),
             std::time::Duration::from_millis(50),
             Some(dir),

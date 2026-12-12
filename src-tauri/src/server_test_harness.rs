@@ -14,7 +14,7 @@ use std::time::{Duration, Instant};
 
 use justplan_core::server_config::{ConfigRead, ServerConfig};
 
-use crate::server_client::{ConnectionState, Mode, Resolve, ServerClient};
+use crate::server_client::{mode_cell, ConnectionState, Mode, Resolve, ServerClient};
 
 /// Builds the server binary on demand and returns its path; the test profile
 /// and the build share the target folder, so this is a no-op when fresh.
@@ -129,7 +129,7 @@ impl TestServer {
         crate::server_process::spawn(&dir)
             .unwrap_or_else(|error| panic!("the test server must start: {error}"));
         let client = Arc::new(ServerClient::spawn_in(
-            Mode::Portable,
+            mode_cell(Mode::Portable),
             resolver_for(dir.clone()),
             Duration::from_millis(100),
             Some(dir.clone()),

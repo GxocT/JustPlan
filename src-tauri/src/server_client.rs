@@ -1,15 +1,16 @@
 //! The client service that owns the connection to the planner server.
 //!
 //! One place speaks to the server: it holds the deployment mode (through the
-//! SCM seam in [`crate::service_mode`]), resolves the server config from the
-//! mode's folder, probes the liveness endpoint on a background thread and
-//! keeps the connected/unavailable state every surface reads. Data commands
-//! go through [`ServerClient::call`]; nothing else in the client opens a
-//! socket. An unreachable server is always a state, never a crash (design
-//! D2, client-connection spec).
+//! SCM seam in [`crate::service_mode`]), re-checked on every resolve so an
+//! install or an uninstall moves the deployment under the running client,
+//! resolves the server config from the mode's folder, probes the liveness
+//! endpoint on a background thread and keeps the connected/unavailable state
+//! every surface reads. Data commands go through [`ServerClient::call`];
+//! nothing else in the client opens a socket. An unreachable server is
+//! always a state, never a crash (design D2, client-connection spec).
 
 use std::path::PathBuf;
-use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU8, Ordering};
 use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
 
@@ -27,11 +28,38 @@ const READY_TIMEOUT: Duration = Duration::from_secs(10);
 /// How often the readiness wait re-resolves the config and probes.
 const READY_POLL: Duration = Duration::from_millis(100);
 
-/// The deployment mode the service detection selected.
+/// The deployment mode the service detection selected. The connection
+/// service holds it in an atomic: an install or an uninstall moves the
+/// deployment under the running client, and the mode follows (design D10).
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum Mode {
     Portable,
     Service,
+}
+
+impl Mode {
+    /// The encoding the mode cell stores.
+    fn code(self) -> u8 {
+        match self {
+            Mode::Portable => 0,
+            Mode::Service => 1,
+        }
+    }
+
+    fn from_code(code: u8) -> Mode {
+        if code == 1 {
+            Mode::Service
+        } else {
+            Mode::Portable
+        }
+    }
+}
+
+/// The mode cell: a fresh atomic holding the starting mode. Production
+/// builds it in [`ServerClient::start`], tests build one per client.
+#[cfg(test)]
+pub(crate) fn mode_cell(mode: Mode) -> Arc<AtomicU8> {
+    Arc::new(AtomicU8::new(mode.code()))
 }
 
 /// The connection state every UI surface and command reads.
@@ -63,9 +91,13 @@ pub(crate) type Resolve = Arc<dyn Fn() -> Result<ServerConfig, String> + Send + 
 type TransitionHook = Arc<dyn Fn(ConnectionState) + Send + Sync>;
 
 pub struct ServerClient {
-    mode: Mode,
-    /// The folder the portable server binary is spawned from. The production
-    /// client resolves it from the mode; a test points it at a fixture.
+    /// The deployment mode, re-checked whenever the config resolves: an
+    /// install or an uninstall moves the deployment under the running
+    /// client (design D10).
+    mode: Arc<AtomicU8>,
+    /// The folder the portable server binary is spawned from. A test points
+    /// it at a fixture; without one the folder resolves from the current
+    /// mode at spawn time.
     spawn_dir: Option<PathBuf>,
     resolve: Resolve,
     state: Arc<Mutex<ConnectionState>>,
@@ -76,24 +108,38 @@ pub struct ServerClient {
 
 impl ServerClient {
     /// The production client: detects the mode through the service manager
-    /// and starts probing in the background.
+    /// and starts probing in the background. The resolve re-checks the
+    /// deployment on every round, so an install or an uninstall moves the
+    /// client to the new mode without a restart (design D10).
     pub fn start() -> Self {
-        let mode = crate::service_mode::mode_for(crate::service_mode::installed());
-        let resolve: Resolve = Arc::new(move || read_mode_config(mode));
+        let mode = Arc::new(AtomicU8::new(
+            crate::service_mode::mode_for(crate::service_mode::installed()).code(),
+        ));
+        let resolve: Resolve = {
+            let mode = Arc::clone(&mode);
+            Arc::new(move || {
+                let detected = crate::service_mode::mode_for(crate::service_mode::installed());
+                mode.store(detected.code(), Ordering::Release);
+                read_mode_config(detected)
+            })
+        };
         Self::spawn(mode, resolve, POLL_INTERVAL)
     }
 
     /// Spawns the background probe with an explicit mode, config resolver and
     /// cadence. The production path uses [`ServerClient::start`]; tests pass
     /// stubs and a short interval.
-    fn spawn(mode: Mode, resolve: Resolve, interval: Duration) -> Self {
-        Self::spawn_in(mode, resolve, interval, mode_dir(mode))
+    fn spawn(mode: Arc<AtomicU8>, resolve: Resolve, interval: Duration) -> Self {
+        // Without an injected folder the spawn resolves from the current
+        // mode, so a client that watched an uninstall still spawns from the
+        // portable folder next to its own executable.
+        Self::spawn_in(mode, resolve, interval, None)
     }
 
     /// The full constructor: the spawn folder is injected so a test runs the
     /// whole portable-startup flow against its own fixture folder.
     pub(crate) fn spawn_in(
-        mode: Mode,
+        mode: Arc<AtomicU8>,
         resolve: Resolve,
         interval: Duration,
         spawn_dir: Option<PathBuf>,
@@ -126,9 +172,11 @@ impl ServerClient {
         }
     }
 
-    /// The deployment mode this client resolved at startup.
+    /// The deployment mode this client holds right now: the production
+    /// resolve re-checks the service manager on every round, so an install
+    /// or an uninstall moves it without a restart (design D10).
     pub fn mode(&self) -> Mode {
-        self.mode
+        Mode::from_code(self.mode.load(Ordering::Acquire))
     }
 
     /// A snapshot of the current connection state.
@@ -164,16 +212,17 @@ impl ServerClient {
         if matches!(self.refresh(), ConnectionState::Connected { .. }) {
             return Ok(());
         }
-        if self.mode != Mode::Portable {
+        if self.mode() != Mode::Portable {
             return Err(
                 "the service is installed but not running; start it from Windows".to_string(),
             );
         }
-        let dir = self
-            .spawn_dir
-            .as_ref()
-            .ok_or_else(|| "the server location could not be resolved".to_string())?;
-        crate::server_process::spawn(dir)?;
+        let dir = match &self.spawn_dir {
+            Some(dir) => dir.clone(),
+            None => mode_dir(self.mode())
+                .ok_or_else(|| "the server location could not be resolved".to_string())?,
+        };
+        crate::server_process::spawn(&dir)?;
         self.wait_until_ready()
     }
 
@@ -428,6 +477,9 @@ mod tests {
         })
     }
 
+    /// The mode cell a test client starts with comes from the module:
+    /// `mode_cell` is in scope through `use super::*`.
+
     fn resolve_missing() -> Resolve {
         Arc::new(|| -> Result<ServerConfig, String> {
             Err("no server config in C:\\nowhere".to_string())
@@ -460,7 +512,7 @@ mod tests {
             r#"{"alive":true,"version":"0.3.0"}"#,
         )));
         let client = ServerClient::spawn(
-            Mode::Portable,
+            mode_cell(Mode::Portable),
             resolve_config(stub.port()),
             Duration::from_millis(50),
         );
@@ -483,7 +535,7 @@ mod tests {
             r#"{"alive":true,"version":"0.3.0"}"#,
         )));
         let client = ServerClient::spawn(
-            Mode::Portable,
+            mode_cell(Mode::Portable),
             resolve_config(stub.port()),
             Duration::from_millis(50),
         );
@@ -524,7 +576,7 @@ mod tests {
     fn an_unavailable_server_is_a_state_and_never_a_crash() {
         // No config at all: the reason names the failure.
         let client =
-            ServerClient::spawn(Mode::Portable, resolve_missing(), Duration::from_millis(50));
+            ServerClient::spawn(mode_cell(Mode::Portable), resolve_missing(), Duration::from_millis(50));
         match client.refresh() {
             ConnectionState::Unavailable { reason } => assert!(reason.contains("no server config"), "{reason}"),
             other => panic!("expected unavailable, got {other:?}"),
@@ -538,7 +590,7 @@ mod tests {
         let port = probe.local_addr().unwrap().port();
         drop(probe);
         let client =
-            ServerClient::spawn(Mode::Portable, resolve_config(port), Duration::from_millis(50));
+            ServerClient::spawn(mode_cell(Mode::Portable), resolve_config(port), Duration::from_millis(50));
         match client.refresh() {
             ConnectionState::Unavailable { reason } => assert!(
                 reason.contains("not reachable") || reason.contains("did not answer"),
@@ -551,7 +603,7 @@ mod tests {
         // A server that answers garbage: malformed, still a state.
         let stub = Stub::start(Behavior::Respond("NOT-HTTP\r\n\r\n".to_string()));
         let client =
-            ServerClient::spawn(Mode::Portable, resolve_config(stub.port()), Duration::from_millis(50));
+            ServerClient::spawn(mode_cell(Mode::Portable), resolve_config(stub.port()), Duration::from_millis(50));
         match client.refresh() {
             ConnectionState::Unavailable { reason } => assert!(reason.contains("malformed"), "{reason}"),
             other => panic!("expected unavailable, got {other:?}"),
@@ -565,7 +617,7 @@ mod tests {
             r#"{"alive":false,"version":"0.3.0"}"#,
         )));
         let client =
-            ServerClient::spawn(Mode::Portable, resolve_config(stub.port()), Duration::from_millis(50));
+            ServerClient::spawn(mode_cell(Mode::Portable), resolve_config(stub.port()), Duration::from_millis(50));
         match client.refresh() {
             ConnectionState::Unavailable { reason } => {
                 assert!(reason.contains("did not report a healthy state"), "{reason}")
@@ -583,7 +635,7 @@ mod tests {
             r#"{"id":1,"name":"Garden","label":"GA"}"#,
         )));
         let client = ServerClient::spawn(
-            Mode::Portable,
+            mode_cell(Mode::Portable),
             resolve_config(stub.port()),
             Duration::from_millis(50),
         );
@@ -617,7 +669,7 @@ mod tests {
             r#"{"error":"task title must not be empty"}"#,
         )));
         let client = ServerClient::spawn(
-            Mode::Portable,
+            mode_cell(Mode::Portable),
             resolve_config(stub.port()),
             Duration::from_millis(50),
         );
@@ -642,14 +694,14 @@ mod tests {
         let probe = std::net::TcpListener::bind(("127.0.0.1", 0)).unwrap();
         let port = probe.local_addr().unwrap().port();
         drop(probe);
-        let client = ServerClient::spawn(Mode::Portable, resolve_config(port), Duration::from_millis(50));
+        let client = ServerClient::spawn(mode_cell(Mode::Portable), resolve_config(port), Duration::from_millis(50));
 
         let failure = client.call("project_list", json!({})).unwrap_err();
         assert!(matches!(failure, CallFailure::Unavailable(_)), "{failure:?}");
         assert!(matches!(client.state(), ConnectionState::Unavailable { .. }));
 
         // Without a config the call fails the same way, before any socket.
-        let client = ServerClient::spawn(Mode::Portable, resolve_missing(), Duration::from_millis(50));
+        let client = ServerClient::spawn(mode_cell(Mode::Portable), resolve_missing(), Duration::from_millis(50));
         let failure = client.call("project_list", json!({})).unwrap_err();
         match failure {
             CallFailure::Unavailable(reason) => assert!(reason.contains("no server config"), "{reason}"),
@@ -682,7 +734,7 @@ mod tests {
                 Err("no server config".to_string())
             }
         });
-        let client = ServerClient::spawn(Mode::Portable, resolve, Duration::from_secs(3600));
+        let client = ServerClient::spawn(mode_cell(Mode::Portable), resolve, Duration::from_secs(3600));
         let seen: Arc<Mutex<Vec<ConnectionState>>> = Arc::new(Mutex::new(Vec::new()));
         let collector = Arc::clone(&seen);
         client.set_transition_hook(move |state| {
@@ -713,7 +765,7 @@ mod tests {
     fn dropping_the_client_stops_the_background_thread() {
         let stub = Stub::start(Behavior::default());
         let client = ServerClient::spawn(
-            Mode::Portable,
+            mode_cell(Mode::Portable),
             resolve_config(stub.port()),
             Duration::from_millis(50),
         );
@@ -741,7 +793,7 @@ mod tests {
         // The first client finds nobody answering and starts the server from
         // its folder.
         let first = ServerClient::spawn_in(
-            Mode::Portable,
+            mode_cell(Mode::Portable),
             Arc::clone(&resolve),
             Duration::from_millis(200),
             Some(dir.clone()),
@@ -760,7 +812,7 @@ mod tests {
         // no second process: the log names exactly one start and no
         // "already running" exit.
         let second = ServerClient::spawn_in(
-            Mode::Portable,
+            mode_cell(Mode::Portable),
             Arc::clone(&resolve),
             Duration::from_millis(200),
             Some(dir.clone()),
@@ -802,7 +854,7 @@ mod tests {
     #[test]
     fn the_service_mode_never_starts_a_portable_server() {
         let client =
-            ServerClient::spawn(Mode::Service, resolve_missing(), Duration::from_millis(50));
+            ServerClient::spawn(mode_cell(Mode::Service), resolve_missing(), Duration::from_millis(50));
         let error = client.ensure_server().unwrap_err();
         assert!(error.contains("service"), "{error}");
         assert!(matches!(client.state(), ConnectionState::Unavailable { .. }));

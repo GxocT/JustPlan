@@ -23,24 +23,16 @@ use std::time::{Duration, Instant};
 
 use justplan_core::db;
 use justplan_core::server_config::{
-    self, ConfigRead, ServerConfig, ServerFileConfig, ServerPaths, SERVICE_NAME,
-    CONFIG_FILE_NAME, DATA_DIR_NAME,
+    self, ConfigRead, ServerConfig, ServerFileConfig, ServerPaths,
+    INSTALL_ARG, RETURN_DATA_ARG, SERVICE_NAME, UNINSTALL_ARG, CONFIG_FILE_NAME, DATA_DIR_NAME,
 };
 
 use crate::instance;
 
-/// The argument the install mode answers to.
-pub const INSTALL_ARG: &str = "--install-service";
-/// The argument the uninstall mode answers to.
-pub const UNINSTALL_ARG: &str = "--uninstall-service";
-/// The uninstall data choice the client carries: return the database to the
-/// application folder instead of leaving it in the service folder. The
-/// client asks the question before the elevation prompt (design D10).
-pub const RETURN_DATA_ARG: &str = "--return-data";
-
 /// The one-shot modes the binary answers to on its command line; `Some` is
 /// the reason a mode failed, ready for the console. Without a mode argument
-/// the answer is `None` and the regular start decides.
+/// the answer is `None` and the regular start decides. The argument strings
+/// are the client's contract, held in the shared layout module.
 pub fn dispatch(args: impl Iterator<Item = String>) -> Option<String> {
     let args: Vec<String> = args.collect();
     if args.iter().any(|arg| arg == INSTALL_ARG) {
