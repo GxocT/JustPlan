@@ -596,12 +596,14 @@ pub fn run() {
                 if let Err(error) = event_app.emit("server:state", status) {
                     eprintln!("could not emit server:state: {error}");
                 }
+                // The decision takes the slot lock itself, after the
+                // preference read: the hook runs on the state-changing
+                // thread, and a read under a held lock would have this
+                // thread meet the hook's own lock on the same mutex.
                 let pipeline = event_app.state::<Mutex<Option<EventHandle>>>();
-                if let Ok(mut slot) = pipeline.lock() {
-                    agent_dispatch::sync_pipeline_on_connect(&hook_server, &mut slot, || {
-                        agent_dispatch::spawn_event_pipeline(event_app.clone())
-                    });
-                }
+                agent_dispatch::sync_pipeline_on_connect(&hook_server, &pipeline, || {
+                    agent_dispatch::spawn_event_pipeline(event_app.clone())
+                });
             });
             app.manage(AppState {
                 agent_in_flight: Mutex::new(HashSet::new()),
@@ -632,9 +634,14 @@ pub fn run() {
             // down. The switch keeps spawning and stopping the pipeline
             // while the app runs (design D4); with no registration the
             // pipeline stays idle and the commands keep working.
+            // The decision takes the slot lock itself, after the preference
+            // read: this runs on the setup thread, and a failed read records
+            // a state change that fires the transition hook on this very
+            // thread — reading under a held lock would deadlock it on the
+            // slot mutex. This is the startup catch-up that hit the deadlock
+            // while the server was still coming up.
             let pipeline_state = app.state::<Mutex<Option<EventHandle>>>();
-            let mut pipeline = pipeline_state.lock().map_err(|e| e.to_string())?;
-            agent_dispatch::sync_pipeline_on_connect(&catchup_server, &mut pipeline, || {
+            agent_dispatch::sync_pipeline_on_connect(&catchup_server, &pipeline_state, || {
                 agent_dispatch::spawn_event_pipeline(app.handle().clone())
             });
             Ok(())

@@ -736,9 +736,18 @@ pub(crate) fn sync_pipeline_slot(
 /// through the API anyway. A failed read leaves the slot untouched; an
 /// enabled pair spawns when none runs yet, a disabled pair releases a
 /// running handle (the state a server restart re-derives).
+///
+/// The read runs before the slot lock is taken, and that order is load-
+/// bearing: a failed read records a connection state change, and the
+/// transition hook runs on the calling thread. A caller that held the lock
+/// across the read would meet the hook's own lock on the same mutex and the
+/// thread would wait on itself — the startup deadlock the app hit when the
+/// server was still coming up while the first setup decision ran. Reading
+/// first keeps every lock acquisition short and sequential: a re-entered
+/// hook finds the mutex free, applies its own decision, and returns.
 pub(crate) fn sync_pipeline_on_connect(
     server: &ServerClient,
-    slot: &mut Option<EventHandle>,
+    slot: &Mutex<Option<EventHandle>>,
     spawn: impl FnOnce() -> Option<EventHandle>,
 ) {
     let (enabled, _) = match read_integration(server) {
@@ -748,7 +757,9 @@ pub(crate) fn sync_pipeline_on_connect(
             return;
         }
     };
-    sync_pipeline_slot(slot, enabled, spawn);
+    if let Ok(mut current) = slot.lock() {
+        sync_pipeline_slot(&mut current, enabled, spawn);
+    }
 }
 
 #[cfg(test)]
@@ -2078,22 +2089,22 @@ mod tests {
     fn the_connect_sync_spawns_when_the_stored_pair_is_enabled() {
         let server = TestServer::start("pipeline-on-connect-server");
         set_integration_enabled(&server.client, true).unwrap();
-        let mut slot = None;
+        let slot = Mutex::new(None);
         let mut spawns = 0;
-        sync_pipeline_on_connect(&server.client, &mut slot, || {
+        sync_pipeline_on_connect(&server.client, &slot, || {
             spawns += 1;
             Some(EventHandle::detached())
         });
         assert_eq!(spawns, 1);
-        assert!(slot.is_some());
+        assert!(slot.lock().unwrap().is_some());
         // The decision re-derives the state on every transition: a pair
         // disabled on the server releases a running handle (the state a
         // server restart re-derives).
         set_integration_enabled(&server.client, false).unwrap();
-        sync_pipeline_on_connect(&server.client, &mut slot, || {
+        sync_pipeline_on_connect(&server.client, &slot, || {
             panic!("a disabled pair must not spawn");
         });
-        assert!(slot.is_none());
+        assert!(slot.lock().unwrap().is_none());
     }
 
     #[test]
@@ -2110,10 +2121,41 @@ mod tests {
             Some(dir),
         ));
         client.refresh();
-        let mut slot = None;
-        sync_pipeline_on_connect(&client, &mut slot, || {
+        let slot = Mutex::new(None);
+        sync_pipeline_on_connect(&client, &slot, || {
             panic!("a failed preference read must not spawn");
         });
-        assert!(slot.is_none());
+        assert!(slot.lock().unwrap().is_none());
+    }
+
+    #[test]
+    fn a_transition_that_re_enters_the_hook_does_not_deadlock_on_the_slot() {
+        // The startup deadlock's shape: the preference read fails, the
+        // failure records a connection state change, and the transition hook
+        // runs on the calling thread — the hook's own sync must find the
+        // slot mutex free, because the read runs before any lock is taken.
+        // A read under a held lock would have this thread wait on a mutex
+        // it already holds, and the test would hang instead of passing.
+        let dir = client_folder("pipeline-reentrant-hook");
+        let client = Arc::new(ServerClient::spawn_in(
+            mode_cell(Mode::Portable),
+            resolver_for(dir.clone()),
+            std::time::Duration::from_millis(50),
+            Some(dir),
+        ));
+        let slot = Arc::new(Mutex::new(None::<EventHandle>));
+        // The hook re-enters the same decision: the transition a failed read
+        // records fires the hook again while the outer call is still running.
+        let hook_slot = Arc::clone(&slot);
+        let hook_client = Arc::clone(&client);
+        client.set_transition_hook(move |_| {
+            sync_pipeline_on_connect(&hook_client, &hook_slot, || {
+                panic!("a failed preference read must not spawn");
+            });
+        });
+        client.refresh();
+        // Reaching the assertion at all is the proof: the re-entered hook
+        // found the mutex free and the decision ran without a deadlock.
+        assert!(slot.lock().unwrap().is_none());
     }
 }
