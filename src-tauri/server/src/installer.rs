@@ -1,8 +1,11 @@
 //! The service one-shot modes the server binary answers to:
 //! `--install-service` moves the deployment from portable to service
-//! (design D10), `--uninstall-service` reverses it. Both run elevated, both
-//! answer a `String` reason ready for the console, and neither deletes
-//! anything it was not told to.
+//! (design D10), `--uninstall-service` reverses it, `--start-service`
+//! starts an installed, stopped service (design D7's stopped-service
+//! action — the service's security descriptor reserves the start right for
+//! elevated callers), `--update-service` replaces the registered binary
+//! (design D11). All run elevated, all answer a `String` reason ready for
+//! the console, and none deletes anything it was not told to.
 //!
 //! The install order is the safety: the running portable server stops first
 //! — the database must not be copied mid-write — then the binary travels to
@@ -24,8 +27,8 @@ use std::time::{Duration, Instant};
 use justplan_core::db;
 use justplan_core::server_config::{
     self, ConfigRead, ServerConfig, ServerFileConfig, ServerPaths,
-    INSTALL_ARG, RETURN_DATA_ARG, SERVICE_NAME, UNINSTALL_ARG, UPDATE_ARG, CONFIG_FILE_NAME,
-    DATA_DIR_NAME,
+    INSTALL_ARG, RETURN_DATA_ARG, SERVICE_NAME, START_ARG, UNINSTALL_ARG, UPDATE_ARG,
+    CONFIG_FILE_NAME, DATA_DIR_NAME,
 };
 
 use crate::instance;
@@ -52,6 +55,9 @@ fn mode_of(args: &[String]) -> Option<OneShot> {
     if args.iter().any(|arg| arg == UPDATE_ARG) {
         return Some(OneShot::Update);
     }
+    if args.iter().any(|arg| arg == START_ARG) {
+        return Some(OneShot::StartService);
+    }
     None
 }
 
@@ -61,6 +67,7 @@ enum OneShot {
     Install,
     Uninstall,
     Update,
+    StartService,
 }
 
 /// The one-shot modes the binary answers to on its command line. `None`
@@ -77,6 +84,7 @@ pub fn dispatch(args: impl Iterator<Item = String>) -> Option<Result<(), String>
         Some(OneShot::Install) => Some(run()),
         Some(OneShot::Uninstall) => Some(uninstall(args.iter().any(|arg| arg == RETURN_DATA_ARG))),
         Some(OneShot::Update) => Some(update()),
+        Some(OneShot::StartService) => Some(start_service()),
         None => None,
     }
 }
@@ -452,7 +460,7 @@ fn start(registration: Registration) -> Result<(), String> {
     {
         use justplan_scm::{
             CloseServiceHandle, QueryServiceStatus, StartServiceW, SERVICE_RUNNING,
-            SERVICE_STATUS, SERVICE_STOPPED,
+            SERVICE_STATUS, SERVICE_STOPPED, ERROR_SERVICE_ALREADY_RUNNING,
         };
 
         let Registration(service) = registration;
@@ -460,6 +468,13 @@ fn start(registration: Registration) -> Result<(), String> {
         if started == 0 {
             let error = std::io::Error::last_os_error();
             unsafe { CloseServiceHandle(service) };
+            // The service already runs: the state the start wanted is in
+            // place, so the start counts as done. Reachable only from the
+            // start one-shot — install guards against an existing
+            // registration, and update stops the service before this.
+            if error.raw_os_error() == Some(ERROR_SERVICE_ALREADY_RUNNING) {
+                return Ok(());
+            }
             return Err(format!(
                 "the service is registered but did not start: {error} — \
                  remove it with sc.exe delete {SERVICE_NAME}"
@@ -543,6 +558,21 @@ pub fn update() -> Result<(), String> {
     start(registration)
 }
 
+/// Starts the installed, stopped service — the client's stopped-service
+/// action (design D7). The service's security descriptor reserves the start
+/// right for elevated callers — the default descriptor grants it to nobody
+/// below the administrator token, and a plain user-session process matches
+/// no ACE — so the action rides the same elevated one-shot as install,
+/// uninstall and update. `Ok(())` means the service reports running; the
+/// client's probe picks the state up from there.
+pub fn start_service() -> Result<(), String> {
+    if !service_installed() {
+        return Err(format!("the {SERVICE_NAME} service is not installed"));
+    }
+    let registration = open_service(ServiceAccess::Start)?;
+    start(registration)
+}
+
 /// The registered binary's path: the install convention the registration
 /// was built against — the Program Files folder under the service name,
 /// the binary under its own file name.
@@ -579,6 +609,7 @@ fn replace_registered_binary() -> Result<(), String> {
 enum ServiceAccess {
     Uninstall,
     Update,
+    Start,
 }
 
 /// Opens the service with the rights the mode needs — one handle for the
@@ -596,6 +627,7 @@ fn open_service(access: ServiceAccess) -> Result<Registration, String> {
         let mask = match access {
             ServiceAccess::Uninstall => DELETE | SERVICE_STOP,
             ServiceAccess::Update => SERVICE_START | SERVICE_STOP,
+            ServiceAccess::Start => SERVICE_START,
         };
         let name = wide(SERVICE_NAME);
         unsafe {
@@ -1135,6 +1167,7 @@ mod tests {
         );
         assert_eq!(mode_of(&args(&[UNINSTALL_ARG])), Some(OneShot::Uninstall));
         assert_eq!(mode_of(&args(&[UPDATE_ARG])), Some(OneShot::Update));
+        assert_eq!(mode_of(&args(&[START_ARG])), Some(OneShot::StartService));
         assert_eq!(mode_of(&args(&[])), None);
         assert_eq!(mode_of(&args(&["--unrelated"])), None);
     }

@@ -44,6 +44,11 @@ pub const RETURN_DATA_ARG: &str = "--return-data";
 /// The service update: stop the service, replace the registered binary
 /// with the running build, start it again (design D11).
 pub const UPDATE_ARG: &str = "--update-service";
+/// Starting the installed service: the stopped-service action of the
+/// client's server-unavailable state (design D7). The service's security
+/// descriptor reserves the start right for elevated callers, so the action
+/// rides the same elevated one-shot as the modes above.
+pub const START_ARG: &str = "--start-service";
 
 /// The folder the service mode keeps its data in, under `%ProgramData%`.
 const SERVICE_DATA_FOLDER: &str = "JustPlan";

@@ -379,15 +379,17 @@ fn server_status(state: State<AppState>) -> ServerStatusDto {
     state.server_status()
 }
 
-/// Starts the installed JustPlan service through the SCM — the
-/// stopped-service action of the server-unavailable state (design D7). No
-/// elevation is attempted and no portable server is ever started while the
-/// service exists; the SCM's answer travels back unchanged, and the
-/// connection state follows through the `server:state` event once the
+/// Starts the installed JustPlan service — the stopped-service action of
+/// the server-unavailable state (design D7). The service's security
+/// descriptor reserves the start right for elevated callers, so the bundled
+/// server binary runs the start one-shot behind a single UAC prompt (the
+/// design D10 pattern); a declined prompt changes nothing and the banner
+/// stays. No portable server is ever started while the service exists, and
+/// the connection state follows through the `server:state` event once the
 /// probe answers again.
 #[tauri::command]
 fn start_service() -> Result<(), String> {
-    service_mode::start()
+    crate::service_install::start()
 }
 
 /// The Server group's service actions (design D10): the bundled server

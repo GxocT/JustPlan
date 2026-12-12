@@ -956,8 +956,8 @@ function ServerUnavailable({ status }: { status: ServerStatusDto }) {
     void api
       .startService()
       .catch((error: unknown) => {
-        // The SCM's answer travels back unchanged; the button frees up for
-        // another attempt.
+        // A declined elevation prompt or a failed launch travels back; the
+        // button frees up for another attempt.
         setStartError(error instanceof Error ? error.message : String(error));
       })
       .finally(() => setStarting(false));

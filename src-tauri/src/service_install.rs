@@ -1,15 +1,17 @@
 //! Launching the service one-shots: the client itself never runs elevated —
 //! it asks Windows to run the bundled server binary as an elevated process
 //! through the shell's run-as verb, one UAC prompt per action (design D10).
-//! The install and uninstall the prompts carry are the server binary's own
-//! modes; this module starts them and reports whether the prompt was
-//! answered. A declined prompt changes nothing: the portable server keeps
-//! running, because nothing here ever stopped it.
+//! The modes the prompts carry — install, uninstall, update and start — are
+//! the server binary's own; this module launches them and reports whether
+//! the prompt was answered. A declined prompt changes nothing: the portable
+//! server keeps running, because nothing here ever stopped it.
 
 use std::ffi::c_void;
 use std::path::PathBuf;
 
-use justplan_core::server_config::{INSTALL_ARG, RETURN_DATA_ARG, UNINSTALL_ARG, UPDATE_ARG};
+use justplan_core::server_config::{
+    INSTALL_ARG, RETURN_DATA_ARG, START_ARG, UNINSTALL_ARG, UPDATE_ARG,
+};
 
 use crate::server_process::SERVER_BINARY;
 
@@ -63,6 +65,17 @@ pub fn uninstall(return_data: bool) -> Result<(), String> {
 /// the client.
 pub fn update() -> Result<(), String> {
     launch(&[UPDATE_ARG])
+}
+
+/// Starts the installed, stopped service — the stopped-service action of
+/// the server-unavailable state (design D7). The service's security
+/// descriptor reserves the start right for elevated callers, so the action
+/// rides the same one-shot pattern as the modes above. The connection
+/// service picks the running state up on its next probe, so the client
+/// reconnects without a restart; a declined prompt leaves the service
+/// stopped and the banner in place.
+pub fn start() -> Result<(), String> {
+    launch(&[START_ARG])
 }
 
 /// The elevated launch itself: the bundled sidecar next to the client
@@ -143,5 +156,10 @@ mod tests {
     #[test]
     fn the_update_command_is_the_contract_argument() {
         assert_eq!(parameters(&[UPDATE_ARG]), "--update-service");
+    }
+
+    #[test]
+    fn the_start_command_is_the_contract_argument() {
+        assert_eq!(parameters(&[START_ARG]), "--start-service");
     }
 }
