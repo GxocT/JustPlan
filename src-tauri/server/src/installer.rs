@@ -243,9 +243,11 @@ fn create_data_dir(data_dir: &Path, service_sid: &str, user_sid: &str) -> Result
     // its full name without granting list or read on anything here; the
     // config file carries the user's read right itself. The service's full
     // control inherits down, so the database the service creates lands with
-    // the rights it needs.
+    // the rights it needs. SDDL joins the inheritance flags into the single
+    // token OICI: dangling (OI)(CI) groups, or a semicolon between the two
+    // flags, are parse errors that fail the whole descriptor.
     let sddl = format!(
-        "D:P(A;;GA;;;SY)(OI)(CI)(A;;GA;;;BA)(OI)(CI)(A;;GA;;;{service_sid})(OI)(CI)\
+        "D:P(A;OICI;GA;;;SY)(A;OICI;GA;;;BA)(A;OICI;GA;;;{service_sid})\
          (A;;0x120020;;;{user_sid})"
     );
     set_dacl(data_dir, &sddl, true)
@@ -1004,6 +1006,21 @@ mod tests {
             unsafe { GetSecurityDescriptorControl(descriptor, &mut control, &mut revision) };
         unsafe { LocalFree(descriptor) };
         ok != 0 && (control & SE_DACL_PROTECTED) != 0
+    }
+
+    // The data directory's own write: the exact SDDL the installer builds —
+    // the inheritance-flag form that a dangling token or a misplaced
+    // semicolon turns into a parse error which aborts the install — applied
+    // to a real folder. The service slot carries the test user so the
+    // descriptor parses on any machine.
+    #[test]
+    fn the_data_dir_descriptor_applies() {
+        let root = temp_dir("data-dir-acl");
+        let dir = root.join("data");
+        let user_sid = current_user_sid().unwrap();
+        create_data_dir(&dir, &user_sid, &user_sid).unwrap();
+        assert!(dacl_is_protected(&dir), "the folder still inherits access");
+        std::fs::remove_dir_all(&root).unwrap();
     }
 
     // The return path on real files: the old database and its side files
