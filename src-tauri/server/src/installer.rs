@@ -1,14 +1,22 @@
-//! The `--install-service` mode: the elevated one-shot that moves the
-//! deployment from portable to service (design D10, task 6.2).
+//! The service one-shot modes the server binary answers to:
+//! `--install-service` moves the deployment from portable to service
+//! (design D10), `--uninstall-service` reverses it. Both run elevated, both
+//! answer a `String` reason ready for the console, and neither deletes
+//! anything it was not told to.
 //!
-//! The order is the safety: the running portable server stops first — the
-//! database must not be copied mid-write — then the binary travels to the
-//! protected Program Files path and the service registers under its Virtual
-//! Service account, because that account only resolves once the SCM knows
-//! it. Only then the data directory is created with its locked-down ACLs and
-//! the data is copied, the portable originals kept as the backup, and the
-//! service starts last, finding its database already in place. Every step
-//! answers a `String` reason; nothing is deleted implicitly.
+//! The install order is the safety: the running portable server stops first
+//! — the database must not be copied mid-write — then the binary travels to
+//! the protected Program Files path and the service registers under its
+//! Virtual Service account, because that account only resolves once the SCM
+//! knows it. Only then the data directory is created with its locked-down
+//! ACLs and the data is copied, the portable originals kept as the backup,
+//! and the service starts last, finding its database already in place.
+//!
+//! The uninstall order mirrors it: the service stops and drains — its
+//! checkpoint is what makes the database safe to move — then the data
+//! returns to the application folder on the client's request, and only then
+//! the registration comes down, so a failure anywhere leaves the pieces in
+//! place for a retry.
 
 use std::path::{Path, PathBuf};
 use std::time::{Duration, Instant};
@@ -21,16 +29,26 @@ use justplan_core::server_config::{
 
 use crate::instance;
 
-/// The argument the install mode answers to; `--uninstall-service` joins in
-/// the next task.
+/// The argument the install mode answers to.
 pub const INSTALL_ARG: &str = "--install-service";
+/// The argument the uninstall mode answers to.
+pub const UNINSTALL_ARG: &str = "--uninstall-service";
+/// The uninstall data choice the client carries: return the database to the
+/// application folder instead of leaving it in the service folder. The
+/// client asks the question before the elevation prompt (design D10).
+pub const RETURN_DATA_ARG: &str = "--return-data";
 
 /// The one-shot modes the binary answers to on its command line; `Some` is
 /// the reason a mode failed, ready for the console. Without a mode argument
 /// the answer is `None` and the regular start decides.
-pub fn dispatch(mut args: impl Iterator<Item = String>) -> Option<String> {
-    if args.any(|arg| arg == INSTALL_ARG) {
+pub fn dispatch(args: impl Iterator<Item = String>) -> Option<String> {
+    let args: Vec<String> = args.collect();
+    if args.iter().any(|arg| arg == INSTALL_ARG) {
         return run().err();
+    }
+    if args.iter().any(|arg| arg == UNINSTALL_ARG) {
+        let return_data = args.iter().any(|arg| arg == RETURN_DATA_ARG);
+        return uninstall(return_data).err();
     }
     None
 }
@@ -439,6 +457,220 @@ fn start(registration: Registration) -> Result<(), String> {
     }
 }
 
+/// Runs the uninstaller. The service stops and drains, the data returns if
+/// the choice says so, and the registration comes down last — a failure
+/// anywhere leaves the pieces in place for a retry. `Ok(())` means the
+/// service is gone and the data stands where the choice put it.
+pub fn uninstall(return_data: bool) -> Result<(), String> {
+    if !service_installed() {
+        return Err(format!("the {SERVICE_NAME} service is not installed"));
+    }
+
+    let registration = open_service()?;
+    stop_service(&registration)?;
+
+    if return_data {
+        return_database()?;
+    }
+
+    remove_service(registration)
+}
+
+/// Opens the service with the rights the uninstall needs: stop, then
+/// delete — one handle for both.
+fn open_service() -> Result<Registration, String> {
+    #[cfg(windows)]
+    {
+        use std::ptr;
+
+        use justplan_scm::{
+            wide, CloseServiceHandle, OpenSCManagerW, OpenServiceW, DELETE, SC_MANAGER_CONNECT,
+            SERVICE_STOP,
+        };
+
+        let name = wide(SERVICE_NAME);
+        unsafe {
+            let manager = OpenSCManagerW(ptr::null(), ptr::null(), SC_MANAGER_CONNECT);
+            if manager.is_null() {
+                return Err(
+                    "the service control manager could not be opened".to_string(),
+                );
+            }
+            let handle = OpenServiceW(manager, name.as_ptr(), SERVICE_STOP | DELETE);
+            CloseServiceHandle(manager);
+            if handle.is_null() {
+                let error = std::io::Error::last_os_error();
+                return Err(format!(
+                    "the {SERVICE_NAME} service could not be opened: {error}"
+                ));
+            }
+            Ok(Registration(handle))
+        }
+    }
+    #[cfg(not(windows))]
+    {
+        Err("the service access is not available on this platform".to_string())
+    }
+}
+
+/// Stops the service and waits for the stopped state. A service that is
+/// already stopped needs no control; the wait is bounded because the SCM
+/// does not kill a draining server for us.
+fn stop_service(registration: &Registration) -> Result<(), String> {
+    #[cfg(windows)]
+    {
+        use justplan_scm::{
+            ControlService, QueryServiceStatus, ERROR_SERVICE_NOT_ACTIVE, SERVICE_CONTROL_STOP,
+            SERVICE_STATUS, SERVICE_STOPPED,
+        };
+
+        let Registration(handle) = *registration;
+        let mut status = SERVICE_STATUS {
+            dw_service_type: 0,
+            dw_current_state: 0,
+            dw_controls_accepted: 0,
+            dw_win32_exit_code: 0,
+            dw_service_specific_exit_code: 0,
+            dw_check_point: 0,
+            dw_wait_hint: 0,
+        };
+        let sent = unsafe { ControlService(handle, SERVICE_CONTROL_STOP, &mut status) };
+        if sent == 0 {
+            let error = std::io::Error::last_os_error();
+            // A stop at an already-stopped service is the state the wait
+            // would have found anyway.
+            if error.raw_os_error() == Some(ERROR_SERVICE_NOT_ACTIVE) {
+                return Ok(());
+            }
+            return Err(format!("the service could not be stopped: {error}"));
+        }
+
+        let deadline = Instant::now() + Duration::from_secs(10);
+        loop {
+            let queried = unsafe { QueryServiceStatus(handle, &mut status) };
+            if queried == 0 {
+                let error = std::io::Error::last_os_error();
+                return Err(format!("the service status could not be read: {error}"));
+            }
+            if status.dw_current_state == SERVICE_STOPPED {
+                return Ok(());
+            }
+            if Instant::now() >= deadline {
+                return Err("the service did not stop in time".to_string());
+            }
+            std::thread::sleep(Duration::from_millis(50));
+        }
+    }
+    #[cfg(not(windows))]
+    {
+        let _ = registration;
+        Err("the service stop is not available on this platform".to_string())
+    }
+}
+
+/// Removes the service registration. The service is stopped by the time
+/// this runs; the SCM refuses to delete a running one.
+fn remove_service(registration: Registration) -> Result<(), String> {
+    #[cfg(windows)]
+    {
+        use justplan_scm::{CloseServiceHandle, DeleteService};
+
+        let Registration(handle) = registration;
+        let removed = unsafe { DeleteService(handle) };
+        unsafe { CloseServiceHandle(handle) };
+        if removed == 0 {
+            let error = std::io::Error::last_os_error();
+            return Err(format!("the service could not be removed: {error}"));
+        }
+        Ok(())
+    }
+    #[cfg(not(windows))]
+    {
+        let _ = registration;
+        Err("the service removal is not available on this platform".to_string())
+    }
+}
+
+/// Copies the service database back into the application folder — the
+/// folder the client launched this binary from, and the layout the
+/// portable config from the install still points at, so the client
+/// reconnects without a rewrite.
+fn return_database() -> Result<(), String> {
+    let service_paths = ServerPaths::service()?;
+    // The service config is the authority on where its database lives; the
+    // canonical path stands in for a deployment whose config went missing.
+    let source = match server_config::read_from(&service_paths.application_dir) {
+        ConfigRead::Loaded(config) => config.database_path,
+        ConfigRead::Missing | ConfigRead::Corrupt(_) => service_paths
+            .application_dir
+            .join(DATA_DIR_NAME)
+            .join(db::DB_FILE_NAME),
+    };
+    if !source.is_file() {
+        return Err(format!(
+            "the service database {} is missing — there is nothing to return",
+            source.display()
+        ));
+    }
+
+    let portable = ServerPaths::portable()?;
+    let target_dir = portable.application_dir.join(DATA_DIR_NAME);
+    std::fs::create_dir_all(&target_dir)
+        .map_err(|error| format!("could not create {}: {error}", target_dir.display()))?;
+    copy_back(&source, &target_dir)
+}
+
+/// Copies the database — with its side files when they exist — into the
+/// target folder under the canonical name. Whatever the target already
+/// holds moves aside to backup names first: the old file and its side
+/// files travel together, and a previous backup is never overwritten.
+fn copy_back(source: &Path, target_dir: &Path) -> Result<(), String> {
+    let target = target_dir.join(db::DB_FILE_NAME);
+
+    for suffix in ["", "-wal", "-shm"] {
+        let existing = PathBuf::from(format!("{}{suffix}", target.display()));
+        if !existing.is_file() {
+            continue;
+        }
+        let backup = free_backup_name(&target, suffix);
+        std::fs::rename(&existing, &backup).map_err(|error| {
+            format!("{} could not be backed up: {error}", existing.display())
+        })?;
+    }
+
+    std::fs::copy(source, &target)
+        .map_err(|error| format!("the database could not be copied back: {error}"))?;
+    for side in ["-wal", "-shm"] {
+        let from = PathBuf::from(format!("{}{side}", source.display()));
+        if from.is_file() {
+            let to = PathBuf::from(format!("{}{side}", target.display()));
+            std::fs::copy(&from, &to)
+                .map_err(|error| format!("{} could not be copied: {error}", from.display()))?;
+        }
+    }
+    Ok(())
+}
+
+/// The backup name for one of the database's files: the database's backup
+/// name plus the file's suffix, numbered up until the name is free — a
+/// previous uninstall's backup is never touched.
+fn free_backup_name(target: &Path, suffix: &str) -> PathBuf {
+    let base = PathBuf::from(format!("{}.backup{suffix}", target.display()));
+    if !base.exists() {
+        return base;
+    }
+    for index in 1u32.. {
+        let candidate = PathBuf::from(format!(
+            "{}.backup-{index}{suffix}",
+            target.display()
+        ));
+        if !candidate.exists() {
+            return candidate;
+        }
+    }
+    unreachable!("the backup name space is unbounded")
+}
+
 /// Resolves an account name — a local user or a virtual service account —
 /// to its SID string, the form the SDDL entries take.
 fn account_sid(name: &str) -> Result<String, String> {
@@ -598,5 +830,61 @@ fn set_dacl(path: &Path, sddl: &str, protected: bool) -> Result<(), String> {
     #[cfg(not(windows))]
     {
         Err("the access rights are not available on this platform".to_string())
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use justplan_core::db::temp_dir;
+
+    // The return path on real files: the old database and its side files
+    // move aside to backup names, the service copy lands under the
+    // canonical name, and a second run never touches the first backup.
+    #[test]
+    fn copy_back_returns_the_database_and_keeps_the_old_one() {
+        let root = temp_dir("uninstall-copy-back");
+        let source_dir = root.join("service");
+        let target_dir = root.join("app");
+        std::fs::create_dir_all(&source_dir).unwrap();
+        std::fs::create_dir_all(&target_dir).unwrap();
+
+        let source = source_dir.join(db::DB_FILE_NAME);
+        std::fs::write(&source, b"service database").unwrap();
+        std::fs::write(source.with_extension("db-wal"), b"service wal").unwrap();
+
+        let target = target_dir.join(db::DB_FILE_NAME);
+        std::fs::write(&target, b"old database").unwrap();
+        std::fs::write(target.with_extension("db-wal"), b"old wal").unwrap();
+
+        copy_back(&source, &target_dir).unwrap();
+
+        assert_eq!(std::fs::read(&target).unwrap(), b"service database");
+        assert_eq!(
+            std::fs::read(target_dir.join("planner.db.backup")).unwrap(),
+            b"old database"
+        );
+        assert_eq!(
+            std::fs::read(target_dir.join("planner.db.backup-wal")).unwrap(),
+            b"old wal"
+        );
+        assert_eq!(
+            std::fs::read(target_dir.join("planner.db-wal")).unwrap(),
+            b"service wal"
+        );
+
+        // The second run backs the returned file up beside the first,
+        // never over it.
+        copy_back(&source, &target_dir).unwrap();
+        assert_eq!(
+            std::fs::read(target_dir.join("planner.db.backup-1")).unwrap(),
+            b"service database"
+        );
+        assert_eq!(
+            std::fs::read(target_dir.join("planner.db.backup")).unwrap(),
+            b"old database"
+        );
+
+        std::fs::remove_dir_all(&root).ok();
     }
 }

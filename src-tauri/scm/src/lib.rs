@@ -47,6 +47,8 @@ pub const SERVICE_RUNNING: u32 = 0x0000_0004;
 /// The SCM's answer when the process was not started by the service manager
 /// — the foreground start's only signal.
 pub const ERROR_FAILED_SERVICE_CONTROLLER_CONNECT: i32 = 1063;
+/// The SCM's answer when a stop arrives at a service that is already stopped.
+pub const ERROR_SERVICE_NOT_ACTIVE: i32 = 1062;
 
 /// The status the SCM keeps for a service, reported through
 /// [`SetServiceStatus`] with the handle [`RegisterServiceCtrlHandlerW`]
@@ -132,6 +134,10 @@ pub fn wide(text: &str) -> Vec<u16> {
 pub const SC_MANAGER_CREATE_SERVICE: u32 = 0x0002;
 /// The right to change a service's configuration.
 pub const SERVICE_CHANGE_CONFIG: u32 = 0x0002;
+/// The right to stop the service.
+pub const SERVICE_STOP: u32 = 0x0020;
+/// The right to delete the service registration.
+pub const DELETE: u32 = 0x0001_0000;
 
 /// The service starts automatically with the system.
 pub const SERVICE_AUTO_START: u32 = 0x0002;
@@ -193,6 +199,21 @@ unsafe extern "system" {
         info_level: u32,
         buffer: *const c_void,
     ) -> i32;
+
+    /// Sends a control code to the service; the buffer receives the status
+    /// the service reported before the control.
+    pub fn ControlService(
+        service: *mut c_void,
+        control: u32,
+        status: *mut SERVICE_STATUS,
+    ) -> i32;
+
+    /// Writes the service's current status into the caller's buffer.
+    pub fn QueryServiceStatus(service: *mut c_void, status: *mut SERVICE_STATUS) -> i32;
+
+    /// Removes a stopped service's registration; the handle closes
+    /// afterwards.
+    pub fn DeleteService(service: *mut c_void) -> i32;
 }
 
 // ---------------------------------------------------------------------------
