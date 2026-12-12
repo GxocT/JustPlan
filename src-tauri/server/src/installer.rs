@@ -634,13 +634,21 @@ fn open_service(access: ServiceAccess) -> Result<Registration, String> {
 
         use justplan_scm::{
             wide, CloseServiceHandle, OpenSCManagerW, OpenServiceW, DELETE, SC_MANAGER_CONNECT,
-            SERVICE_START, SERVICE_STOP,
+            SERVICE_QUERY_STATUS, SERVICE_START, SERVICE_STOP,
         };
 
+        // Every mode queries the service status while it works: the stop
+        // waits for the stopped report, the start for the running one — and
+        // QueryServiceStatus checks the right against the handle's mask, so
+        // a handle opened without SERVICE_QUERY_STATUS is denied the query
+        // even though the stop or start itself succeeded. That denial
+        // aborted the uninstall the moment the service was actually running;
+        // an already-stopped service takes the not-active shortcut and never
+        // queries, which is how the gap stayed hidden.
         let mask = match access {
-            ServiceAccess::Uninstall => DELETE | SERVICE_STOP,
-            ServiceAccess::Update => SERVICE_START | SERVICE_STOP,
-            ServiceAccess::Start => SERVICE_START,
+            ServiceAccess::Uninstall => DELETE | SERVICE_STOP | SERVICE_QUERY_STATUS,
+            ServiceAccess::Update => SERVICE_START | SERVICE_STOP | SERVICE_QUERY_STATUS,
+            ServiceAccess::Start => SERVICE_START | SERVICE_QUERY_STATUS,
         };
         let name = wide(SERVICE_NAME);
         unsafe {
