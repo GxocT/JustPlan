@@ -10,6 +10,7 @@ pub mod config;
 pub mod db;
 pub mod mcp;
 pub mod mcp_tools;
+pub mod oneshot_log;
 pub mod projects;
 pub mod revision;
 pub mod server_config;

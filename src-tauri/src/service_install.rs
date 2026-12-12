@@ -68,21 +68,31 @@ const REMOVAL_TIMEOUT: Duration = Duration::from_secs(30);
 const REMOVAL_POLL: Duration = Duration::from_millis(250);
 
 /// Waits for the service registration to come down — the elevated
-/// uninstaller's observable end state. The one-shot's console carries its
-/// own failures; the client watches the registration, because that is the
-/// fact the deployment turns on: gone means the uninstaller finished, and
-/// the client brings the portable server back up so the app keeps working
-/// without a restart. The wait only ever runs after an approved prompt —
-/// a declined one answers before this.
+/// uninstaller's observable end state. The one-shot reports its outcome in
+/// the shared one-shot log before it exits, so a failure the run already
+/// answered ends the wait at once, carrying the run's own words instead of
+/// a bound that expired on a process that is already over. A wait that runs
+/// out with no fresh report at all means the elevated process never got as
+/// far as reporting — that absence is itself the diagnosis. The client
+/// watches the registration because that is the fact the deployment turns
+/// on: gone means the uninstaller finished, and the client brings the
+/// portable server back up so the app keeps working without a restart. The
+/// wait only ever runs after an approved prompt — a declined one answers
+/// before this.
 pub fn wait_until_uninstalled() -> Result<(), String> {
+    let started = justplan_core::oneshot_log::now_millis();
     let deadline = Instant::now() + REMOVAL_TIMEOUT;
     loop {
         if !crate::service_mode::installed() {
             return Ok(());
         }
+        if let Some(report) = justplan_core::oneshot_log::last_failure("uninstall", started) {
+            return Err(format!("the elevated uninstall failed: {report}"));
+        }
         if Instant::now() >= deadline {
             return Err(
-                "the service is still installed — the elevated uninstall did not finish"
+                "the service is still installed — the elevated uninstall did not finish, \
+                 and the elevated run reported nothing"
                     .to_string(),
             );
         }

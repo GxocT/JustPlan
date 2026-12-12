@@ -81,12 +81,25 @@ enum OneShot {
 pub fn dispatch(args: impl Iterator<Item = String>) -> Option<Result<(), String>> {
     let args: Vec<String> = args.collect();
     match mode_of(&args) {
-        Some(OneShot::Install) => Some(run()),
-        Some(OneShot::Uninstall) => Some(uninstall(args.iter().any(|arg| arg == RETURN_DATA_ARG))),
-        Some(OneShot::Update) => Some(update()),
-        Some(OneShot::StartService) => Some(start_service()),
+        Some(OneShot::Install) => Some(logged("install", run())),
+        Some(OneShot::Uninstall) => Some(logged(
+            "uninstall",
+            uninstall(args.iter().any(|arg| arg == RETURN_DATA_ARG)),
+        )),
+        Some(OneShot::Update) => Some(logged("update", update())),
+        Some(OneShot::StartService) => Some(logged("start", start_service())),
         None => None,
     }
+}
+
+/// Records the run's outcome in the shared one-shot log and hands the result
+/// back untouched. The console closes with the process, so the log is the
+/// only place a failure survives — the client reads it to report what the
+/// elevated run answered. Recording is best-effort: a log that cannot be
+/// written never changes the answer it describes.
+fn logged(mode: &str, result: Result<(), String>) -> Result<(), String> {
+    justplan_core::oneshot_log::append(mode, &result);
+    result
 }
 
 /// Runs the installer. `Ok(())` means the service is registered, started and
