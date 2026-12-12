@@ -41,6 +41,9 @@ pub const UNINSTALL_ARG: &str = "--uninstall-service";
 /// The uninstall data choice: the database returns to the application
 /// folder instead of staying in the service folder.
 pub const RETURN_DATA_ARG: &str = "--return-data";
+/// The service update: stop the service, replace the registered binary
+/// with the running build, start it again (design D11).
+pub const UPDATE_ARG: &str = "--update-service";
 
 /// The folder the service mode keeps its data in, under `%ProgramData%`.
 const SERVICE_DATA_FOLDER: &str = "JustPlan";

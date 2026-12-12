@@ -24,7 +24,8 @@ use std::time::{Duration, Instant};
 use justplan_core::db;
 use justplan_core::server_config::{
     self, ConfigRead, ServerConfig, ServerFileConfig, ServerPaths,
-    INSTALL_ARG, RETURN_DATA_ARG, SERVICE_NAME, UNINSTALL_ARG, CONFIG_FILE_NAME, DATA_DIR_NAME,
+    INSTALL_ARG, RETURN_DATA_ARG, SERVICE_NAME, UNINSTALL_ARG, UPDATE_ARG, CONFIG_FILE_NAME,
+    DATA_DIR_NAME,
 };
 
 use crate::instance;
@@ -41,6 +42,9 @@ pub fn dispatch(args: impl Iterator<Item = String>) -> Option<String> {
     if args.iter().any(|arg| arg == UNINSTALL_ARG) {
         let return_data = args.iter().any(|arg| arg == RETURN_DATA_ARG);
         return uninstall(return_data).err();
+    }
+    if args.iter().any(|arg| arg == UPDATE_ARG) {
+        return update().err();
     }
     None
 }
@@ -458,7 +462,7 @@ pub fn uninstall(return_data: bool) -> Result<(), String> {
         return Err(format!("the {SERVICE_NAME} service is not installed"));
     }
 
-    let registration = open_service()?;
+    let registration = open_service(ServiceAccess::Uninstall)?;
     stop_service(&registration)?;
 
     if return_data {
@@ -468,27 +472,82 @@ pub fn uninstall(return_data: bool) -> Result<(), String> {
     remove_service(registration)
 }
 
-/// Opens the service with the rights the uninstall needs: stop, then
-/// delete — one handle for both.
-fn open_service() -> Result<Registration, String> {
+/// Runs the update (design D11): the service stops, the running binary —
+/// this process, the new build's — replaces the registered one, and the
+/// service starts again. The data never moves: it lives in ProgramData and
+/// both builds read the same files.
+pub fn update() -> Result<(), String> {
+    if !service_installed() {
+        return Err(format!("the {SERVICE_NAME} service is not installed"));
+    }
+
+    let registration = open_service(ServiceAccess::Update)?;
+    stop_service(&registration)?;
+    replace_registered_binary()?;
+    start(registration)
+}
+
+/// The registered binary's path: the install convention the registration
+/// was built against — the Program Files folder under the service name,
+/// the binary under its own file name.
+fn registered_binary() -> Result<PathBuf, String> {
+    let program_files = std::env::var_os("ProgramFiles")
+        .ok_or_else(|| "the ProgramFiles folder is not set".to_string())?;
+    let source = std::env::current_exe()
+        .map_err(|error| format!("could not locate the update executable: {error}"))?;
+    let name = source
+        .file_name()
+        .ok_or_else(|| "the update executable has no name".to_string())?;
+    Ok(PathBuf::from(program_files)
+        .join(SERVICE_NAME)
+        .join(name))
+}
+
+/// Replaces the registered binary with the running one. The service is
+/// stopped by the time this runs, so the Program Files copy is unlocked.
+fn replace_registered_binary() -> Result<(), String> {
+    let source = std::env::current_exe()
+        .map_err(|error| format!("could not locate the update executable: {error}"))?;
+    let target = registered_binary()?;
+    if let Some(dir) = target.parent() {
+        std::fs::create_dir_all(dir)
+            .map_err(|error| format!("could not create {}: {error}", dir.display()))?;
+    }
+    std::fs::copy(&source, &target)
+        .map_err(|error| format!("the registered binary could not be replaced: {error}"))?;
+    Ok(())
+}
+
+/// What the caller needs the service handle for; the access mask maps the
+/// need onto the SCM rights.
+enum ServiceAccess {
+    Uninstall,
+    Update,
+}
+
+/// Opens the service with the rights the mode needs — one handle for the
+/// whole sequence.
+fn open_service(access: ServiceAccess) -> Result<Registration, String> {
     #[cfg(windows)]
     {
         use std::ptr;
 
         use justplan_scm::{
             wide, CloseServiceHandle, OpenSCManagerW, OpenServiceW, DELETE, SC_MANAGER_CONNECT,
-            SERVICE_STOP,
+            SERVICE_START, SERVICE_STOP,
         };
 
+        let mask = match access {
+            ServiceAccess::Uninstall => DELETE | SERVICE_STOP,
+            ServiceAccess::Update => SERVICE_START | SERVICE_STOP,
+        };
         let name = wide(SERVICE_NAME);
         unsafe {
             let manager = OpenSCManagerW(ptr::null(), ptr::null(), SC_MANAGER_CONNECT);
             if manager.is_null() {
-                return Err(
-                    "the service control manager could not be opened".to_string(),
-                );
+                return Err("the service control manager could not be opened".to_string());
             }
-            let handle = OpenServiceW(manager, name.as_ptr(), SERVICE_STOP | DELETE);
+            let handle = OpenServiceW(manager, name.as_ptr(), mask);
             CloseServiceHandle(manager);
             if handle.is_null() {
                 let error = std::io::Error::last_os_error();
@@ -501,6 +560,7 @@ fn open_service() -> Result<Registration, String> {
     }
     #[cfg(not(windows))]
     {
+        let _ = access;
         Err("the service access is not available on this platform".to_string())
     }
 }

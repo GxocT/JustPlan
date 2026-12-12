@@ -410,12 +410,18 @@ fn uninstall_service(return_data: bool) -> Result<(), String> {
     crate::service_install::uninstall(return_data)
 }
 
-/// The update-required resolving action for the current mode (design D11):
-/// the portable upgrade (shutdown, replace, start) in portable mode, the
-/// elevated service reinstall in service mode. Both come with 7.1–7.2.
+/// The update-required resolving action for the current mode (design D11).
+/// In service mode the bundled sidecar runs elevated: the service stops,
+/// the registered binary is replaced by this build, the service starts.
+/// The portable upgrade — shutdown, replace, start — comes with 7.1; until
+/// then portable mode answers a clear not-yet-available error.
 #[tauri::command]
 fn update_server() -> Result<(), String> {
-    Err("The server update flow is not part of this build yet.".to_string())
+    if crate::service_mode::installed() {
+        crate::service_install::update()
+    } else {
+        Err("The portable upgrade flow is not part of this build yet.".to_string())
+    }
 }
 
 /// The agent integration state: the stored preference pair the settings

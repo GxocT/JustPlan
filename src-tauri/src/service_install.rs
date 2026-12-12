@@ -9,7 +9,7 @@
 use std::ffi::c_void;
 use std::path::PathBuf;
 
-use justplan_core::server_config::{INSTALL_ARG, RETURN_DATA_ARG, UNINSTALL_ARG};
+use justplan_core::server_config::{INSTALL_ARG, RETURN_DATA_ARG, UNINSTALL_ARG, UPDATE_ARG};
 
 use crate::server_process::SERVER_BINARY;
 
@@ -54,6 +54,15 @@ pub fn uninstall(return_data: bool) -> Result<(), String> {
         args.push(RETURN_DATA_ARG);
     }
     launch(&args)
+}
+
+/// Updates the installed service (design D11): the bundled server binary
+/// runs elevated with the update mode — the service stops, the registered
+/// binary is replaced by this build, the service starts again. The data
+/// never moves; the update-required state resolves without a restart of
+/// the client.
+pub fn update() -> Result<(), String> {
+    launch(&[UPDATE_ARG])
 }
 
 /// The elevated launch itself: the bundled sidecar next to the client
@@ -129,5 +138,10 @@ mod tests {
             "--uninstall-service --return-data"
         );
         assert_eq!(parameters(&[UNINSTALL_ARG]), "--uninstall-service");
+    }
+
+    #[test]
+    fn the_update_command_is_the_contract_argument() {
+        assert_eq!(parameters(&[UPDATE_ARG]), "--update-service");
     }
 }
