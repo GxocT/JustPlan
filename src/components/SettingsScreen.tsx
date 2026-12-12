@@ -104,8 +104,9 @@ export function SettingsScreen({
 
   // The seam call behind a confirmed action: the backend launches the
   // elevated one-shot and reports the prompt's answer (design D10); the
-  // uninstall additionally waits for the registration to come down and
-  // brings the portable server back up. A failure shows in the group.
+  // install and the uninstall then wait for the one-shot's outcome — the
+  // service registered and serving, the registration gone — and bring the
+  // server back up where the deployment ends. A failure shows in the group.
   async function runSeam(promise: Promise<void>) {
     setServerActionError("");
     try {

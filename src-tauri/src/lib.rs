@@ -394,13 +394,23 @@ fn start_service() -> Result<(), String> {
 
 /// The Server group's service actions (design D10): the bundled server
 /// binary runs elevated behind a single UAC prompt — the client itself
-/// never runs elevated. The connection service picks the new mode up on its
-/// next probe, so the client reconnects without a restart; a declined
-/// prompt changes nothing and the portable server keeps running. The
+/// never runs elevated. The launch only answers the prompt; the wait after
+/// it carries the one-shot's outcome, so a refused install says why instead
+/// of leaving the unavailable banner as the only word. A declined prompt
+/// changes nothing and the portable server keeps running. The
 /// version-match upgrade flow comes with 7.1–7.2.
 #[tauri::command]
-fn install_service() -> Result<(), String> {
-    crate::service_install::install()
+fn install_service(state: State<AppState>) -> Result<(), String> {
+    crate::service_install::install()?;
+    if let Err(error) = crate::service_install::wait_until_installed(&state.server) {
+        // A one-shot that stopped the portable server before failing leaves
+        // the client without a server: bring it back so the app keeps
+        // working. Best effort — the install's own error is the fact that
+        // matters, and it passes through unchanged.
+        let _ = state.server.ensure_server();
+        return Err(error);
+    }
+    Ok(())
 }
 
 /// `return_data` is the uninstall data question's answer (design D10): the

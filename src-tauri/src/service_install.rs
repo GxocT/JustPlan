@@ -43,9 +43,56 @@ unsafe extern "system" {
 
 /// Installs the Windows service: the bundled server binary runs elevated
 /// with its install mode. The connection service picks the new mode up on
-/// its next probe, so the client reconnects without a restart.
+/// its next probe, so the client reconnects without a restart. The launch
+/// only answers the prompt; [`wait_until_installed`] carries the outcome.
 pub fn install() -> Result<(), String> {
     launch(&[INSTALL_ARG])
+}
+
+/// How long the client waits for the elevated installer to land the service.
+/// The one-shot registers, copies and starts in seconds; the bound exists
+/// for a failing one-shot or a process that never ran.
+const INSTALL_TIMEOUT: Duration = Duration::from_secs(30);
+/// The wait's cadence: tighter than the connection loop's two seconds, so
+/// the outcome reaches the user while the deployment is still fresh.
+const INSTALL_POLL: Duration = Duration::from_millis(250);
+
+/// Waits for the installed service to register and serve: the deployment is
+/// done when the registration exists and the server behind it answers the
+/// liveness probe. Fire-and-forget launched the prompt and answered before
+/// the one-shot ran — a refused install left the user staring at the
+/// unavailable banner with no word about the refusal. This wait carries the
+/// one-shot's own report (shared log) the moment it lands, and the success
+/// fact is the served service, not a registered registration that may still
+/// be starting. A wait that runs out with no fresh report means the elevated
+/// process never got as far as reporting — that absence is itself the
+/// diagnosis. The wait only ever runs after an approved prompt.
+pub fn wait_until_installed(server: &crate::server_client::ServerClient) -> Result<(), String> {
+    let started = justplan_core::oneshot_log::now_millis();
+    let deadline = Instant::now() + INSTALL_TIMEOUT;
+    loop {
+        if let Some(report) = justplan_core::oneshot_log::last_failure("install", started) {
+            return Err(format!("the elevated install failed: {report}"));
+        }
+        if crate::service_mode::installed()
+            && matches!(
+                server.refresh(),
+                crate::server_client::ConnectionState::Connected { .. }
+            )
+        {
+            return Ok(());
+        }
+        if Instant::now() >= deadline {
+            return Err(if crate::service_mode::installed() {
+                "the service is registered but did not come up — check Windows Services".to_string()
+            } else {
+                "the service is still not installed — the elevated install did not finish, \
+                 and the elevated run reported nothing"
+                    .to_string()
+            });
+        }
+        std::thread::sleep(INSTALL_POLL);
+    }
 }
 
 /// Uninstalls the Windows service, returning the database to the
