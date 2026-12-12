@@ -387,12 +387,17 @@ fn register(binary: &Path) -> Result<Registration, String> {
                 std::ptr::addr_of!(recovery).cast::<std::ffi::c_void>(),
             )
         };
-        unsafe {
-            CloseServiceHandle(service);
-            CloseServiceHandle(manager);
-        }
-        if configured == 0 {
-            let error = std::io::Error::last_os_error();
+        // The reason is read before the handles close: closing them must
+        // never stand between the failure and its cause. The service handle
+        // stays open for the start — only the manager's closes here.
+        let config_error = if configured == 0 {
+            Some(std::io::Error::last_os_error())
+        } else {
+            None
+        };
+        unsafe { CloseServiceHandle(manager) };
+        if let Some(error) = config_error {
+            unsafe { CloseServiceHandle(service) };
             return Err(format!(
                 "the service is registered but the crash recovery was refused: {error} — \
                  remove it with sc.exe delete {SERVICE_NAME}"

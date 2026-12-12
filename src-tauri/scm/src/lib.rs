@@ -24,10 +24,10 @@ pub const SERVICE_START: u32 = 0x0010;
 /// The control code that asks the service to stop.
 pub const SERVICE_CONTROL_STOP: u32 = 1;
 /// The control code the SCM sends when the system shuts down.
-pub const SERVICE_CONTROL_SHUTDOWN: u32 = 11;
+pub const SERVICE_CONTROL_SHUTDOWN: u32 = 5;
 /// The control code that asks for the current status; it must leave the
 /// reported state alone.
-pub const SERVICE_CONTROL_INTERROGATE: u32 = 3;
+pub const SERVICE_CONTROL_INTERROGATE: u32 = 4;
 
 /// The service accepts stop requests.
 pub const SERVICE_ACCEPT_STOP: u32 = 0x0000_0001;
@@ -131,7 +131,7 @@ pub fn wide(text: &str) -> Vec<u16> {
 /// Connect right that lets a caller create services in the manager.
 pub const SC_MANAGER_CREATE_SERVICE: u32 = 0x0002;
 /// The right to change a service's configuration.
-pub const SERVICE_CHANGE_CONFIG: u32 = 0x0020;
+pub const SERVICE_CHANGE_CONFIG: u32 = 0x0002;
 
 /// The service starts automatically with the system.
 pub const SERVICE_AUTO_START: u32 = 0x0002;
