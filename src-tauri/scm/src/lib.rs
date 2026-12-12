@@ -49,6 +49,9 @@ pub const SERVICE_RUNNING: u32 = 0x0000_0004;
 pub const ERROR_FAILED_SERVICE_CONTROLLER_CONNECT: i32 = 1063;
 /// The SCM's answer when a stop arrives at a service that is already stopped.
 pub const ERROR_SERVICE_NOT_ACTIVE: i32 = 1062;
+/// The answer when a caller buffer is too small for the result; the required
+/// size comes back in the length argument.
+pub const ERROR_INSUFFICIENT_BUFFER: i32 = 122;
 
 /// The status the SCM keeps for a service, reported through
 /// [`SetServiceStatus`] with the handle [`RegisterServiceCtrlHandlerW`]

@@ -30,6 +30,16 @@ use justplan_core::server_config::{
 
 use crate::instance;
 
+/// The starting size of the SID buffer the account lookup writes into. A SID
+/// is bounded — the documented maximum is 68 bytes — so this resolves every
+/// account in one call; the lookup grows the buffer if a SID ever outgrew it.
+const SID_BUFFER: u32 = 256;
+
+/// The size of the domain buffer the account lookup writes into. Domain names
+/// are short; the buffer exists because the call faults on a null one, not
+/// because the domain is read.
+const DOMAIN_BUFFER: usize = 256;
+
 /// The one-shot modes the binary answers to on its command line; `Some` is
 /// the reason a mode failed, ready for the console. Without a mode argument
 /// the answer is `None` and the regular start decides. The argument strings
@@ -731,38 +741,51 @@ fn account_sid(name: &str) -> Result<String, String> {
         use std::ffi::c_void;
         use std::ptr;
 
-        use justplan_scm::{ConvertSidToStringSidW, LocalFree, LookupAccountNameW, wide};
+        use justplan_scm::{
+            ConvertSidToStringSidW, LocalFree, LookupAccountNameW, wide, ERROR_INSUFFICIENT_BUFFER,
+        };
 
         let wide_name = wide(name);
-        // The two-call pattern: the first call reports the SID's length.
-        let mut length = 0u32;
-        let probed = unsafe {
-            LookupAccountNameW(
-                ptr::null(),
-                wide_name.as_ptr(),
-                ptr::null_mut(),
-                &mut length,
-                ptr::null_mut(),
-                ptr::null_mut(),
-                ptr::null_mut(),
-            )
-        };
-        if probed != 0 || length == 0 {
-            return Err(format!("the account {name} could not be resolved"));
-        }
-
+        // The lookup writes the SID and the account's domain into caller
+        // buffers; null out-parameters fault inside the security DLL on
+        // current Windows, so every buffer is allocated even where the result
+        // is not read. SIDs are small — the documented maximum is 68 bytes —
+        // so the SID buffer resolves every account in one call and grows only
+        // if one ever outgrew it.
+        let mut length = SID_BUFFER;
         let mut buffer = vec![0u8; length as usize];
-        let ok = unsafe {
+        let mut domain = vec![0u16; DOMAIN_BUFFER];
+        let mut domain_len = DOMAIN_BUFFER as u32;
+        let mut account_use = 0u32;
+        let mut ok = unsafe {
             LookupAccountNameW(
                 ptr::null(),
                 wide_name.as_ptr(),
                 buffer.as_mut_ptr().cast::<c_void>(),
                 &mut length,
-                ptr::null_mut(),
-                ptr::null_mut(),
-                ptr::null_mut(),
+                domain.as_mut_ptr(),
+                &mut domain_len,
+                &mut account_use,
             )
         };
+        if ok == 0
+            && std::io::Error::last_os_error().raw_os_error() == Some(ERROR_INSUFFICIENT_BUFFER)
+        {
+            // The failed call reported the size the SID needs; the retry
+            // lands it in a buffer that fits.
+            buffer = vec![0u8; length as usize];
+            ok = unsafe {
+                LookupAccountNameW(
+                    ptr::null(),
+                    wide_name.as_ptr(),
+                    buffer.as_mut_ptr().cast::<c_void>(),
+                    &mut length,
+                    domain.as_mut_ptr(),
+                    &mut domain_len,
+                    &mut account_use,
+                )
+            };
+        }
         if ok == 0 {
             return Err(format!("the account {name} could not be resolved"));
         }
@@ -889,6 +912,19 @@ fn set_dacl(path: &Path, sddl: &str, protected: bool) -> Result<(), String> {
 mod tests {
     use super::*;
     use justplan_core::db::temp_dir;
+
+    // The SID resolution the installer runs before it writes any ACL. The
+    // live install crashed inside the security DLL here, so the lookup runs
+    // in a test first: the service is registered on the machine, and the
+    // lookup needs no elevation.
+    // The account lookup the installer runs before it writes any ACL. A null
+    // out-parameter faulted inside the security DLL, so the resolution runs
+    // here as a regression guard; the current user always resolves.
+    #[test]
+    fn the_current_user_sid_resolves() {
+        let sid = current_user_sid().unwrap();
+        assert!(sid.starts_with("S-1-5-"), "unexpected SID: {sid}");
+    }
 
     // The return path on real files: the old database and its side files
     // move aside to backup names, the service copy lands under the
