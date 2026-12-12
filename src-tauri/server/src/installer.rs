@@ -368,7 +368,8 @@ fn register(binary: &Path) -> Result<Registration, String> {
             wide, ChangeServiceConfig2W, CloseServiceHandle, CreateServiceW, OpenSCManagerW,
             SC_ACTION, SC_ACTION_RESTART, SC_MANAGER_CREATE_SERVICE, SERVICE_AUTO_START,
             SERVICE_CHANGE_CONFIG, SERVICE_CONFIG_FAILURE_ACTIONS, SERVICE_ERROR_NORMAL,
-            SERVICE_FAILURE_ACTIONS, SERVICE_START, SERVICE_WIN32_OWN_PROCESS,
+            SERVICE_FAILURE_ACTIONS, SERVICE_QUERY_STATUS, SERVICE_START,
+            SERVICE_WIN32_OWN_PROCESS,
         };
 
         let manager =
@@ -388,7 +389,13 @@ fn register(binary: &Path) -> Result<Registration, String> {
                 manager,
                 name.as_ptr(),
                 display.as_ptr(),
-                SERVICE_START | SERVICE_CHANGE_CONFIG,
+                // The query bit belongs in the create mask too: the handle
+                // comes back for the start, whose wait polls the service
+                // status, and QueryServiceStatus checks the right against
+                // the handle's mask — without it the install's final wait
+                // was denied even though the registration and the start
+                // both succeeded.
+                SERVICE_START | SERVICE_CHANGE_CONFIG | SERVICE_QUERY_STATUS,
                 SERVICE_WIN32_OWN_PROCESS,
                 SERVICE_AUTO_START,
                 SERVICE_ERROR_NORMAL,
