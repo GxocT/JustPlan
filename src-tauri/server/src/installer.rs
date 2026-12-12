@@ -856,8 +856,8 @@ fn set_dacl(path: &Path, sddl: &str, protected: bool) -> Result<(), String> {
         use std::ptr;
 
         use justplan_scm::{
-            ConvertStringSecurityDescriptorToSecurityDescriptorW, LocalFree,
-            SetNamedSecurityInfoW, SDDL_REVISION_1, SE_FILE_OBJECT,
+            ConvertStringSecurityDescriptorToSecurityDescriptorW, GetSecurityDescriptorDacl,
+            LocalFree, SetNamedSecurityInfoW, SDDL_REVISION_1, SE_FILE_OBJECT,
             DACL_SECURITY_INFORMATION, PROTECTED_DACL_SECURITY_INFORMATION, wide,
         };
 
@@ -873,31 +873,59 @@ fn set_dacl(path: &Path, sddl: &str, protected: bool) -> Result<(), String> {
             )
         };
         if ok == 0 || descriptor.is_null() {
+            let error = std::io::Error::last_os_error();
             return Err(format!(
-                "the access descriptor for {} could not be built",
+                "the access descriptor for {} could not be built: {error}",
                 path.display()
             ));
         }
+
+        // The write takes an ACL, not the whole descriptor: the DACL comes
+        // out of the descriptor and still belongs to it, so the descriptor
+        // is freed only after the write.
+        let mut dacl_present = 0i32;
+        let mut dacl: *mut c_void = ptr::null_mut();
+        let mut dacl_defaulted = 0i32;
+        let ok = unsafe {
+            GetSecurityDescriptorDacl(
+                descriptor,
+                &mut dacl_present,
+                &mut dacl,
+                &mut dacl_defaulted,
+            )
+        };
+        if ok == 0 || dacl_present == 0 || dacl.is_null() {
+            unsafe { LocalFree(descriptor) };
+            return Err(format!(
+                "the access descriptor for {} carries no access list",
+                path.display()
+            ));
+        }
+
         let mut information = DACL_SECURITY_INFORMATION;
         if protected {
             information |= PROTECTED_DACL_SECURITY_INFORMATION;
         }
-        let ok = unsafe {
+        let ret = unsafe {
             SetNamedSecurityInfoW(
                 wide_path.as_mut_ptr(),
                 SE_FILE_OBJECT,
                 information,
                 ptr::null_mut(),
                 ptr::null_mut(),
-                descriptor,
+                dacl,
                 ptr::null_mut(),
             )
         };
+        // The write copies the ACL into the object, so the descriptor can go
+        // now; the failure reason already came back with the call.
         unsafe { LocalFree(descriptor) };
-        if ok == 0 {
+        // SetNamedSecurityInfoW returns a Win32 error code: zero is success.
+        if ret != 0 {
             return Err(format!(
-                "the access rights of {} could not be set",
-                path.display()
+                "the access rights of {} could not be set: {}",
+                path.display(),
+                std::io::Error::from_raw_os_error(ret as i32)
             ));
         }
         Ok(())
@@ -913,10 +941,6 @@ mod tests {
     use super::*;
     use justplan_core::db::temp_dir;
 
-    // The SID resolution the installer runs before it writes any ACL. The
-    // live install crashed inside the security DLL here, so the lookup runs
-    // in a test first: the service is registered on the machine, and the
-    // lookup needs no elevation.
     // The account lookup the installer runs before it writes any ACL. A null
     // out-parameter faulted inside the security DLL, so the resolution runs
     // here as a regression guard; the current user always resolves.
@@ -924,6 +948,62 @@ mod tests {
     fn the_current_user_sid_resolves() {
         let sid = current_user_sid().unwrap();
         assert!(sid.starts_with("S-1-5-"), "unexpected SID: {sid}");
+    }
+
+    // The DACL writer the data directory and the config file lock down with.
+    // It converts an SDDL and writes the descriptor through the security DLL,
+    // so it runs here too: the folder takes the descriptor, stops inheriting
+    // from its parent, and comes back down cleanly because the test user kept
+    // full control.
+    #[test]
+    fn the_dacl_writer_applies_a_descriptor() {
+        let root = temp_dir("dacl-writer");
+        let dir = root.join("locked");
+        std::fs::create_dir(&dir).unwrap();
+        let user_sid = current_user_sid().unwrap();
+        let sddl = format!("D:P(A;;GA;;;SY)(A;;GA;;;BA)(A;;GA;;;{user_sid})");
+        set_dacl(&dir, &sddl, true).unwrap();
+        assert!(dir.exists());
+        // The whole point of the write is that the folder no longer inherits:
+        // a wrong protection flag is silently ignored by the DLL, so read
+        // the control bit back rather than trust the call to have done it.
+        assert!(dacl_is_protected(&dir), "the folder still inherits access");
+        std::fs::remove_dir_all(&root).unwrap();
+    }
+
+    // Reads the folder's security descriptor back and reports whether its
+    // DACL is protected. Used only by the DACL regression test.
+    fn dacl_is_protected(path: &std::path::Path) -> bool {
+        use std::ffi::c_void;
+        use std::ptr;
+        use justplan_scm::{
+            wide, GetNamedSecurityInfoW, GetSecurityDescriptorControl, LocalFree,
+            DACL_SECURITY_INFORMATION, SE_DACL_PROTECTED, SE_FILE_OBJECT,
+        };
+
+        let mut wide_path = wide(&path.to_string_lossy());
+        let mut descriptor: *mut c_void = ptr::null_mut();
+        let ret = unsafe {
+            GetNamedSecurityInfoW(
+                wide_path.as_mut_ptr(),
+                SE_FILE_OBJECT,
+                DACL_SECURITY_INFORMATION,
+                ptr::null_mut(),
+                ptr::null_mut(),
+                ptr::null_mut(),
+                ptr::null_mut(),
+                &mut descriptor,
+            )
+        };
+        if ret != 0 || descriptor.is_null() {
+            return false;
+        }
+        let mut control = 0u16;
+        let mut revision = 0u32;
+        let ok =
+            unsafe { GetSecurityDescriptorControl(descriptor, &mut control, &mut revision) };
+        unsafe { LocalFree(descriptor) };
+        ok != 0 && (control & SE_DACL_PROTECTED) != 0
     }
 
     // The return path on real files: the old database and its side files

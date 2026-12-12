@@ -228,16 +228,21 @@ unsafe extern "system" {
 pub const SE_FILE_OBJECT: u32 = 0x0000_0001;
 /// The discretionary ACL is the part being written.
 pub const DACL_SECURITY_INFORMATION: u32 = 0x0000_0004;
-/// The object stops inheriting new ACL entries from its parent.
-pub const PROTECTED_DACL_SECURITY_INFORMATION: u32 = 0x0000_8000;
+/// The object stops inheriting new ACL entries from its parent. This is the
+/// high bit; a wrong value here is silently ignored and the object keeps
+/// inheriting, so the regression test reads the protection bit back.
+pub const PROTECTED_DACL_SECURITY_INFORMATION: u32 = 0x8000_0000;
+/// The control bit inside a descriptor that marks its DACL protected.
+pub const SE_DACL_PROTECTED: u16 = 0x1000;
 /// The SDDL revision the converter takes.
 pub const SDDL_REVISION_1: u32 = 0x0000_0001;
 
 #[link(name = "advapi32")]
 unsafe extern "system" {
     /// Resolves an account name — a local user or a virtual service account —
-    /// to its SID. The two-call pattern: the first call with a null buffer
-    /// fails and reports the required length.
+    /// to its SID. Every out-parameter must point at real memory: a null
+    /// domain or use buffer faults inside the security DLL on current
+    /// Windows, even though the docs say those may be null.
     pub fn LookupAccountNameW(
         system_name: *const u16,
         account_name: *const u16,
@@ -264,7 +269,20 @@ unsafe extern "system" {
         ignored: *mut u32,
     ) -> i32;
 
+    /// Reads the discretionary ACL out of a security descriptor. The ACL
+    /// pointer comes back still owned by the descriptor, so the descriptor
+    /// must outlive the caller's use of it.
+    pub fn GetSecurityDescriptorDacl(
+        descriptor: *const c_void,
+        dacl_present: *mut i32,
+        dacl: *mut *mut c_void,
+        dacl_defaulted: *mut i32,
+    ) -> i32;
+
     /// Writes a security descriptor's DACL to a file or folder object.
+    /// Returns a Win32 error code: zero is success, anything else is the
+    /// failure reason itself — unlike the BOOL calls above there is no
+    /// separate GetLastError to read.
     pub fn SetNamedSecurityInfoW(
         object_name: *mut u16,
         object_type: u32,
@@ -273,6 +291,27 @@ unsafe extern "system" {
         group: *mut c_void,
         dacl: *mut c_void,
         sacl: *mut c_void,
+    ) -> u32;
+
+    /// Reads a file or folder's security descriptor back. The caller frees
+    /// the returned descriptor with [`LocalFree`].
+    pub fn GetNamedSecurityInfoW(
+        object_name: *mut u16,
+        object_type: u32,
+        security_information: u32,
+        owner: *mut *mut c_void,
+        group: *mut *mut c_void,
+        dacl: *mut *mut c_void,
+        sacl: *mut *mut c_void,
+        descriptor: *mut *mut c_void,
+    ) -> u32;
+
+    /// Reads a descriptor's control bits; the protection bit among them is
+    /// what marks a DACL as no longer inheriting.
+    pub fn GetSecurityDescriptorControl(
+        descriptor: *const c_void,
+        control: *mut u16,
+        revision: *mut u32,
     ) -> i32;
 }
 
