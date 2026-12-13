@@ -245,6 +245,19 @@ impl ServerClient {
         }
     }
 
+    /// The folder the portable server binary is spawned from: the injected
+    /// test folder, or the portable application folder next to the client
+    /// executable. The portable upgrade replaces the server binary here
+    /// (design D11), so the folder resolves through the same rule the
+    /// startup uses.
+    pub fn portable_dir(&self) -> Result<PathBuf, String> {
+        if let Some(dir) = &self.spawn_dir {
+            return Ok(dir.clone());
+        }
+        mode_dir(Mode::Portable)
+            .ok_or_else(|| "the server location could not be resolved".to_string())
+    }
+
     /// Calls one server operation: `POST /api/{operation}` with the token
     /// from the resolved config and a JSON argument object, answering with
     /// the server's DTO body. A failure that means the server is down is

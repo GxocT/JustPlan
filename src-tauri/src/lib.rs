@@ -4,6 +4,7 @@ mod revision_poll;
 pub mod server_client;
 mod server_http;
 mod server_process;
+mod server_update;
 mod service_install;
 mod service_mode;
 
@@ -429,15 +430,17 @@ fn uninstall_service(state: State<AppState>, return_data: bool) -> Result<(), St
 
 /// The update-required resolving action for the current mode (design D11).
 /// In service mode the bundled sidecar runs elevated: the service stops,
-/// the registered binary is replaced by this build, the service starts.
-/// The portable upgrade — shutdown, replace, start — comes with 7.1; until
-/// then portable mode answers a clear not-yet-available error.
+/// the registered binary is replaced by this build, the service starts. In
+/// portable mode the upgrade runs in-process: the mismatched server is shut
+/// down through its authenticated operation, this build's embedded server
+/// binary replaces the old one, and the new server starts from the same
+/// folder — no elevation, no restart of the client.
 #[tauri::command]
-fn update_server() -> Result<(), String> {
+fn update_server(state: State<AppState>) -> Result<(), String> {
     if crate::service_mode::installed() {
         crate::service_install::update()
     } else {
-        Err("The portable upgrade flow is not part of this build yet.".to_string())
+        crate::server_update::run(&state.server)
     }
 }
 
