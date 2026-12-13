@@ -1,3 +1,4 @@
+import { getVersion } from "@tauri-apps/api/app";
 import { invoke } from "@tauri-apps/api/core";
 import { listen } from "@tauri-apps/api/event";
 import { downscaleImage, pickImageFile } from "./image";
@@ -11,6 +12,7 @@ import type {
   McpChangedEvent,
   McpStatusDto,
   ProjectDto,
+  ServerStatusDto,
   StatusDto,
   TaskDto,
   WeekViewDto,
@@ -149,46 +151,46 @@ export const api = {
     hasTauriIpc
       ? invoke<DatabaseInfoDto>("get_database_info")
       : (mock(m => m.getDatabaseInfo()) as Promise<DatabaseInfoDto>),
-  validateDatabase: (path: string) =>
-    hasTauriIpc
-      ? invoke<boolean>("validate_database", { path })
-      : (mock(m => m.validateDatabase(path)) as Promise<boolean>),
-  loadDatabase: (path: string) =>
-    hasTauriIpc
-      ? invoke<DatabaseInfoDto>("load_database", { path })
-      : (mock(m => m.loadDatabase(path)) as Promise<DatabaseInfoDto>),
   mcpStatus: () =>
     hasTauriIpc
       ? invoke<McpStatusDto>("mcp_status")
       : (mock(m => m.mcpStatus()) as Promise<McpStatusDto>),
-  setMcpEnabled: (enabled: boolean) =>
+  // The server connection snapshot behind the server-unavailable state:
+  // mode, liveness and the reason. Composed backend-side, never fails.
+  serverStatus: () =>
     hasTauriIpc
-      ? invoke<McpStatusDto>("mcp_set_enabled", { enabled })
-      : (mock(m => m.setMcpEnabled(enabled)) as Promise<McpStatusDto>),
-  setMcpPort: (port: number) =>
+      ? invoke<ServerStatusDto>("server_status")
+      : (mock(m => m.serverStatus()) as Promise<ServerStatusDto>),
+  // The client's own version: the Tauri app version under Tauri, the
+  // harness's fixed mirror otherwise. Compared with the server-reported
+  // version for the update-required state (design D11).
+  clientVersion: () =>
     hasTauriIpc
-      ? invoke<McpStatusDto>("mcp_set_port", { port })
-      : (mock(m => m.setMcpPort(port)) as Promise<McpStatusDto>),
-  // Native file picker under Tauri: any file name is allowed, only the file
-  // content decides whether it is a JustPlan database. The harness has no
-  // filesystem, so it prompts for a simulated path instead.
-  pickDatabaseFile: async (): Promise<string | null> => {
-    if (!hasTauriIpc) {
-      return (await mock(m => m.pickDatabaseFile())) as string | null;
-    }
-    const { open } = await import("@tauri-apps/plugin-dialog");
-    const selected = await open({
-      directory: false,
-      multiple: false,
-      filters: [
-        {
-          name: "JustPlan database",
-          extensions: ["db", "sqlite", "sqlite3"],
-        },
-      ],
-    });
-    return typeof selected === "string" ? selected : null;
-  },
+      ? getVersion()
+      : (mock(m => m.clientVersion()) as Promise<string>),
+  // The stopped-service action: starts the installed service through the
+  // SCM; the SCM's answer travels back unchanged.
+  startService: () =>
+    hasTauriIpc
+      ? invoke<void>("start_service")
+      : (mock(m => m.startService()) as Promise<void>),
+  // The Server group's service actions, confirmation-gated in the UI. The
+  // elevated mechanics — the sidecar launch behind a single UAC prompt —
+  // come with the installer tasks (6.2–6.4), and the version-match upgrade
+  // with 7.1–7.2; until then the backend answers with a clear
+  // not-yet-available error (design D10: the client never runs elevated).
+  installService: () =>
+    hasTauriIpc
+      ? invoke<void>("install_service")
+      : (mock(m => m.installService()) as Promise<void>),
+  uninstallService: (returnData: boolean) =>
+    hasTauriIpc
+      ? invoke<void>("uninstall_service", { returnData })
+      : (mock(m => m.uninstallService(returnData)) as Promise<void>),
+  updateServer: () =>
+    hasTauriIpc
+      ? invoke<void>("update_server")
+      : (mock(m => m.updateServer()) as Promise<void>),
   // The agent commands: dispatch renders nothing here — the caller renders
   // the prompt and sends the text; the backend owns the session lifecycle.
   agentDispatch: (taskId: number, promptText: string) =>
@@ -261,6 +263,27 @@ export function onMcpChanged(handler: (event: McpChangedEvent) => void): () => v
   const subscribe: Promise<() => void> = hasTauriIpc
     ? listen<McpChangedEvent>("mcp:changed", (event) => handler(event.payload))
     : (mock(m => m.onMcpChanged(handler)) as Promise<() => void>);
+  void subscribe.then((fn) => {
+    // The subscription may resolve after an immediate unmount.
+    if (cancelled) fn();
+    else unlisten = fn;
+  });
+  return () => {
+    cancelled = true;
+    unlisten?.();
+  };
+}
+
+// Subscribes to the server connection state and returns the unsubscribe
+// function. The backend pushes it on every change, so the
+// server-unavailable state appears and disappears without polling; the
+// browser harness serves it from the scripted outage switch.
+export function onServerState(handler: (status: ServerStatusDto) => void): () => void {
+  let cancelled = false;
+  let unlisten: (() => void) | undefined;
+  const subscribe: Promise<() => void> = hasTauriIpc
+    ? listen<ServerStatusDto>("server:state", (event) => handler(event.payload))
+    : (mock(m => m.onServerState(handler)) as Promise<() => void>);
   void subscribe.then((fn) => {
     // The subscription may resolve after an immediate unmount.
     if (cancelled) fn();

@@ -21,6 +21,7 @@ import type {
   McpChangedEvent,
   McpStatusDto,
   ProjectDto,
+  ServerStatusDto,
   StatusDto,
   TaskDto,
   WeekViewDto,
@@ -195,6 +196,7 @@ function persist(): void {
 function reset(): void {
   localStorage.removeItem(STORAGE_KEY);
   state = emptyState();
+  serviceActionLog = [];
 }
 
 declare global {
@@ -203,6 +205,17 @@ declare global {
       reset(): void;
       addStatus(key: string, labelKey?: string): StatusDto;
       removeStatus(key: string): void;
+      // Simulates the server outage so the server-unavailable state can be
+      // exercised; the event goes out like the backend's `server:state`.
+      setServerAvailable(available: boolean): void;
+      // Scripts the deployment mode (the Server group's mode text and its
+      // mode action) and the server-reported version (the update-required
+      // state against the client mirror); both emit like `server:state`.
+      setServerMode(mode: "portable" | "service"): void;
+      setServerVersion(version: string | null): void;
+      // The recorded service actions (install/uninstall/update) — the
+      // confirmation-flow assertions; cleared by reset().
+      serviceActions(): string[];
       agent: {
         // The registration presence: false makes the agent commands report
         // "OpenCode is not running", like the backend without a registration.
@@ -234,6 +247,10 @@ window.__tpMock = {
   reset,
   addStatus,
   removeStatus,
+  setServerAvailable,
+  setServerMode,
+  setServerVersion,
+  serviceActions,
   agent: {
     setServiceRunning,
     setServiceFailure,
@@ -587,72 +604,106 @@ export function getDatabaseInfo(): DatabaseInfoDto {
   return { directory: parentDirectory(path), path };
 }
 
-// Any non-empty path without the word "invalid" validates, so the disabled
-// Load path stays testable in the harness.
-export function validateDatabase(path: string): boolean {
-  const trimmed = path.trim();
-  return trimmed !== "" && !trimmed.toLowerCase().includes("invalid");
-}
-
-export function loadDatabase(path: string): DatabaseInfoDto {
-  const trimmed = path.trim();
-  if (!validateDatabase(trimmed)) {
-    throw new Error("not a valid JustPlan database file");
-  }
-  state.settings[DB_PATH_KEY] = trimmed;
-  persist();
-  return getDatabaseInfo();
-}
-
-export function pickDatabaseFile(): string | null {
-  const next = window.prompt(
-    'Simulated database file (include "invalid" to test a rejected path)',
-    getDatabaseInfo().path,
-  );
-  const trimmed = next?.trim() ?? "";
-  return trimmed === "" ? null : trimmed;
-}
-
 export function pickDirectory(): string | null {
   const next = window.prompt("Simulated working directory");
   const trimmed = next?.trim() ?? "";
   return trimmed === "" ? null : trimmed;
 }
 
-// MCP lifecycle mirror (ports.rs settings rules): there is no real listener in
-// the browser harness, so `running` simply tracks the stored preference. The
-// port range and the defaults match the backend commands.
-const MCP_ENABLED_KEY = "mcp.enabled";
-const MCP_PORT_KEY = "mcp.port";
+// MCP status mirror (composed client-side since the server took over the
+// endpoint): the harness has one fixed port, `running` tracks the scripted
+// server availability, and the error mirrors the outage reason — the same
+// shape the backend composes from the config and the liveness probe.
 const DEFAULT_MCP_PORT = 47821;
-const MIN_MCP_PORT = 1024;
-const MAX_MCP_PORT = 65535;
 
 export function mcpStatus(): McpStatusDto {
-  const enabled = state.settings[MCP_ENABLED_KEY] === "1";
-  const port = Number(state.settings[MCP_PORT_KEY] ?? DEFAULT_MCP_PORT);
   return {
-    enabled,
-    port,
-    running: enabled,
-    endpoint: `http://127.0.0.1:${port}/mcp`,
-    error: null,
+    port: DEFAULT_MCP_PORT,
+    running: serverStatusState.connected,
+    endpoint: `http://127.0.0.1:${DEFAULT_MCP_PORT}/mcp`,
+    error: serverStatusState.connected ? null : serverStatusState.reason,
   };
 }
 
-export function setMcpEnabled(enabled: boolean): McpStatusDto {
-  state.settings[MCP_ENABLED_KEY] = enabled ? "1" : "0";
-  persist();
-  return mcpStatus();
+// Server connection mirror: the harness's server is "connected" by default,
+// and window.__tpMock scripts the states the settings Server group renders:
+// setServerAvailable(false) for the outage, setServerMode("service") for the
+// service deployment and setServerVersion(...) for the version mismatch that
+// triggers the update-required state. The event goes out through the same
+// wrapper api.ts uses.
+const serverListeners = new Set<{ handler: (status: ServerStatusDto) => void }>();
+const serverStatusState: ServerStatusDto = {
+  mode: "portable",
+  connected: true,
+  version: "mock",
+  reason: null,
+};
+
+// The client-version mirror: the harness has one fixed version, equal to the
+// mock server's by default so the update-required state stays off until
+// setServerVersion scripts a mismatch.
+export function clientVersion(): string {
+  return "mock";
 }
 
-export function setMcpPort(port: number): McpStatusDto {
-  if (!Number.isInteger(port) || port < MIN_MCP_PORT || port > MAX_MCP_PORT) {
-    throw new Error(`port ${port} is outside the accepted range`);
-  }
-  state.settings[MCP_PORT_KEY] = String(port);
-  persist();
-  return mcpStatus();
+function emitServerState(): void {
+  const snapshot = serverStatus();
+  for (const entry of [...serverListeners]) entry.handler(snapshot);
+}
+
+export function serverStatus(): ServerStatusDto {
+  return { ...serverStatusState };
+}
+
+export function onServerState(handler: (status: ServerStatusDto) => void): () => void {
+  const entry = { handler };
+  serverListeners.add(entry);
+  return () => {
+    serverListeners.delete(entry);
+  };
+}
+
+export function setServerAvailable(available: boolean): void {
+  serverStatusState.connected = available;
+  serverStatusState.reason = available ? null : "simulated outage (browser harness)";
+  emitServerState();
+}
+
+export function setServerMode(mode: "portable" | "service"): void {
+  serverStatusState.mode = mode;
+  emitServerState();
+}
+
+export function setServerVersion(version: string | null): void {
+  serverStatusState.version = version;
+  emitServerState();
+}
+
+export function startService(): void {
+  // The browser harness has no service manager; the action is inert here
+  // and the real SCM answer travels back from the backend under Tauri.
+}
+
+// The Server group's service actions: the harness has no service manager
+// and no installer, so a confirmed action is recorded instead of performed
+// — the confirmation gate is what the UI test asserts. The real elevated
+// flows come with the installer (6.2–6.4) and the upgrade tasks (7.1–7.2).
+let serviceActionLog: string[] = [];
+
+export function installService(): void {
+  serviceActionLog.push("install");
+}
+
+export function uninstallService(returnData: boolean): void {
+  serviceActionLog.push(returnData ? "uninstall:return-data" : "uninstall:keep-data");
+}
+
+export function updateServer(): void {
+  serviceActionLog.push("update");
+}
+
+export function serviceActions(): string[] {
+  return [...serviceActionLog];
 }
 
 // Agent integration settings mirror (ports the backend's settings rules):

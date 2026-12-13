@@ -1,0 +1,611 @@
+//! The client RPC API: one JSON operation per application command.
+//!
+//! Every operation is `POST /api/{operation}` with a JSON argument object and
+//! answers with the command's DTO unchanged; a failure is HTTP 400 with the
+//! domain error string inside `{"error": ...}`, so the client proxy can keep
+//! the exact messages the commands produced (design D4, planner-server spec).
+//! Mutating operations run inside [`revision::with_mutation`], which advances
+//! the change revision in the same transaction (design D6); settings and the
+//! agent mappings are writes but never planner changes, so they leave the
+//! revision alone.
+
+use justplan_core::agent_mappings;
+use justplan_core::{
+    projects, revision, settings, tasks, week,
+};
+use justplan_protocol::{ApiErrorDto, DatabaseInfoDto};
+use rusqlite::Connection;
+use serde::Serialize;
+use serde_json::{Map, Value};
+
+use crate::database::Database;
+use crate::state::{Mode, ServerState};
+
+/// Answers a request the router could not even read; used for oversized or
+/// truncated bodies so the client sees the same error shape as a domain
+/// failure.
+pub fn rejection(status: u16, message: &str) -> (u16, Vec<u8>) {
+    error(status, message)
+}
+
+/// Runs one operation against the shared database and returns the HTTP status
+/// and the JSON body.
+pub fn handle(state: &ServerState, operation: &str, body: &[u8]) -> (u16, Vec<u8>) {
+    let args = match parse_args(body) {
+        Ok(args) => args,
+        Err(message) => return error(400, &message),
+    };
+    match call(state, operation, &args) {
+        Ok(value) => (200, serde_json::to_vec(&value).unwrap_or_default()),
+        Err(message) => error(400, &message),
+    }
+}
+
+fn call(state: &ServerState, operation: &str, args: &Map<String, Value>) -> Result<Value, String> {
+    let db = &state.db;
+    match operation {
+        "shutdown" => {
+            // Only the portable process may end itself; the service manager
+            // owns the service lifetime (planner-server spec).
+            if state.mode == Mode::Service {
+                return Err(
+                    "the server cannot be shut down while running as a service".to_string()
+                );
+            }
+            state.shutdown.request();
+            Ok(Value::Null)
+        }
+        "project_list" => db.with(|conn| json(projects::list_projects(conn)?)),
+        "project_add" => {
+            let name = arg_str(args, "name")?;
+            mutate(db, |conn| json(projects::add_project(conn, &name)?))
+        }
+        "project_update" => {
+            let id = arg_id(args, "id")?;
+            let name = arg_str(args, "name")?;
+            let color_index = arg_id(args, "color_index")?;
+            let icon_image = arg_opt_str(args, "icon_image")?;
+            let workdir = arg_opt_str(args, "workdir")?;
+            mutate(db, |conn| {
+                json(projects::update_project(
+                    conn,
+                    id,
+                    &name,
+                    color_index,
+                    icon_image.as_deref(),
+                    workdir.as_deref(),
+                )?)
+            })
+        }
+        "project_delete" => {
+            let id = arg_id(args, "id")?;
+            // The client interrupts its OpenCode runs before it calls this;
+            // the server only owns the cascade (design D12).
+            mutate(db, |conn| json(projects::delete_project(conn, id)?))
+        }
+        "task_add" => {
+            let project_id = arg_id(args, "project_id")?;
+            let status = arg_str(args, "status")?;
+            let title = arg_str(args, "title")?;
+            let description = arg_str(args, "description")?;
+            mutate(db, |conn| {
+                json(tasks::add_task(
+                    conn,
+                    project_id,
+                    &status,
+                    &title,
+                    &description,
+                )?)
+            })
+        }
+        "task_update" => {
+            let id = arg_id(args, "id")?;
+            let title = arg_str(args, "title")?;
+            let description = arg_str(args, "description")?;
+            mutate(db, |conn| {
+                json(tasks::update_task(conn, id, &title, &description)?)
+            })
+        }
+        "task_delete" => {
+            let id = arg_id(args, "id")?;
+            mutate(db, |conn| json(tasks::delete_task(conn, id)?))
+        }
+        "task_move" => {
+            let task_id = arg_id(args, "task_id")?;
+            let target_status = arg_str(args, "target_status")?;
+            let target_index = arg_id(args, "target_index")?;
+            mutate(db, |conn| {
+                json(tasks::move_task(
+                    conn,
+                    task_id,
+                    &target_status,
+                    target_index,
+                )?)
+            })
+        }
+        "board_get" => {
+            let project_id = arg_id(args, "project_id")?;
+            db.with(|conn| json(tasks::get_board(conn, project_id)?))
+        }
+        "status_list" => db.with(|conn| json(tasks::list_statuses(conn)?)),
+        "status_create" => {
+            let key = arg_str(args, "key")?;
+            let position = arg_id(args, "position")?;
+            let label_key = arg_str(args, "label_key")?;
+            mutate(db, |conn| {
+                json(tasks::add_status(conn, &key, position, &label_key)?)
+            })
+        }
+        "week_view_get" => db.with(|conn| json(week::get_week_view(conn)?)),
+        "setting_get" => {
+            let key = arg_str(args, "key")?;
+            db.with(|conn| json(settings::get_setting(conn, &key)?))
+        }
+        "setting_set" => {
+            let key = arg_str(args, "key")?;
+            let value = arg_str(args, "value")?;
+            db.with(|conn| json(settings::set_setting(conn, &key, &value)?))
+        }
+        "database_info" => {
+            let directory = db
+                .path()
+                .parent()
+                .ok_or_else(|| "the database path has no parent directory".to_string())?;
+            Ok(json(DatabaseInfoDto {
+                directory: directory.display().to_string(),
+                path: db.path().display().to_string(),
+            })?)
+        }
+        "revision" => db.with(|conn| json(revision::current(conn)?)),
+        "agent_mapping_get" => {
+            let task_id = arg_id(args, "task_id")?;
+            db.with(|conn| json(agent_mappings::get(conn, task_id)?))
+        }
+        "agent_mapping_set" => {
+            let task_id = arg_id(args, "task_id")?;
+            let session_id = arg_str(args, "session_id")?;
+            let directory = arg_str(args, "directory")?;
+            db.with(|conn| {
+                json(agent_mappings::set(
+                    conn,
+                    task_id,
+                    &session_id,
+                    &directory,
+                )?)
+            })
+        }
+        "agent_mapping_list" => db.with(|conn| json(agent_mappings::list(conn)?)),
+        "agent_dispatch_target" => {
+            // The dispatch working directory, resolved task→project→workdir
+            // on the server (design D15): a read, so the revision stays
+            // alone; no directory is `null`, an unknown task is the
+            // task-not-found error, and the client validates the answer.
+            let task_id = arg_id(args, "task_id")?;
+            db.with(|conn| json(tasks::dispatch_target(conn, task_id)?))
+        }
+        other => Err(format!("unknown operation {other}")),
+    }
+}
+
+/// Runs a mutating operation and its revision bump in one transaction.
+fn mutate<T>(
+    db: &Database,
+    work: impl FnOnce(&Connection) -> Result<T, String>,
+) -> Result<T, String> {
+    db.with(|conn| revision::with_mutation(conn, work))
+}
+
+fn json<T: Serialize>(value: T) -> Result<Value, String> {
+    serde_json::to_value(value).map_err(|error| error.to_string())
+}
+
+fn error(status: u16, message: &str) -> (u16, Vec<u8>) {
+    let body = ApiErrorDto {
+        error: message.to_string(),
+    };
+    (status, serde_json::to_vec(&body).unwrap_or_default())
+}
+
+fn parse_args(body: &[u8]) -> Result<Map<String, Value>, String> {
+    if body.iter().all(u8::is_ascii_whitespace) {
+        return Ok(Map::new());
+    }
+    match serde_json::from_slice::<Value>(body) {
+        Ok(Value::Object(args)) => Ok(args),
+        Ok(_) => Err("arguments must be a JSON object".to_string()),
+        Err(error) => Err(format!("could not parse the arguments: {error}")),
+    }
+}
+
+fn arg_str(args: &Map<String, Value>, key: &str) -> Result<String, String> {
+    args.get(key)
+        .and_then(Value::as_str)
+        .map(str::to_string)
+        .ok_or_else(|| format!("argument {key} must be a string"))
+}
+
+fn arg_opt_str(args: &Map<String, Value>, key: &str) -> Result<Option<String>, String> {
+    match args.get(key) {
+        None | Some(Value::Null) => Ok(None),
+        Some(Value::String(value)) => Ok(Some(value.clone())),
+        Some(_) => Err(format!("argument {key} must be a string or null")),
+    }
+}
+
+fn arg_id(args: &Map<String, Value>, key: &str) -> Result<i64, String> {
+    args.get(key)
+        .and_then(Value::as_i64)
+        .ok_or_else(|| format!("argument {key} must be an integer"))
+}
+
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use justplan_core::db::{self, temp_dir};
+    use crate::handler::{self, PlannerHandler};
+    use crate::listener::ServerHandle;
+    use justplan_core::{projects, tasks};
+    use serde_json::json;
+    use std::io::{Read, Write};
+    use std::net::{SocketAddr, TcpStream};
+    use std::sync::Arc;
+
+    const TOKEN: &str = "0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef";
+
+    fn serve(tag: &str) -> (ServerHandle, Arc<ServerState>) {
+        serve_mode(tag, Mode::Portable)
+    }
+
+    fn serve_mode(tag: &str, mode: Mode) -> (ServerHandle, Arc<ServerState>) {
+        let root = temp_dir(tag);
+        let db = Arc::new(Database::open_at(&root.join("data").join(db::DB_FILE_NAME)).unwrap());
+        let state = Arc::new(ServerState::new(Arc::clone(&db), mode));
+        let handle = crate::listener::start(
+            &handler::server_config(0),
+            PlannerHandler::shared(db),
+            TOKEN.to_string(),
+            Arc::clone(&state),
+        )
+        .expect("the ephemeral bind must succeed");
+        (handle, state)
+    }
+
+    /// One API call over a real socket; returns the status line and the body
+    /// as JSON.
+    fn post(addr: SocketAddr, operation: &str, body: Value) -> (String, Value) {
+        post_raw(
+            addr,
+            operation,
+            &serde_json::to_string(&body).unwrap(),
+            Some(TOKEN),
+        )
+    }
+
+    fn post_raw(
+        addr: SocketAddr,
+        operation: &str,
+        body: &str,
+        token: Option<&str>,
+    ) -> (String, Value) {
+        let auth = token
+            .map(|token| format!("Authorization: Bearer {token}\r\n"))
+            .unwrap_or_default();
+        let raw = format!(
+            "POST /api/{operation} HTTP/1.1\r\nHost: 127.0.0.1\r\n{auth}\
+             Content-Type: application/json\r\nContent-Length: {}\r\n\r\n{body}",
+            body.len()
+        );
+        let mut stream = TcpStream::connect(addr).unwrap();
+        stream.write_all(raw.as_bytes()).unwrap();
+        let mut response = String::new();
+        stream.read_to_string(&mut response).unwrap();
+        let (head, payload) = response.split_once("\r\n\r\n").unwrap();
+        let status = head.lines().next().unwrap().to_string();
+        let body = if payload.is_empty() {
+            Value::Null
+        } else {
+            serde_json::from_str(payload).unwrap_or(Value::Null)
+        };
+        (status, body)
+    }
+
+    #[test]
+    fn every_operation_round_trips_through_the_api() {
+        let (handle, state) = serve("api-round-trip");
+        let addr = handle.addr();
+        let revision_start = state.db.with(revision::current).unwrap();
+
+        // Projects.
+        let (status, project) = post(addr, "project_add", json!({ "name": "Garden" }));
+        assert!(status.starts_with("HTTP/1.1 200"), "{status}: {project}");
+        let project_id = project["id"].as_i64().unwrap();
+        assert_eq!(project["label"], json!("GA"));
+
+        let (status, projects) = post(addr, "project_list", json!({}));
+        assert!(status.starts_with("HTTP/1.1 200"), "{status}: {projects}");
+        assert_eq!(projects.as_array().unwrap().len(), 1);
+
+        let (status, updated) = post(
+            addr,
+            "project_update",
+            json!({ "id": project_id, "name": "Yard", "color_index": 2 }),
+        );
+        assert!(status.starts_with("HTTP/1.1 200"), "{status}: {updated}");
+        assert_eq!(updated["name"], json!("Yard"));
+        assert_eq!(updated["colorIndex"], json!(2));
+
+        // Tasks and the board.
+        let (status, task) = post(
+            addr,
+            "task_add",
+            json!({ "project_id": project_id, "status": "todo", "title": "Water", "description": "Can" }),
+        );
+        assert!(status.starts_with("HTTP/1.1 200"), "{status}: {task}");
+        let task_id = task["id"].as_i64().unwrap();
+
+        let (status, board) = post(addr, "board_get", json!({ "project_id": project_id }));
+        assert!(status.starts_with("HTTP/1.1 200"), "{status}: {board}");
+        let columns = board["columns"].as_array().unwrap();
+        assert_eq!(columns.len(), 4);
+        assert_eq!(columns[1]["tasks"].as_array().unwrap().len(), 1);
+
+        let (status, moved) = post(
+            addr,
+            "task_move",
+            json!({ "task_id": task_id, "target_status": "backlog", "target_index": 0 }),
+        );
+        assert!(status.starts_with("HTTP/1.1 200"), "{status}: {moved}");
+        assert_eq!(moved["status"], json!("backlog"));
+
+        let (status, updated) = post(
+            addr,
+            "task_update",
+            json!({ "id": task_id, "title": "Water the roses", "description": "Deeply" }),
+        );
+        assert!(status.starts_with("HTTP/1.1 200"), "{status}: {updated}");
+        assert_eq!(updated["title"], json!("Water the roses"));
+
+        // Statuses.
+        let (status, statuses) = post(addr, "status_list", json!({}));
+        assert!(status.starts_with("HTTP/1.1 200"), "{status}: {statuses}");
+        assert_eq!(statuses.as_array().unwrap().len(), 4);
+        let (status, created) = post(
+            addr,
+            "status_create",
+            json!({ "key": "review", "position": 4, "label_key": "column.review" }),
+        );
+        assert!(status.starts_with("HTTP/1.1 200"), "{status}: {created}");
+        assert_eq!(created["key"], json!("review"));
+
+        // Settings, the week view and the database info.
+        let (status, missing) = post(addr, "setting_get", json!({ "key": "theme" }));
+        assert!(status.starts_with("HTTP/1.1 200"), "{status}: {missing}");
+        assert_eq!(missing, json!(null));
+        let (status, _) = post(addr, "setting_set", json!({ "key": "theme", "value": "dark" }));
+        assert!(status.starts_with("HTTP/1.1 200"), "{status}");
+        let (status, stored) = post(addr, "setting_get", json!({ "key": "theme" }));
+        assert!(status.starts_with("HTTP/1.1 200"), "{status}: {stored}");
+        assert_eq!(stored, json!("dark"));
+
+        let (status, week) = post(addr, "week_view_get", json!({}));
+        assert!(status.starts_with("HTTP/1.1 200"), "{status}: {week}");
+        assert!(week["days"].is_array(), "{week}");
+
+        let (status, info) = post(addr, "database_info", json!({}));
+        assert!(status.starts_with("HTTP/1.1 200"), "{status}: {info}");
+        assert_eq!(info["path"], json!(state.db.path().display().to_string()));
+
+        // The mappings.
+        let (status, _) = post(
+            addr,
+            "agent_mapping_set",
+            json!({ "task_id": task_id, "session_id": "ses_1", "directory": "C:\\work" }),
+        );
+        assert!(status.starts_with("HTTP/1.1 200"), "{status}");
+        let (status, mapping) = post(addr, "agent_mapping_get", json!({ "task_id": task_id }));
+        assert!(status.starts_with("HTTP/1.1 200"), "{status}: {mapping}");
+        assert_eq!(mapping["sessionId"], json!("ses_1"));
+        assert_eq!(mapping["directory"], json!("C:\\work"));
+        let (status, all) = post(addr, "agent_mapping_list", json!({}));
+        assert!(status.starts_with("HTTP/1.1 200"), "{status}: {all}");
+        assert_eq!(all.as_array().unwrap().len(), 1);
+
+        // Every planner mutation advanced the revision; the reads and the
+        // mapping writes did not.
+        let revision_after = state.db.with(revision::current).unwrap();
+        assert_eq!(revision_after, revision_start + 6);
+
+        // Deletes: the task takes its mapping with it.
+        let (status, _) = post(addr, "task_delete", json!({ "id": task_id }));
+        assert!(status.starts_with("HTTP/1.1 200"), "{status}");
+        let (status, gone) = post(addr, "agent_mapping_get", json!({ "task_id": task_id }));
+        assert!(status.starts_with("HTTP/1.1 200"), "{status}: {gone}");
+        assert_eq!(gone, json!(null));
+        let (status, _) = post(addr, "project_delete", json!({ "id": project_id }));
+        assert!(status.starts_with("HTTP/1.1 200"), "{status}");
+        assert_eq!(state.db.with(revision::current).unwrap(), revision_after + 2);
+
+        handle.stop();
+    }
+
+    #[test]
+    fn the_dispatch_target_resolves_through_the_api() {
+        let (handle, state) = serve("api-dispatch-target");
+        let addr = handle.addr();
+
+        // A project with a working directory and one task in it.
+        let (status, project) = post(addr, "project_add", json!({ "name": "Garden" }));
+        assert!(status.starts_with("HTTP/1.1 200"), "{status}: {project}");
+        let project_id = project["id"].as_i64().unwrap();
+        let (status, _) = post(
+            addr,
+            "project_update",
+            json!({
+                "id": project_id,
+                "name": "Garden",
+                "color_index": 0,
+                "workdir": "C:\\Projects\\Garden",
+            }),
+        );
+        assert!(status.starts_with("HTTP/1.1 200"), "{status}");
+        let (status, task) = post(
+            addr,
+            "task_add",
+            json!({ "project_id": project_id, "status": "todo", "title": "Water", "description": "Can" }),
+        );
+        assert!(status.starts_with("HTTP/1.1 200"), "{status}: {task}");
+        let task_id = task["id"].as_i64().unwrap();
+
+        // A project without a working directory and its task.
+        let (status, bare) = post(addr, "project_add", json!({ "name": "Depot" }));
+        assert!(status.starts_with("HTTP/1.1 200"), "{status}: {bare}");
+        let bare_id = bare["id"].as_i64().unwrap();
+        let (status, bare_task) = post(
+            addr,
+            "task_add",
+            json!({ "project_id": bare_id, "status": "todo", "title": "Stock", "description": "Shelves" }),
+        );
+        assert!(status.starts_with("HTTP/1.1 200"), "{status}: {bare_task}");
+        let bare_task_id = bare_task["id"].as_i64().unwrap();
+        let revision = state.db.with(revision::current).unwrap();
+
+        // The dispatch target is the project's working directory.
+        let (status, target) =
+            post(addr, "agent_dispatch_target", json!({ "task_id": task_id }));
+        assert!(status.starts_with("HTTP/1.1 200"), "{status}: {target}");
+        assert_eq!(target, json!("C:\\Projects\\Garden"));
+
+        // The project without a working directory answers with no directory.
+        let (status, target) = post(
+            addr,
+            "agent_dispatch_target",
+            json!({ "task_id": bare_task_id }),
+        );
+        assert!(status.starts_with("HTTP/1.1 200"), "{status}: {target}");
+        assert_eq!(target, json!(null));
+
+        // An unknown task fails with the task-not-found error.
+        let (status, body) =
+            post(addr, "agent_dispatch_target", json!({ "task_id": 9999 }));
+        assert!(status.starts_with("HTTP/1.1 400"), "{status}: {body}");
+        assert_eq!(body["error"], json!("task 9999 not found"));
+
+        // The resolution is a read: the revision stays where the setup left it.
+        assert_eq!(state.db.with(revision::current).unwrap(), revision);
+
+        handle.stop();
+    }
+
+    #[test]
+    fn business_failures_keep_the_command_message() {
+        let (handle, state) = serve("api-error-parity");
+        let addr = handle.addr();
+        let (status, body) = post(addr, "project_add", json!({ "name": "Garden" }));
+        assert!(status.starts_with("HTTP/1.1 200"), "{status}: {body}");
+        let project_id = body["id"].as_i64().unwrap();
+
+        let (status, body) = post(
+            addr,
+            "task_add",
+            json!({ "project_id": project_id, "status": "todo", "title": "  ", "description": "D" }),
+        );
+        assert!(status.starts_with("HTTP/1.1 400"), "{status}: {body}");
+
+        // The exact string the domain operation returns: the API adds no
+        // wording of its own.
+        let expected = state
+            .db
+            .with(|conn| tasks::add_task(conn, project_id, "todo", "  ", "D"))
+            .unwrap_err();
+        assert_eq!(body["error"], json!(expected));
+
+        let (status, body) = post(addr, "project_add", json!({ "name": "A" }));
+        assert!(status.starts_with("HTTP/1.1 400"), "{status}: {body}");
+        let expected = state.db.with(|conn| projects::add_project(conn, "A")).unwrap_err();
+        assert_eq!(body["error"], json!(expected));
+
+        // An unknown operation is its own 400, not a panic or a silent OK.
+        let (status, body) = post(addr, "no_such_operation", json!({}));
+        assert!(status.starts_with("HTTP/1.1 400"), "{status}: {body}");
+        assert_eq!(body["error"], json!("unknown operation no_such_operation"));
+
+        handle.stop();
+    }
+
+    #[test]
+    fn api_calls_require_the_token_and_post() {
+        let (handle, _state) = serve("api-auth-method");
+        let addr = handle.addr();
+        let (status, body) = post_raw(addr, "project_list", "{}", None);
+        assert!(status.starts_with("HTTP/1.1 401"), "{status}: {body}");
+
+        let mut stream = TcpStream::connect(addr).unwrap();
+        let raw = format!(
+            "GET /api/project_list HTTP/1.1\r\nAuthorization: Bearer {TOKEN}\r\n\r\n"
+        );
+        stream.write_all(raw.as_bytes()).unwrap();
+        let mut response = String::new();
+        stream.read_to_string(&mut response).unwrap();
+        let head = response.lines().next().unwrap();
+        assert!(head.starts_with("HTTP/1.1 405"), "{response}");
+        assert!(response.contains("Allow: POST"), "{response}");
+
+        handle.stop();
+    }
+
+    #[test]
+    fn an_oversized_or_malformed_body_is_rejected_with_an_error_body() {
+        let (handle, _state) = serve("api-bodies");
+        let addr = handle.addr();
+
+        let (status, body) = post_raw(addr, "project_list", "[]", Some(TOKEN));
+        assert!(status.starts_with("HTTP/1.1 400"), "{status}: {body}");
+        assert_eq!(body["error"], json!("arguments must be a JSON object"));
+
+        let (status, body) = post_raw(addr, "project_add", "{", Some(TOKEN));
+        assert!(status.starts_with("HTTP/1.1 400"), "{status}: {body}");
+        assert!(
+            body["error"].as_str().unwrap().contains("could not parse"),
+            "{body}"
+        );
+
+        let (status, body) = post_raw(addr, "project_add", "{}", Some(TOKEN));
+        assert!(status.starts_with("HTTP/1.1 400"), "{status}: {body}");
+        assert_eq!(body["error"], json!("argument name must be a string"));
+
+        handle.stop();
+    }
+
+    #[test]
+    fn shutdown_is_authenticated_and_refused_in_service_mode() {
+        let (handle, state) = serve("api-shutdown");
+        let addr = handle.addr();
+
+        // No token: rejected before the operation runs.
+        let (status, _) = post_raw(addr, "shutdown", "", None);
+        assert!(status.starts_with("HTTP/1.1 401"), "{status}");
+        assert!(!state.shutdown.is_requested());
+
+        // Service mode: refused, and the server keeps serving.
+        let (service, service_state) = serve_mode("api-shutdown-service", Mode::Service);
+        let (status, body) = post(service.addr(), "shutdown", json!({}));
+        assert!(status.starts_with("HTTP/1.1 400"), "{status}: {body}");
+        assert_eq!(
+            body["error"],
+            json!("the server cannot be shut down while running as a service")
+        );
+        assert!(!service_state.shutdown.is_requested());
+        let (status, _) = post(service.addr(), "project_list", json!({}));
+        assert!(status.starts_with("HTTP/1.1 200"), "{status}");
+
+        // Portable with the token: the latch is set so the process loop can
+        // drain and exit.
+        let (status, body) = post(addr, "shutdown", json!({}));
+        assert!(status.starts_with("HTTP/1.1 200"), "{status}: {body}");
+        assert!(state.shutdown.is_requested());
+
+        handle.stop();
+        service.stop();
+    }
+}

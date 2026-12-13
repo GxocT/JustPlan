@@ -1,0 +1,19 @@
+[package]
+name = "justplan-core"
+version.workspace = true
+edition.workspace = true
+description = "JustPlan database, domain and generic MCP server"
+
+[dependencies]
+justplan-protocol = { path = "../protocol" }
+rusqlite = { version = "0.43", features = ["bundled"] }
+serde = { version = "1", features = ["derive"] }
+serde_json = "1"
+chrono = "0.4"
+rand = "0.9"
+unicode-segmentation = "1"
+
+[features]
+# Exposes test-only helpers (`db::temp_dir`) to the other workspace crates'
+# unit tests.
+test-util = []

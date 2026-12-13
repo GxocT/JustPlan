@@ -14,14 +14,14 @@ use std::time::Duration;
 use crate::mcp::{ServerConfig, ToolHandler};
 
 /// The single endpoint path the server answers on.
-pub(crate) const ENDPOINT_PATH: &str = "/mcp";
+pub const ENDPOINT_PATH: &str = "/mcp";
 /// Request line plus headers must not exceed this many bytes.
-pub(crate) const MAX_HEADER_BYTES: usize = 16 * 1024;
+pub const MAX_HEADER_BYTES: usize = 16 * 1024;
 /// Request body must not exceed this many bytes (`Content-Length` only).
-pub(crate) const MAX_BODY_BYTES: usize = 2 * 1024 * 1024;
+pub const MAX_BODY_BYTES: usize = 2 * 1024 * 1024;
 /// Per-socket read and write timeout. One request per connection keeps the
 /// worst-case delay at a single timeout.
-pub(crate) const SOCKET_TIMEOUT: Duration = Duration::from_secs(10);
+pub const SOCKET_TIMEOUT: Duration = Duration::from_secs(10);
 
 /// Headers that must appear at most once; a duplicate is a malformed request.
 const CRITICAL_HEADERS: [&str; 6] = [
@@ -341,6 +341,7 @@ fn reason_phrase(status: u16) -> &'static str {
     match status {
         200 => "OK",
         400 => "Bad Request",
+        401 => "Unauthorized",
         403 => "Forbidden",
         404 => "Not Found",
         405 => "Method Not Allowed",
@@ -352,7 +353,7 @@ fn reason_phrase(status: u16) -> &'static str {
 /// Writes one HTTP/1.1 response. Every response carries `Content-Length`
 /// and `Connection: close`: the endpoint serves exactly one request per
 /// connection.
-pub(crate) fn write_response<W: Write>(
+pub fn write_response<W: Write>(
     out: &mut W,
     status: u16,
     content_type: Option<&str>,
@@ -378,11 +379,44 @@ pub(crate) fn write_response<W: Write>(
 /// Serves exactly one request on `stream`: read it, classify it, hand the
 /// body to the protocol layer, write the response and close. Read and write
 /// failures degrade to the HTTP rejections the design fixes for them.
-pub(crate) fn serve(stream: &mut TcpStream, handler: &Arc<dyn ToolHandler>, config: &ServerConfig) {
+pub fn serve(stream: &mut TcpStream, handler: &Arc<dyn ToolHandler>, config: &ServerConfig) {
     let _ = stream.set_read_timeout(Some(SOCKET_TIMEOUT));
     let _ = stream.set_write_timeout(Some(SOCKET_TIMEOUT));
-    let mut reader = BufReader::with_capacity(MAX_HEADER_BYTES, &mut *stream);
-    match read_request(&mut reader) {
+    let request = {
+        let mut reader = BufReader::with_capacity(MAX_HEADER_BYTES, &mut *stream);
+        read_request(&mut reader)
+    };
+    respond(stream, request, handler, config);
+}
+
+/// [`serve`] for a router that already buffered the first bytes of the
+/// connection to check the bearer token: those bytes are replayed ahead of the
+/// stream, so the parser sees the wire exactly as the client sent it. The
+/// buffer may run past the blank line; the excess is body the parser must
+/// still read.
+pub fn serve_buffered(
+    stream: &mut TcpStream,
+    buffered: &[u8],
+    handler: &Arc<dyn ToolHandler>,
+    config: &ServerConfig,
+) {
+    let _ = stream.set_read_timeout(Some(SOCKET_TIMEOUT));
+    let _ = stream.set_write_timeout(Some(SOCKET_TIMEOUT));
+    let request = {
+        let source = std::io::Cursor::new(buffered).chain(&mut *stream);
+        let mut reader = BufReader::with_capacity(MAX_HEADER_BYTES, source);
+        read_request(&mut reader)
+    };
+    respond(stream, request, handler, config);
+}
+
+fn respond(
+    stream: &mut TcpStream,
+    request: Result<HttpRequest, ReadError>,
+    handler: &Arc<dyn ToolHandler>,
+    config: &ServerConfig,
+) {
+    match request {
         Ok(req) => match classify(&req) {
             PreDispatch::Accept => {
                 let (status, body) = crate::mcp::protocol::handle_request(&**handler, config, &req);
@@ -723,6 +757,7 @@ mod tests {
 
     #[test]
     fn every_status_in_the_design_has_a_reason_phrase() {
+        assert_eq!(reason_phrase(401), "Unauthorized");
         assert_eq!(reason_phrase(400), "Bad Request");
         assert_eq!(reason_phrase(403), "Forbidden");
         assert_eq!(reason_phrase(404), "Not Found");

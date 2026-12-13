@@ -1,0 +1,11 @@
+[package]
+name = "justplan-protocol"
+version.workspace = true
+edition.workspace = true
+description = "JustPlan wire types shared by the client, the server and the MCP tools"
+
+[dependencies]
+serde = { version = "1", features = ["derive"] }
+
+[dev-dependencies]
+serde_json = "1"

@@ -43,6 +43,23 @@ const catalog = {
   "dialog.deleteTask.title": "Delete task?",
   "dialog.deleteTask.body": "This permanently deletes the task from its board and from the week strip.",
   "dialog.deleteTask.confirm": "Delete task",
+  "dialog.installService.title": "Install as Windows service?",
+  "dialog.installService.body":
+    "The portable server will be stopped and replaced by the Windows service. Your data is copied to the ProgramData folder and the portable copies stay as a backup. Windows will ask for permission.",
+  "dialog.installService.confirm": "Install",
+  "dialog.uninstallService.title": "Uninstall the service?",
+  "dialog.uninstallService.body":
+    "The service will be stopped and removed. Windows will ask for permission.",
+  "dialog.uninstallService.dataQuestion": "What should happen to the database?",
+  "dialog.uninstallService.returnData": "Return it to the application folder",
+  "dialog.uninstallService.keepData": "Leave it in the ProgramData folder",
+  "dialog.uninstallService.confirm": "Uninstall",
+  "dialog.updateServer.title": "Update the server?",
+  "dialog.updateServer.bodyPortable":
+    "The client and the server versions differ. The running server will be shut down, updated and started again.",
+  "dialog.updateServer.bodyService":
+    "The client and the server versions differ. The service will be reinstalled with the updated server; Windows will ask for permission.",
+  "dialog.updateServer.confirm": "Update",
   "detail.titleField": "Title",
   "detail.descriptionField": "Description",
   "detail.save": "Save",
@@ -71,30 +88,27 @@ const catalog = {
   "settings.general.language": "Language",
   "settings.language.en": "English",
   "settings.language.ru": "Russian",
-  "settings.general.database": "Database",
-  "settings.general.currentFile": "Current database file",
-  "settings.general.chooseFile": "Choose file",
-  "settings.general.load": "Load",
-  "settings.general.loading": "Loading…",
-  "settings.general.databaseHint":
-    "Load opens an existing JustPlan database file. Any file name works; the current data stays unchanged until Load is activated.",
-  "settings.general.loadFailed":
-    "Could not load that database. The current database is still active.",
+  "settings.server.title": "Server",
+  "settings.server.mode": "Mode",
+  "settings.server.modePortable": "Portable",
+  "settings.server.modeService": "Windows service",
+  "settings.server.dataPath": "Data path",
+  "settings.server.installService": "Install as Windows service",
+  "settings.server.uninstallService": "Uninstall service",
+  "settings.server.updateAction": "Update",
+  "settings.server.updateRequired":
+    "Update required — the client and the server versions differ",
   "settings.section.mcp": "Agent",
   "settings.mcp.title": "Agent access (MCP)",
   "settings.mcp.hint": "Local MCP v2 endpoint — reachable only from this computer.",
-  "settings.mcp.enable": "Enable MCP server",
-  "settings.mcp.port": "Port",
-  "settings.mcp.portHint": "Any free port between 1024 and 65535.",
-  "settings.mcp.portInvalid": "Enter a whole number from 1024 to 65535.",
   "settings.mcp.endpoint": "Endpoint",
+  "settings.mcp.running": "Running",
   "settings.mcp.promptLabel": "Agent prompt template",
   "settings.mcp.promptHint":
     "Available placeholders: [task_id], [project_id], [title], [description], [status], [project_name].",
   "settings.mcp.dispatchPromptLabel": "Dispatch prompt template",
   "settings.mcp.dispatchPromptHint":
     "Sent to the agent when you dispatch a task from a card. Available placeholders: [task_id], [project_id], [title], [description], [status], [project_name].",
-  "settings.mcp.changeFailed": "The change could not be saved. Try again.",
   "settings.integration.title": "Agent integration",
   "settings.integration.enable": "Enable agent integration",
   "settings.integration.provider": "Provider",
@@ -113,6 +127,10 @@ const catalog = {
   "settings.integration.reason.unsupportedVersion":
     (version: string) => `Unsupported service version: ${version}`,
   "settings.integration.reason.serviceRejected": "The service rejected the request",
+  "server.unavailable": "The planner server is not available",
+  "server.unavailable.service": "The JustPlan service is installed but not running.",
+  "server.startService": "Start service",
+  "server.startService.pending": "Starting…",
 } as const;
 
 export type MessageKey = keyof typeof catalog;

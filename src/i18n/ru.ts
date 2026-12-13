@@ -48,6 +48,23 @@ export const ru: Catalog = {
   "dialog.deleteTask.body":
     "Задача будет удалена с доски и из недели безвозвратно.",
   "dialog.deleteTask.confirm": "Удалить задачу",
+  "dialog.installService.title": "Установить как службу Windows?",
+  "dialog.installService.body":
+    "Портативный сервер будет остановлен и заменён службой Windows. Данные копируются в папку ProgramData, портативные копии остаются как резервные. Windows запросит разрешение.",
+  "dialog.installService.confirm": "Установить",
+  "dialog.uninstallService.title": "Удалить службу?",
+  "dialog.uninstallService.body":
+    "Служба будет остановлена и удалена. Windows запросит разрешение.",
+  "dialog.uninstallService.dataQuestion": "Что сделать с базой данных?",
+  "dialog.uninstallService.returnData": "Вернуть в папку приложения",
+  "dialog.uninstallService.keepData": "Оставить в папке ProgramData",
+  "dialog.uninstallService.confirm": "Удалить",
+  "dialog.updateServer.title": "Обновить сервер?",
+  "dialog.updateServer.bodyPortable":
+    "Версии клиента и сервера различаются. Запущенный сервер будет остановлен, обновлён и запущен заново.",
+  "dialog.updateServer.bodyService":
+    "Версии клиента и сервера различаются. Служба будет переустановлена с обновлённым сервером; Windows запросит разрешение.",
+  "dialog.updateServer.confirm": "Обновить",
   "detail.titleField": "Заголовок",
   "detail.descriptionField": "Описание",
   "detail.save": "Сохранить",
@@ -79,30 +96,27 @@ export const ru: Catalog = {
   "settings.general.language": "Язык",
   "settings.language.en": "Английский",
   "settings.language.ru": "Русский",
-  "settings.general.database": "База данных",
-  "settings.general.currentFile": "Текущий файл базы данных",
-  "settings.general.chooseFile": "Выбрать файл",
-  "settings.general.load": "Загрузить",
-  "settings.general.loading": "Загрузка…",
-  "settings.general.databaseHint":
-    "Загрузка открывает существующий файл базы JustPlan. Имя файла может быть любым. Текущие данные не изменятся до нажатия «Загрузить».",
-  "settings.general.loadFailed":
-    "Не удалось загрузить базу данных. Текущая база остаётся активной.",
+  "settings.server.title": "Сервер",
+  "settings.server.mode": "Режим",
+  "settings.server.modePortable": "Портативный",
+  "settings.server.modeService": "Служба Windows",
+  "settings.server.dataPath": "Путь к данным",
+  "settings.server.installService": "Установить как службу Windows",
+  "settings.server.uninstallService": "Удалить службу",
+  "settings.server.updateAction": "Обновить",
+  "settings.server.updateRequired":
+    "Требуется обновление — версии клиента и сервера различаются",
   "settings.section.mcp": "Агент",
   "settings.mcp.title": "Доступ для агентов (MCP)",
   "settings.mcp.hint": "Локальный эндпоинт MCP v2 — доступен только с этого компьютера.",
-  "settings.mcp.enable": "Включить MCP-сервер",
-  "settings.mcp.port": "Порт",
-  "settings.mcp.portHint": "Свободный порт от 1024 до 65535.",
-  "settings.mcp.portInvalid": "Введите целое число от 1024 до 65535.",
   "settings.mcp.endpoint": "Эндпоинт",
+  "settings.mcp.running": "Работает",
   "settings.mcp.promptLabel": "Шаблон промпта для агента",
   "settings.mcp.promptHint":
     "Доступные плейсхолдеры: [task_id], [project_id], [title], [description], [status], [project_name].",
   "settings.mcp.dispatchPromptLabel": "Шаблон промпта для запуска задачи",
   "settings.mcp.dispatchPromptHint":
     "Отправляется агенту при запуске задачи с карточки. Доступные плейсхолдеры: [task_id], [project_id], [title], [description], [status], [project_name].",
-  "settings.mcp.changeFailed": "Не удалось сохранить изменение. Попробуйте снова.",
   "settings.integration.title": "Интеграция с агентом",
   "settings.integration.enable": "Включить интеграцию с агентом",
   "settings.integration.provider": "Провайдер",
@@ -121,4 +135,8 @@ export const ru: Catalog = {
   "settings.integration.reason.unsupportedVersion":
     (version: string) => `Неподдерживаемая версия сервиса: ${version}`,
   "settings.integration.reason.serviceRejected": "Сервис отклонил запрос",
+  "server.unavailable": "Сервер планировщика недоступен",
+  "server.unavailable.service": "Служба JustPlan установлена, но не запущена.",
+  "server.startService": "Запустить службу",
+  "server.startService.pending": "Запуск…",
 };

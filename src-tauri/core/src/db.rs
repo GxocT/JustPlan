@@ -9,7 +9,7 @@ pub const LOG_FILE_NAME: &str = "planner.log";
 
 /// Highest schema version this build understands. Databases above it are
 /// rejected instead of being opened by an older build.
-pub const CURRENT_SCHEMA_VERSION: i64 = 4;
+pub const CURRENT_SCHEMA_VERSION: i64 = 5;
 
 #[derive(Debug)]
 pub struct DbHandle {
@@ -77,6 +77,37 @@ pub fn open_existing(path: &Path) -> Result<DbHandle, String> {
     };
     log_chosen_path(&handle);
     Ok(handle)
+}
+
+/// Opens the database at an explicit path from the server config, creating the
+/// file (and its parent folder) when it does not exist, applying the required
+/// per-connection PRAGMAs and running migrations.
+///
+/// A configured path never falls back: an unusable path is an error. An
+/// existing non-empty file must be a JustPlan database, so a typo cannot
+/// migrate an unrelated SQLite file; a zero-byte file counts as new.
+pub fn open_at(path: &Path) -> Result<DbHandle, String> {
+    if let Some(parent) = path.parent() {
+        fs::create_dir_all(parent)
+            .map_err(|e| format!("could not create {}: {e}", parent.display()))?;
+    }
+    let existing = path.metadata().is_ok_and(|meta| meta.len() > 0);
+    let conn = Connection::open(path)
+        .map_err(|e| format!("could not open {}: {e}", path.display()))?;
+    if existing {
+        inspect_schema(&conn)?;
+    }
+    conn.pragma_update(None, "journal_mode", "WAL")
+        .map_err(|e| format!("could not enable WAL on {}: {e}", path.display()))?;
+    conn.pragma_update(None, "foreign_keys", "ON")
+        .map_err(|e| format!("could not enable foreign keys on {}: {e}", path.display()))?;
+    migrate(&conn)?;
+    // The caller reports the chosen path: the server logs it in its startup
+    // line, so this stays quiet and does not create a second log file.
+    Ok(DbHandle {
+        path: path.to_path_buf(),
+        conn,
+    })
 }
 
 /// Quick, non-migrating check used by the database picker: the file must exist,
@@ -218,7 +249,19 @@ CREATE TABLE agent_runs (
 ALTER TABLE projects ADD COLUMN workdir TEXT;
 ";
 
-pub(crate) fn current_version(conn: &Connection) -> rusqlite::Result<i64> {
+/// V4 → V5: the change revision. One row holds the counter every mutation
+/// increments inside its own transaction; clients poll it instead of receiving
+/// pushed events. The row is seeded at 1 so a fresh database already has a
+/// value to report; reads never touch it.
+pub(crate) const SCHEMA_V4_TO_V5: &str = "
+CREATE TABLE revision (
+    id INTEGER PRIMARY KEY CHECK (id = 1),
+    value INTEGER NOT NULL
+);
+INSERT INTO revision (id, value) VALUES (1, 1);
+";
+
+pub fn current_version(conn: &Connection) -> rusqlite::Result<i64> {
     conn.execute_batch("CREATE TABLE IF NOT EXISTS schema_version (version INTEGER NOT NULL);")?;
     let mut stmt = conn.prepare("SELECT version FROM schema_version")?;
     let versions = stmt
@@ -265,6 +308,12 @@ pub fn migrate(conn: &Connection) -> Result<(), String> {
         conn.execute("INSERT INTO schema_version (version) VALUES (4)", [])
             .map_err(|e| e.to_string())?;
     }
+    if version < 5 {
+        // Additive step: the single-row change revision, seeded at 1.
+        conn.execute_batch(SCHEMA_V4_TO_V5).map_err(|e| e.to_string())?;
+        conn.execute("INSERT INTO schema_version (version) VALUES (5)", [])
+            .map_err(|e| e.to_string())?;
+    }
     Ok(())
 }
 
@@ -289,7 +338,10 @@ pub fn log_message(log_dir: &Path, message: &str) {
 }
 
 /// Returns a fresh temporary directory unique to this test process.
-#[cfg(test)]
+///
+/// Available to the whole workspace's tests through the `test-util` feature;
+/// never called by production code.
+#[cfg(any(test, feature = "test-util"))]
 pub fn temp_dir(tag: &str) -> PathBuf {
     let unique = format!(
         "justplan-test-{tag}-{}-{}",
@@ -355,6 +407,65 @@ mod tests {
         let handle = open_database(&primary, &root.join("appdata")).unwrap();
         let log = fs::read_to_string(primary.join(LOG_FILE_NAME)).unwrap();
         assert!(log.contains(&handle.path.display().to_string()));
+    }
+
+    #[test]
+    fn open_at_creates_the_file_and_its_folder() {
+        let root = temp_dir("storage-open-at");
+        let path = root.join("nested").join("data").join("planner.db");
+
+        let handle = open_at(&path).unwrap();
+
+        assert_eq!(handle.path, path);
+        assert!(path.is_file());
+        assert_eq!(
+            current_version(&handle.conn).unwrap(),
+            CURRENT_SCHEMA_VERSION
+        );
+    }
+
+    #[test]
+    fn open_at_migrates_an_existing_justplan_database() {
+        let root = temp_dir("storage-open-at-migrate");
+        let path = root.join("old").join("renamed.db");
+        write_v1_database_at(&path);
+
+        let handle = open_at(&path).unwrap();
+
+        assert_eq!(
+            current_version(&handle.conn).unwrap(),
+            CURRENT_SCHEMA_VERSION
+        );
+    }
+
+    #[test]
+    fn open_at_refuses_a_foreign_database() {
+        let root = temp_dir("storage-open-at-foreign");
+        let path = root.join("foreign.db");
+        let conn = Connection::open(&path).unwrap();
+        conn.execute_batch("CREATE TABLE notes (body TEXT);").unwrap();
+        drop(conn);
+
+        let error = open_at(&path).unwrap_err();
+
+        assert!(
+            error.contains("not a JustPlan database"),
+            "unexpected error: {error}"
+        );
+    }
+
+    #[test]
+    fn open_at_fails_when_the_folder_cannot_be_created() {
+        let root = temp_dir("storage-open-at-blocked");
+        let blocked = root.join("blocked");
+        fs::write(&blocked, b"not a directory").unwrap();
+
+        let error = open_at(&blocked.join("planner.db")).unwrap_err();
+
+        assert!(
+            error.contains("could not create"),
+            "unexpected error: {error}"
+        );
     }
 
     fn write_v1_database_at(path: &Path) {
