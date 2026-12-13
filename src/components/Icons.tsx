@@ -2,24 +2,56 @@ interface IconProps {
   className?: string;
 }
 
-export function PlusIcon({ className }: IconProps) {
+interface PlusIconProps extends IconProps {
+  // The mark reads heavier the smaller it renders, so the 14px board control
+  // passes a lighter stroke than the default.
+  strokeWidth?: number;
+}
+
+export function PlusIcon({ className, strokeWidth = 2 }: PlusIconProps) {
   return (
     <svg viewBox="0 0 16 16" className={className} aria-hidden="true">
-      <path d="M8 2v12M2 8h12" fill="none" stroke="currentColor" strokeWidth="2" strokeLinecap="round" />
+      <path
+        d="M8 2v12M2 8h12"
+        fill="none"
+        stroke="currentColor"
+        strokeWidth={strokeWidth}
+        strokeLinecap="round"
+      />
     </svg>
   );
 }
 
+export function TrashIcon({ className }: IconProps) {
+  return (
+    <svg viewBox="0 0 16 16" className={className} aria-hidden="true">
+      <path
+        d="M2.5 4.5h11M6.5 4.5V3.2a1.2 1.2 0 0 1 1.2-1.2h0.6a1.2 1.2 0 0 1 1.2 1.2v1.3M4 4.5l.75 8.4a1.6 1.6 0 0 0 1.6 1.5h3.3a1.6 1.6 0 0 0 1.6-1.5L12 4.5M6.6 7v5.4M9.4 7v5.4"
+        fill="none"
+        stroke="currentColor"
+        strokeWidth="1.4"
+        strokeLinecap="round"
+        strokeLinejoin="round"
+      />
+    </svg>
+  );
+}
+
+// Flat, symmetric line gear: eight teeth evenly spaced at 45° around the
+// centered hole, stroke in the 1.4-1.6 range of the other icons. The path is
+// generated geometry (tip arc, flank, root arc, flank per tooth), so it is
+// exactly centered and balanced at any rendered size.
 export function GearIcon({ className }: IconProps) {
   return (
     <svg viewBox="0 0 16 16" className={className} aria-hidden="true">
       <path
-        d="M8 10.2A2.2 2.2 0 1 0 8 5.8a2.2 2.2 0 0 0 0 4.4Zm6.4-2.2c0 .4 0 .7-.1 1l1.1.9-1.3 2.2-1.4-.6c-.4.3-.9.6-1.4.8l-.3 1.5h-2.4l-.3-1.5c-.5-.2-1-.5-1.4-.8l-1.4.6-1.3-2.2 1.1-.9c-.1-.3-.1-.6-.1-1s0-.7.1-1l-1.1-.9 1.3-2.2 1.4.6c.4-.3.9-.6 1.4-.8L8.3.8h2.4l.3 1.5c.5.2 1 .5 1.4.8l1.4-.6 1.3 2.2-1.1.9c.1.3.1.6.1 1Z"
+        d="M6.63 1.54 A6.6 6.6 0 0 1 9.37 1.54 L9.22 3.46 A4.7 4.7 0 0 1 10.35 3.93 L11.59 2.46 A6.6 6.6 0 0 1 13.54 4.41 L12.07 5.65 A4.7 4.7 0 0 1 12.54 6.78 L14.46 6.63 A6.6 6.6 0 0 1 14.46 9.37 L12.54 9.22 A4.7 4.7 0 0 1 12.07 10.35 L13.54 11.59 A6.6 6.6 0 0 1 11.59 13.54 L10.35 12.07 A4.7 4.7 0 0 1 9.22 12.54 L9.37 14.46 A6.6 6.6 0 0 1 6.63 14.46 L6.78 12.54 A4.7 4.7 0 0 1 5.65 12.07 L4.41 13.54 A6.6 6.6 0 0 1 2.46 11.59 L3.93 10.35 A4.7 4.7 0 0 1 3.46 9.22 L1.54 9.37 A6.6 6.6 0 0 1 1.54 6.63 L3.46 6.78 A4.7 4.7 0 0 1 3.93 5.65 L2.46 4.41 A6.6 6.6 0 0 1 4.41 2.46 L5.65 3.93 A4.7 4.7 0 0 1 6.78 3.46 L6.63 1.54 Z"
         fill="none"
         stroke="currentColor"
-        strokeWidth="1.4"
+        strokeWidth="1.5"
         strokeLinejoin="round"
       />
+      <circle cx="8" cy="8" r="2.1" fill="none" stroke="currentColor" strokeWidth="1.5" />
     </svg>
   );
 }
@@ -71,6 +103,99 @@ export function CloseIcon({ className }: IconProps) {
   return (
     <svg viewBox="0 0 16 16" className={className} aria-hidden="true">
       <path d="M3 3l10 10M13 3 3 13" stroke="currentColor" strokeWidth="2" strokeLinecap="round" />
+    </svg>
+  );
+}
+
+// The agent button's mark: a rounded square with "AI" inside and a "+" badge
+// at the top-right corner. The frame is open where the badge mounts, so the
+// strokes never overlap. Thin strokes and light letters keep it legible small.
+export function AgentIcon({ className }: IconProps) {
+  return (
+    <svg viewBox="0 0 16 16" className={className} aria-hidden="true">
+      <path
+        d="M8.6 4H5A3 3 0 0 0 2 7v4a3 3 0 0 0 3 3h4a3 3 0 0 0 3-3V7.4"
+        fill="none"
+        stroke="currentColor"
+        strokeWidth="1.1"
+        strokeLinecap="round"
+      />
+      <path
+        d="M10.9 4h2.2M12 2.9v2.2"
+        fill="none"
+        stroke="currentColor"
+        strokeWidth="1.1"
+        strokeLinecap="round"
+      />
+      <text
+        x="7"
+        y="11.1"
+        textAnchor="middle"
+        fontFamily="'Segoe UI',system-ui,sans-serif"
+        fontSize="6"
+        fontWeight="400"
+        fill="currentColor"
+      >
+        AI
+      </text>
+    </svg>
+  );
+}
+
+// The dispatch button's robot: the copy robot's head plus a broadcast
+// antenna — ball on a stem with two signal ticks — so the two buttons read
+// as copy versus send.
+export function AntennaRobotIcon({ className }: IconProps) {
+  return (
+    <svg viewBox="0 0 16 16" className={className} aria-hidden="true">
+      <circle
+        cx="8"
+        cy="2.1"
+        r="1.1"
+        fill="none"
+        stroke="currentColor"
+        strokeWidth="1.3"
+      />
+      <path
+        d="M8 3.2v2M4.6 5.2h6.8A1.6 1.6 0 0 1 13 6.8v4.6a1.6 1.6 0 0 1-1.6 1.6H4.6A1.6 1.6 0 0 1 3 11.4V6.8a1.6 1.6 0 0 1 1.6-1.6ZM6.2 8.2v1.4M9.8 8.2v1.4M4.9 3.7 3.7 2.5M11.1 3.7l1.2-1.2"
+        fill="none"
+        stroke="currentColor"
+        strokeWidth="1.4"
+        strokeLinecap="round"
+        strokeLinejoin="round"
+      />
+    </svg>
+  );
+}
+
+export function StopIcon({ className }: IconProps) {
+  return (
+    <svg viewBox="0 0 16 16" className={className} aria-hidden="true">
+      <rect
+        x="3.5"
+        y="3.5"
+        width="9"
+        height="9"
+        rx="1.5"
+        fill="none"
+        stroke="currentColor"
+        strokeWidth="1.6"
+      />
+    </svg>
+  );
+}
+
+export function CheckIcon({ className }: IconProps) {
+  return (
+    <svg viewBox="0 0 16 16" className={className} aria-hidden="true">
+      <path
+        d="M3 8.5 6.5 12 13 4.5"
+        fill="none"
+        stroke="currentColor"
+        strokeWidth="2"
+        strokeLinecap="round"
+        strokeLinejoin="round"
+      />
     </svg>
   );
 }

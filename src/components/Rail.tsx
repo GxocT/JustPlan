@@ -66,10 +66,9 @@ export function Rail({
           aria-label={t("rail.settings")}
           aria-pressed={settingsActive}
           onClick={onOpenSettings}
-          className={cn(
-            "grid size-10 place-items-center rounded-xl border border-line bg-raised text-ink hover:bg-sunken",
-            settingsActive && "ring-2 ring-inset ring-accent",
-          )}
+          // No pressed ring: the active project chip is the rail's only accent
+          // indicator; the settings screen is self-evident while open.
+          className="grid size-10 place-items-center rounded-xl border border-line bg-raised text-ink hover:bg-sunken"
         >
           <GearIcon className="size-5" />
         </button>

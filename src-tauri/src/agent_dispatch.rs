@@ -1,0 +1,2161 @@
+//! App-side dispatch orchestration: the only module that knows both the
+//! OpenCode client and the planner data.
+//!
+//! Dispatch, interrupt, status resolution, the event fan-out to the frontend
+//! as `agent-event` events and the resync policy live here; `lib.rs` keeps
+//! thin delegating commands and state wiring. The agent integration reads
+//! nothing locally (design D15): the task-to-session mapping goes through
+//! the mapping API operations (design D12), the dispatch working directory
+//! through `agent_dispatch_target`, and the integration preference pair
+//! through `setting_get`/`setting_set` — the module opens no database.
+
+use std::collections::HashSet;
+use std::path::{Path, PathBuf};
+use std::sync::Mutex;
+use std::sync::mpsc;
+
+use serde_json::{Value, json};
+use tauri::{AppHandle, Emitter, Manager};
+
+use justplan_protocol::{
+    AgentConnectionDto, AgentMappingDto, AgentPermissionDto, AgentStatusDto, BoardDto,
+};
+use crate::opencode::client::{self, ClientError, EventFrame};
+use crate::opencode::events::{EventHandle, StreamMessage};
+use crate::server_client::ServerClient;
+use crate::AppState;
+
+/// The per-task single-flight registry, as app state: a task with a dispatch
+/// in flight rejects a second activation, so a double click cannot send two
+/// prompts. Held by `AppState` and injected into [`dispatch`], so tests own
+/// their own registry.
+pub(crate) type InFlight = Mutex<HashSet<i64>>;
+
+/// Releases the task from the single-flight registry when the dispatch
+/// finishes, whatever the outcome — a failed dispatch must not lock the task
+/// out of its next attempt.
+struct FlightGuard<'a> {
+    registry: &'a InFlight,
+    task_id: i64,
+}
+
+impl Drop for FlightGuard<'_> {
+    fn drop(&mut self) {
+        if let Ok(mut registry) = self.registry.lock() {
+            registry.remove(&self.task_id);
+        }
+    }
+}
+
+/// Turns a client failure into the message the card shows. The unavailable
+/// cases name starting OpenCode as the fix (spec: dispatch reports an
+/// unavailable state naming the fix, and the rest keeps working).
+fn describe(error: ClientError) -> String {
+    match error {
+        ClientError::NoRegistration(_) => {
+            "OpenCode is not running: start OpenCode and try again".to_string()
+        }
+        ClientError::BadUrl => {
+            "the OpenCode service registration is not usable: restart OpenCode".to_string()
+        }
+        ClientError::Unreachable => {
+            "the OpenCode service is not reachable: start OpenCode and try again".to_string()
+        }
+        ClientError::Unauthorized => {
+            "OpenCode rejected the service credentials: restart OpenCode".to_string()
+        }
+        ClientError::Http(status) => format!("OpenCode answered with HTTP {status}"),
+        ClientError::Malformed => "OpenCode answered with an unexpected payload".to_string(),
+    }
+}
+
+// ---- integration settings ----
+
+/// Settings keys for the agent integration, stored in the server's
+/// `settings` table like every other preference (design D2): the choice
+/// belongs to the active database and persists immediately. The client reads
+/// and writes them through the `setting_get`/`setting_set` API operations —
+/// the agent integration opens no database of its own (design D15, task 4.3).
+/// The enabled flag is off by default ("1" turns it on); the provider
+/// defaults to OpenCode, the only implemented provider.
+pub(crate) const INTEGRATION_ENABLED_KEY: &str = "agent_integration_enabled";
+pub(crate) const PROVIDER_KEY: &str = "agent_provider";
+pub(crate) const DEFAULT_PROVIDER: &str = "opencode";
+
+/// The error every agent command refuses with while the integration is off
+/// (design D3); the existing per-card error surfacing shows it like any
+/// other dispatch error.
+pub(crate) const DISABLED_ERROR: &str = "agent integration is disabled";
+
+/// The agent providers the application implements: the typed form of the
+/// stored [`PROVIDER_KEY`] setting (design D2). The selector offers exactly
+/// these, and every agent command resolves the stored value through
+/// [`Provider::parse`] — a provider outside the set is refused, never acted
+/// on. The enum grows as providers are implemented.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) enum Provider {
+    OpenCode,
+}
+
+impl Provider {
+    /// Parses a stored provider value. Only the implemented providers parse;
+    /// anything else is refused with the message the commands surface.
+    pub(crate) fn parse(value: &str) -> Result<Provider, String> {
+        match value {
+            DEFAULT_PROVIDER => Ok(Provider::OpenCode),
+            other => Err(format!("the agent provider {other} is not implemented")),
+        }
+    }
+}
+
+/// Reads one stored setting through the server API. An unset key answers
+/// `null`; the server's failure message passes through unchanged.
+fn read_setting(server: &ServerClient, key: &str) -> Result<Option<String>, String> {
+    let body = server
+        .call("setting_get", json!({ "key": key }))
+        .map_err(|failure| failure.to_string())?;
+    serde_json::from_value(body).map_err(|error| {
+        format!("setting_get returned an unexpected payload: {error}")
+    })
+}
+
+/// Writes one stored setting through the server API; the change persists
+/// immediately, there is no save action.
+fn write_setting(server: &ServerClient, key: &str, value: &str) -> Result<(), String> {
+    server
+        .call("setting_set", json!({ "key": key, "value": value }))
+        .map_err(|failure| failure.to_string())?;
+    Ok(())
+}
+
+/// Reads the stored integration preference: the enabled flag and the
+/// selected provider, through the server API. A missing flag or an empty
+/// provider falls back to the defaults — off / OpenCode — the same
+/// absent-means-default rule the MCP settings follow, so existing databases
+/// work untouched.
+pub(crate) fn read_integration(server: &ServerClient) -> Result<(bool, String), String> {
+    let enabled = read_setting(server, INTEGRATION_ENABLED_KEY)?.as_deref() == Some("1");
+    let provider = read_setting(server, PROVIDER_KEY)?
+        .filter(|value| !value.is_empty())
+        .unwrap_or_else(|| DEFAULT_PROVIDER.to_string());
+    Ok((enabled, provider))
+}
+
+/// Persists the enabled flag through the server API. The change takes effect
+/// immediately, there is no save action; turning it off sends no interrupt —
+/// sessions already running on the provider keep running untracked (spec).
+pub(crate) fn set_integration_enabled(
+    server: &ServerClient,
+    enabled: bool,
+) -> Result<(), String> {
+    write_setting(
+        server,
+        INTEGRATION_ENABLED_KEY,
+        if enabled { "1" } else { "0" },
+    )
+}
+
+/// Persists the selected provider through the server API. The write path
+/// validates through [`Provider::parse`]: an unimplemented value is refused
+/// and the stored selection remains (spec). The read side keeps the
+/// absent/empty-means-default fallback for hand-edited databases, so existing
+/// databases are untouched.
+pub(crate) fn set_provider(server: &ServerClient, provider: &str) -> Result<(), String> {
+    Provider::parse(provider)?;
+    write_setting(server, PROVIDER_KEY, provider)
+}
+
+/// The single provider check for all five agent commands (design D2): reads
+/// the stored provider through [`read_integration`]'s fallback and parses it.
+/// An unimplemented stored selection is refused before any service call.
+pub(crate) fn require_supported_provider(server: &ServerClient) -> Result<Provider, String> {
+    let (_, provider) = read_integration(server)?;
+    Provider::parse(&provider)
+}
+
+/// The gate every agent command passes first (design D3): while the
+/// integration is off the command refuses with a clear error, before any
+/// service call. The rest of the application keeps working.
+pub(crate) fn require_integration_enabled(server: &ServerClient) -> Result<(), String> {
+    let (enabled, _) = read_integration(server)?;
+    if enabled {
+        Ok(())
+    } else {
+        Err(DISABLED_ERROR.to_string())
+    }
+}
+
+/// The shared refusal for every agent command (design D3): the integration
+/// must be on, and the stored provider must be implemented. The four service
+/// commands run this first, before any service call; the connection test runs
+/// only the provider half — testing is how the integration gets turned on.
+pub(crate) fn integration_gate(server: &ServerClient) -> Result<(), String> {
+    require_integration_enabled(server)?;
+    require_supported_provider(server)?;
+    Ok(())
+}
+
+/// The four service commands' shared wiring (design D3): gate, then resolve
+/// the registration, then act. The resolver and the action are injected so
+/// the ordering is unit-testable behaviorally — the refusal happens before
+/// either runs, and the action receives the resolved path. The gate reads the
+/// stored pair through the server API (design D15, task 4.3): nothing on the
+/// dispatch path opens a database.
+pub(crate) fn gated_call<T>(
+    server: &ServerClient,
+    resolve_registration: impl FnOnce() -> Result<PathBuf, String>,
+    action: impl FnOnce(&Path) -> Result<T, String>,
+) -> Result<T, String> {
+    integration_gate(server)?;
+    let registration = resolve_registration()?;
+    action(&registration)
+}
+
+// ---- the connection test ----
+
+/// Maps the outcome of the provider's verify call onto the DTO the settings
+/// screen renders (design D5): `ok` plus the service version when the test
+/// succeeded, the stable machine reason code when it failed. The codes are
+/// what the frontend maps to its catalog; nothing localized travels here.
+/// An unsupported version carries the answer's version along, so the
+/// failure reason can name it (spec).
+pub(crate) fn connection_result(
+    result: Result<String, crate::opencode::service::HealthError>,
+) -> AgentConnectionDto {
+    use crate::opencode::service::HealthError;
+    match result {
+        Ok(version) => AgentConnectionDto {
+            ok: true,
+            version: Some(version),
+            reason: None,
+        },
+        Err(HealthError::UnsupportedVersion(version)) => AgentConnectionDto {
+            ok: false,
+            version: Some(version),
+            reason: Some("unsupported-version".to_string()),
+        },
+        Err(error) => AgentConnectionDto {
+            ok: false,
+            version: None,
+            reason: Some(reason_code(&error).to_string()),
+        },
+    }
+}
+
+/// The stable machine code for one verify failure. Every variant lands in
+/// one of the six codes the frontend knows (design D5).
+fn reason_code(error: &crate::opencode::service::HealthError) -> &'static str {
+    use crate::opencode::service::{HealthError, RegistrationError};
+    match error {
+        // The registration file is absent: the provider is not running.
+        HealthError::NoRegistration(RegistrationError::Missing) => "not-running",
+        // The file cannot be read or parsed, the home directory is unknown,
+        // or the URL is not dialable: the registration is not usable.
+        HealthError::NoRegistration(_) | HealthError::BadUrl => "invalid-registration",
+        HealthError::Unreachable => "unreachable",
+        // 401 and 403 are both credential failures.
+        HealthError::Unauthorized | HealthError::Forbidden => "auth-failed",
+        // Another status, or an answer without a usable version.
+        HealthError::Rejected(_) | HealthError::Malformed => "service-rejected",
+        HealthError::UnsupportedVersion(_) => "unsupported-version",
+    }
+}
+
+/// Reads the mapping of one task from the server's database. The task id
+/// travels as the integer the API takes; an absent mapping is `null`, the
+/// server's own answer for a task without a session.
+fn read_mapping(server: &ServerClient, task_id: i64) -> Result<Option<AgentMappingDto>, String> {
+    let body = server
+        .call("agent_mapping_get", json!({ "task_id": task_id }))
+        .map_err(|failure| failure.to_string())?;
+    serde_json::from_value(body).map_err(|error| {
+        format!("agent_mapping_get returned an unexpected payload: {error}")
+    })
+}
+
+/// Writes or replaces the mapping of one task on the server. Written before
+/// the prompt goes out, so a failed send leaves a known idle session for the
+/// retry. The written DTO is the client's own arguments back; it is ignored.
+fn write_mapping(
+    server: &ServerClient,
+    task_id: i64,
+    session_id: &str,
+    directory: &str,
+) -> Result<(), String> {
+    server
+        .call(
+            "agent_mapping_set",
+            json!({
+                "task_id": task_id,
+                "session_id": session_id,
+                "directory": directory,
+            }),
+        )
+        .map_err(|failure| failure.to_string())?;
+    Ok(())
+}
+
+/// Every mapping, the server's answer for the status resolution, the event
+/// filter and the project-delete hook.
+fn list_mappings(server: &ServerClient) -> Result<Vec<AgentMappingDto>, String> {
+    let body = server
+        .call("agent_mapping_list", json!({}))
+        .map_err(|failure| failure.to_string())?;
+    serde_json::from_value(body).map_err(|error| {
+        format!("agent_mapping_list returned an unexpected payload: {error}")
+    })
+}
+
+/// The project's working directory for a task, validated for dispatch: the
+/// server resolves task→project→workdir (`agent_dispatch_target`, design
+/// D15) and answers with the directory, or `null` when the project has none
+/// set. The client keeps its own checks — the directory must be set, and it
+/// must exist as a directory. A missing or stale path is a clear error, not
+/// a service failure (spec), and no session is created.
+fn dispatch_workdir(server: &ServerClient, task_id: i64) -> Result<String, String> {
+    let body = server
+        .call("agent_dispatch_target", json!({ "task_id": task_id }))
+        .map_err(|failure| failure.to_string())?;
+    let workdir = serde_json::from_value::<Option<String>>(body).map_err(|error| {
+        format!("agent_dispatch_target returned an unexpected payload: {error}")
+    })?
+    .map(|dir| dir.trim().to_string())
+    .filter(|dir| !dir.is_empty())
+    .ok_or_else(|| {
+        "the project has no working directory: set one before dispatching".to_string()
+    })?;
+    if !Path::new(&workdir).is_dir() {
+        return Err(format!(
+            "the working directory {workdir} does not exist or is not a directory"
+        ));
+    }
+    Ok(workdir)
+}
+
+/// Dispatches a task: validates the working directory, creates a session
+/// only when there is none or its mapped one was created elsewhere, persists
+/// the mapping with its directory on the server, then sends the prompt under
+/// the per-task single-flight guard. The prompt carries a fresh idempotency
+/// id per attempt, so the send itself is retry-safe; the board column is
+/// never touched — task status changes come only from the agent's MCP
+/// write-back.
+pub(crate) fn dispatch(
+    server: &ServerClient,
+    registration_path: &Path,
+    task_id: i64,
+    prompt_text: &str,
+    registry: &InFlight,
+) -> Result<(), String> {
+    // Single-flight: one dispatch in flight per task; a second activation
+    // while the first runs is rejected, never queued into a second prompt.
+    {
+        let mut registry = registry.lock().map_err(|e| e.to_string())?;
+        if !registry.insert(task_id) {
+            return Err("a dispatch for this task is already in progress".to_string());
+        }
+    }
+    let _guard = FlightGuard {
+        registry,
+        task_id,
+    };
+
+    let workdir = dispatch_workdir(server, task_id)?;
+    let session_id = match read_mapping(server, task_id)? {
+        // The mapped session was created in the current working directory:
+        // a follow-up reuses it, no new session (spec).
+        Some(mapping) if mapping.directory == workdir => mapping.session_id,
+        // No session, or it was created elsewhere: a fresh session in the
+        // current directory; the mapping is replaced and the old session is
+        // left untouched (spec).
+        _ => {
+            let session =
+                client::create_session(registration_path, &workdir).map_err(describe)?;
+            write_mapping(server, task_id, &session.id, &workdir)?;
+            session.id
+        }
+    };
+
+    let message_id = client::fresh_message_id();
+    client::send_prompt(registration_path, &session_id, prompt_text, &message_id)
+        .map_err(describe)?;
+    Ok(())
+}
+
+/// Interrupts the mapped session's active run. Interrupting never moves the
+/// task between board columns (spec); the interrupted status arrives through
+/// the event stream, not from this call.
+pub(crate) fn interrupt(
+    server: &ServerClient,
+    registration_path: &Path,
+    task_id: i64,
+) -> Result<(), String> {
+    let mapping = read_mapping(server, task_id)?
+        .ok_or_else(|| "this task has no OpenCode session to interrupt".to_string())?;
+    client::interrupt_session(registration_path, &mapping.session_id).map_err(describe)
+}
+
+/// Sends the user's decision for one of a task's pending permission requests.
+/// A request already resolved in another OpenCode client is stale: an ordinary
+/// outcome the approval view treats as done, never an error (spec). The
+/// decision is `once` or `reject`; "always" is deliberately not offered.
+pub(crate) fn reply_permission(
+    server: &ServerClient,
+    registration_path: &Path,
+    task_id: i64,
+    request_id: &str,
+    allow: bool,
+) -> Result<(), String> {
+    let mapping = read_mapping(server, task_id)?
+        .ok_or_else(|| "this task has no OpenCode session".to_string())?;
+    let decision = if allow {
+        client::PermissionDecision::Once
+    } else {
+        client::PermissionDecision::Reject
+    };
+    // Stale and Applied both resolve as success: the overlay closes either
+    // way and the status resync tells the card what happened.
+    client::reply_permission(registration_path, &mapping.session_id, request_id, decision)
+        .map_err(describe)?;
+    Ok(())
+}
+
+/// Resolves every mapped task's current state from the service: the session
+/// outcome plus the pending permission requests. The event stream is
+/// live-only, so this is the resync source after a gap or a restart.
+/// Per-task failures travel as the row's `error` — one unreachable session
+/// never loses the others.
+pub(crate) fn agent_statuses(
+    server: &ServerClient,
+    registration_path: &Path,
+) -> Result<Vec<AgentStatusDto>, String> {
+    let mut statuses = Vec::new();
+    for AgentMappingDto {
+        task_id,
+        session_id,
+        ..
+    } in list_mappings(server)?
+    {
+        let mut outcome = None;
+        let mut permissions = Vec::new();
+        let mut error = None;
+        match client::get_session(registration_path, &session_id) {
+            Ok(session) => outcome = session.outcome,
+            Err(client_error) => error = Some(describe(client_error)),
+        }
+        // Pending approvals are fetched only for a session that answered:
+        // they are what the card shows while the agent waits.
+        if error.is_none() {
+            match client::list_permissions(registration_path, &session_id) {
+                Ok(requests) => {
+                    permissions = requests
+                        .into_iter()
+                        .map(|request| AgentPermissionDto {
+                            id: request.id,
+                            action: request.action,
+                            resources: request.resources,
+                            message: request.message,
+                        })
+                        .collect();
+                }
+                Err(client_error) => error = Some(describe(client_error)),
+            }
+        }
+        statuses.push(AgentStatusDto {
+            task_id,
+            session_id,
+            outcome,
+            permissions,
+            error,
+        });
+    }
+    Ok(statuses)
+}
+
+/// Best-effort hook before a task delete: interrupts the mapped run while
+/// the mapping still exists, so no orphan keeps working on a deleted task.
+/// A failure is reported, never returned — a board operation must not be
+/// held hostage by an external service; the server's delete cascades the
+/// mapping away either way.
+pub(crate) fn before_task_delete(
+    server: &ServerClient,
+    registration_path: &Path,
+    task_id: i64,
+) {
+    match read_mapping(server, task_id) {
+        Ok(Some(mapping)) => {
+            if let Err(error) = client::interrupt_session(registration_path, &mapping.session_id)
+            {
+                // A session gone from the service has nothing to interrupt;
+                // anything else is worth a line, but never the delete.
+                if !matches!(error, ClientError::Http(404)) {
+                    eprintln!(
+                        "agent_dispatch: could not interrupt the run of task {task_id}: {}",
+                        describe(error)
+                    );
+                }
+            }
+        }
+        Ok(None) => {}
+        Err(error) => eprintln!(
+            "agent_dispatch: could not read the mapping of task {task_id}: {error}"
+        ),
+    }
+}
+
+/// The task ids of one project that carry a mapping: the board gives the
+/// project's tasks and the mapping list the runs, and the intersection is
+/// what the delete is about to cascade away.
+fn mapped_task_ids_of_project(
+    server: &ServerClient,
+    project_id: i64,
+) -> Result<Vec<i64>, String> {
+    let body = server
+        .call("board_get", json!({ "project_id": project_id }))
+        .map_err(|failure| failure.to_string())?;
+    let board: BoardDto = serde_json::from_value(body).map_err(|error| {
+        format!("board_get returned an unexpected payload: {error}")
+    })?;
+    let task_ids: HashSet<i64> = board
+        .columns
+        .iter()
+        .flat_map(|column| column.tasks.iter())
+        .map(|task| task.id)
+        .collect();
+    Ok(list_mappings(server)?
+        .into_iter()
+        .filter(|mapping| task_ids.contains(&mapping.task_id))
+        .map(|mapping| mapping.task_id)
+        .collect())
+}
+
+/// The project variant of [`before_task_delete`]: every mapped run of the
+/// project, before the cascade takes the tasks and their mappings away.
+pub(crate) fn before_project_delete(
+    server: &ServerClient,
+    registration_path: &Path,
+    project_id: i64,
+) {
+    let task_ids = match mapped_task_ids_of_project(server, project_id) {
+        Ok(task_ids) => task_ids,
+        Err(error) => {
+            eprintln!(
+                "agent_dispatch: could not list the runs of project {project_id}: {error}"
+            );
+            return;
+        }
+    };
+    for task_id in task_ids {
+        before_task_delete(server, registration_path, task_id);
+    }
+}
+
+// ---- the event pipeline ----
+
+/// The event name the frontend listens on for agent state. The payload
+/// carries a `kind` discriminator: `"event"` for a stream frame of a mapped
+/// session, `"status"` for a resolved status push (startup and resync).
+pub(crate) const AGENT_EVENT: &str = "agent-event";
+
+/// Somewhere agent events can be emitted: the Tauri window event in
+/// production, a recorder in tests. The fan-out needs the host handle, which
+/// stays out of the client module — this is the seam.
+pub(crate) trait EventSink {
+    fn emit(&self, payload: Value);
+}
+
+/// The production sink: emits [`AGENT_EVENT`] on the Tauri event bus. An
+/// emit failure is logged, never returned — the stream keeps running.
+struct AppSink(AppHandle);
+
+impl EventSink for AppSink {
+    fn emit(&self, payload: Value) {
+        if let Err(error) = self.0.emit(AGENT_EVENT, payload) {
+            eprintln!("agent_dispatch: could not emit {AGENT_EVENT}: {error}");
+        }
+    }
+}
+
+/// The task a session is mapped to: the reverse side of the mapping table,
+/// read from the server's list of mappings.
+fn task_id_of_session(server: &ServerClient, session_id: &str) -> Result<Option<i64>, String> {
+    Ok(list_mappings(server)?
+        .into_iter()
+        .find(|mapping| mapping.session_id == session_id)
+        .map(|mapping| mapping.task_id))
+}
+
+/// Forwards one stream frame to the frontend when it belongs to a mapped
+/// session. Events of unmapped sessions are dropped: they belong to the
+/// user's other OpenCode clients, not to a JustPlan card. The lookup is a
+/// server read: with the server away nothing resolves, and the failure
+/// travels to the pipeline's log line — the state recovers with the next
+/// resync once the server answers again.
+pub(crate) fn forward_event(
+    sink: &dyn EventSink,
+    server: &ServerClient,
+    frame: &EventFrame,
+) -> Result<(), String> {
+    let Some(session_id) = frame.data.get("sessionID").and_then(Value::as_str) else {
+        return Ok(());
+    };
+    let Some(task_id) = task_id_of_session(server, session_id)? else {
+        return Ok(());
+    };
+    sink.emit(json!({
+        "kind": "event",
+        "taskId": task_id,
+        "event": frame.event_type,
+        "data": frame.data,
+    }));
+    Ok(())
+}
+
+/// Resolves every mapped task's state from the service and pushes it to the
+/// frontend: the startup push and the resync after any connection gap or
+/// reconnect. The stream is live-only with no replay, so this is the only
+/// source of state missed during a gap; every mapped session is resynced —
+/// which events were missed is unknown, and the resolve is cheap.
+pub(crate) fn resync_statuses(
+    sink: &dyn EventSink,
+    server: &ServerClient,
+    registration_path: &Path,
+) {
+    match agent_statuses(server, registration_path) {
+        Ok(statuses) => {
+            for status in statuses {
+                sink.emit(json!({ "kind": "status", "status": status }));
+            }
+        }
+        Err(error) => {
+            eprintln!("agent_dispatch: could not resync agent statuses: {error}");
+        }
+    }
+}
+
+/// Drains the stream messages until the stop flag is set or the sender drops
+/// (design D1): every received message is checked against the stop flag
+/// first, so a pipeline that was stopped forwards nothing more — even while
+/// its stream thread is still alive on a healthy read. Breaking leaves the
+/// receiver for the caller to drop, so the stream thread's next send fails
+/// and it ends.
+fn drain_until_stopped(
+    receiver: &mpsc::Receiver<StreamMessage>,
+    stopper: &EventHandle,
+    mut handle: impl FnMut(StreamMessage),
+) {
+    while let Ok(message) = receiver.recv() {
+        if stopper.is_stopped() {
+            break;
+        }
+        handle(message);
+    }
+}
+
+/// Starts the event pipeline: the client's stream thread plus a consumer
+/// thread that filters frames by mapped session, emits `agent-event` to the
+/// frontend, resyncs after every gap and pushes the initial statuses at
+/// startup. The mappings are re-read from the server per message; the
+/// pipeline never holds a mapping across messages. While the pipeline is
+/// stopped the consumer forwards nothing more (design D1): off stops
+/// tracking even when the stream thread outlives the stop signal.
+///
+/// Returns the stream's stop handle for the managed lifecycle state (design
+/// D4), or `None` when the registration path cannot be resolved: without it
+/// the stream can never connect, so there is nothing to hold. The pipeline
+/// runs only while the integration is enabled — [`sync_pipeline_on_connect`]
+/// is the startup decision, taken on the server-connection transition.
+pub(crate) fn spawn_event_pipeline(app: AppHandle) -> Option<EventHandle> {
+    let registration_path = match crate::opencode::service::registration_path() {
+        Ok(path) => path,
+        Err(error) => {
+            // Without a registration path the stream can never connect; the
+            // commands keep resolving it per call, so nothing else breaks.
+            eprintln!("agent_dispatch: no OpenCode service registration ({error}); the event pipeline stays idle");
+            return None;
+        }
+    };
+    let (sender, receiver) = mpsc::channel();
+    let stream = EventHandle::spawn(registration_path.clone(), sender);
+    // The consumer signals the stream too when its receiver finally drops,
+    // so it holds its own clone of the handle.
+    let stopper = stream.clone();
+    std::thread::spawn(move || {
+        let sink = AppSink(app.clone());
+        let state = app.state::<AppState>();
+        // The initial push: the frontend also fetches statuses on board
+        // load; this covers windows and late listeners. A pipeline already
+        // stopped before its first message pushes nothing — off stops
+        // tracking, even here (design D1).
+        if !stopper.is_stopped() {
+            resync_statuses(&sink, state.server(), &registration_path);
+        }
+        drain_until_stopped(&receiver, &stopper, |message| {
+            let outcome = match message {
+                StreamMessage::Event(frame) => forward_event(&sink, state.server(), &frame),
+                StreamMessage::Gap => {
+                    resync_statuses(&sink, state.server(), &registration_path);
+                    Ok(())
+                }
+            };
+            if let Err(error) = outcome {
+                eprintln!("agent_dispatch: event handling failed: {error}");
+            }
+        });
+        // The drain ended: the stream thread ended or the stop was signalled;
+        // signal it too, so the stream winds down as well.
+        stopper.stop();
+    });
+    Some(stream)
+}
+
+/// The flag-driven spawn/stop decision over the pipeline slot (design D4):
+/// while enabled the pipeline is spawned when none runs yet; while disabled
+/// the running handle is stopped and released. Stopping never interrupts
+/// sessions running on the provider — the app just stops tracking them
+/// until the switch is back on (spec). Split from the Tauri wiring so the
+/// decision is unit-testable; `EventHandle::stop` ends the stream thread
+/// (covered by `stop_ends_the_stream_thread`).
+pub(crate) fn sync_pipeline_slot(
+    slot: &mut Option<EventHandle>,
+    enabled: bool,
+    spawn: impl FnOnce() -> Option<EventHandle>,
+) {
+    if enabled {
+        if slot.is_none() {
+            *slot = spawn();
+        }
+    } else if let Some(handle) = slot.take() {
+        handle.stop();
+    }
+}
+
+/// The connection-transition spawn decision (design D15, task 4.3): the
+/// stored pair reads through the server API, so the pipeline can only be
+/// spawned while the server answers — the slot stays empty while the server
+/// is unavailable, which is honest because the pipeline reads its mappings
+/// through the API anyway. A failed read leaves the slot untouched; an
+/// enabled pair spawns when none runs yet, a disabled pair releases a
+/// running handle (the state a server restart re-derives).
+///
+/// The read runs before the slot lock is taken, and that order is load-
+/// bearing: a failed read records a connection state change, and the
+/// transition hook runs on the calling thread. A caller that held the lock
+/// across the read would meet the hook's own lock on the same mutex and the
+/// thread would wait on itself — the startup deadlock the app hit when the
+/// server was still coming up while the first setup decision ran. Reading
+/// first keeps every lock acquisition short and sequential: a re-entered
+/// hook finds the mutex free, applies its own decision, and returns.
+pub(crate) fn sync_pipeline_on_connect(
+    server: &ServerClient,
+    slot: &Mutex<Option<EventHandle>>,
+    spawn: impl FnOnce() -> Option<EventHandle>,
+) {
+    let (enabled, _) = match read_integration(server) {
+        Ok(pair) => pair,
+        Err(error) => {
+            eprintln!("agent_dispatch: could not read the integration preference: {error}");
+            return;
+        }
+    };
+    if let Ok(mut current) = slot.lock() {
+        sync_pipeline_slot(&mut current, enabled, spawn);
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::opencode::testutil::{
+        RecordedRequest, read_request, registration_json, status_response, Stub,
+        TempRegistration,
+    };
+    use crate::server_client::{mode_cell, Mode};
+    use crate::server_test_harness::{TestServer, client_folder, resolver_for, shutdown};
+    use justplan_core::db;
+    use justplan_protocol::{ProjectDto, TaskDto};
+    use std::io::Write;
+    use std::net::{SocketAddr, TcpListener, TcpStream};
+    use std::sync::Arc;
+    use std::sync::atomic::{AtomicBool, Ordering};
+    use std::sync::mpsc::RecvTimeoutError;
+
+    /// A real directory to point a project at.
+    fn real_dir(tag: &str) -> String {
+        db::temp_dir(tag).display().to_string()
+    }
+
+    /// A project on the server's database; returns its id.
+    fn server_project(server: &TestServer, name: &str) -> i64 {
+        let project: ProjectDto = serde_json::from_value(
+            server
+                .client
+                .call("project_add", json!({ "name": name }))
+                .unwrap(),
+        )
+        .unwrap();
+        project.id
+    }
+
+    /// A task in one of the server's projects; returns its id.
+    fn server_task(server: &TestServer, project_id: i64) -> i64 {
+        let task: TaskDto = serde_json::from_value(
+            server
+                .client
+                .call(
+                    "task_add",
+                    json!({
+                        "project_id": project_id,
+                        "status": "todo",
+                        "title": "Water plants",
+                        "description": "Morning routine",
+                    }),
+                )
+                .unwrap(),
+        )
+        .unwrap();
+        task.id
+    }
+
+    /// A project and one task in it, on the server's database: the mappings
+    /// are server data now and its foreign key requires the task there.
+    fn server_twin(server: &TestServer) -> (i64, i64) {
+        let project_id = server_project(server, "Garden");
+        let task_id = server_task(server, project_id);
+        (project_id, task_id)
+    }
+
+    /// The server-side seed a dispatch runs against: a project whose working
+    /// directory is `workdir` (empty leaves it unset), plus one task in it;
+    /// returns the project and task ids. The dispatch target resolves through
+    /// the server now (design D15), so the working directory lives in the
+    /// server's database, not a local one.
+    fn server_task_with(server: &TestServer, workdir: &str) -> (i64, i64) {
+        let project_id = server_project(server, "Garden");
+        if !workdir.is_empty() {
+            server
+                .client
+                .call(
+                    "project_update",
+                    json!({
+                        "id": project_id,
+                        "name": "Garden",
+                        "color_index": 0,
+                        "workdir": workdir,
+                    }),
+                )
+                .unwrap();
+        }
+        let task_id = server_task(server, project_id);
+        (project_id, task_id)
+    }
+
+    /// A minimal session-create answer: a fresh session, no outcome.
+    const CREATED: &str = r#"{"data":{"id":"ses_new"}}"#;
+    /// A minimal prompt answer: the stored inbox item.
+    const PROMPTED: &str = r#"{"data":{"id":"msg_stored"}}"#;
+    /// An interrupt answer.
+    const INTERRUPTED: &str = r#"{"interrupted":true}"#;
+
+    #[test]
+    fn dispatch_creates_a_session_in_the_workdir_and_sends_the_prompt() {
+        let workdir = real_dir("dispatch-create-dir");
+        let server = TestServer::start("dispatch-create-server");
+        let (_project_id, task_id) = server_task_with(&server, &workdir);
+        let stub = Stub::start(vec![
+            status_response(200, CREATED),
+            status_response(200, PROMPTED),
+        ]);
+        let temp =
+            TempRegistration::new("dispatch-create", &registration_json(&stub.url, "pw"));
+        let registry = Mutex::new(HashSet::new());
+
+        dispatch(&server.client, &temp.path, task_id, "Apply task T-42", &registry)
+            .unwrap();
+
+        let requests = stub.requests();
+        assert_eq!(requests.len(), 2);
+        // The session is created in the project's working directory.
+        assert_eq!(requests[0].method, "POST");
+        assert_eq!(requests[0].path, "/api/session");
+        let body: serde_json::Value = serde_json::from_slice(&requests[0].body).unwrap();
+        assert_eq!(
+            body,
+            serde_json::json!({ "location": { "directory": workdir } })
+        );
+        // The prompt goes to the new session with the rendered text.
+        assert_eq!(requests[1].path, "/api/session/ses_new/prompt");
+        let body: serde_json::Value = serde_json::from_slice(&requests[1].body).unwrap();
+        assert_eq!(body["text"], serde_json::json!("Apply task T-42"));
+        assert!(body["id"].as_str().unwrap().starts_with("msg_"));
+        // The mapping is persisted on the server with its directory.
+        let mapping = read_mapping(&server.client, task_id).unwrap().unwrap();
+        assert_eq!(mapping.session_id, "ses_new");
+        assert_eq!(mapping.directory, workdir);
+        stub.stop();
+    }
+
+    #[test]
+    fn dispatch_without_a_working_directory_fails_and_creates_no_session() {
+        let server = TestServer::start("dispatch-noworkdir-server");
+        let (_project_id, task_id) = server_task_with(&server, "");
+        let stub = Stub::start(vec![]);
+        let temp =
+            TempRegistration::new("dispatch-noworkdir", &registration_json(&stub.url, "pw"));
+        let registry = Mutex::new(HashSet::new());
+
+        let error = dispatch(&server.client, &temp.path, task_id, "text", &registry)
+            .unwrap_err();
+        assert!(error.contains("working directory"), "unexpected error: {error}");
+        // No session was created: the service was never called.
+        assert_eq!(stub.request_count(), 0);
+        assert!(read_mapping(&server.client, task_id).unwrap().is_none());
+        stub.stop();
+    }
+
+    #[test]
+    fn dispatch_with_a_stale_working_directory_fails_and_creates_no_session() {
+        let root = db::temp_dir("dispatch-stale-root");
+        // A path that does not exist, and a path that is a file, not a dir.
+        let missing = root.join("gone").display().to_string();
+        let file = root.join("plain.txt");
+        std::fs::write(&file, b"x").unwrap();
+        let server = TestServer::start("dispatch-stale-server");
+        let (project_id, task_id) = server_task_with(&server, &missing);
+        let stub = Stub::start(vec![]);
+        let temp =
+            TempRegistration::new("dispatch-stale", &registration_json(&stub.url, "pw"));
+        let registry = Mutex::new(HashSet::new());
+
+        let error = dispatch(&server.client, &temp.path, task_id, "text", &registry)
+            .unwrap_err();
+        assert!(
+            error.contains("does not exist or is not a directory"),
+            "unexpected error: {error}"
+        );
+        assert_eq!(stub.request_count(), 0);
+
+        // Point the project at the file: still not a directory.
+        server.client
+            .call(
+                "project_update",
+                json!({
+                    "id": project_id,
+                    "name": "Garden",
+                    "color_index": 0,
+                    "workdir": file.display().to_string(),
+                }),
+            )
+            .unwrap();
+        let error = dispatch(&server.client, &temp.path, task_id, "text", &registry)
+            .unwrap_err();
+        assert!(
+            error.contains("does not exist or is not a directory"),
+            "unexpected error: {error}"
+        );
+        assert_eq!(stub.request_count(), 0);
+        stub.stop();
+    }
+
+    #[test]
+    fn dispatch_reuses_the_mapped_session_in_the_same_directory() {
+        let workdir = real_dir("dispatch-reuse-dir");
+        let server = TestServer::start("dispatch-reuse-server");
+        let (_project_id, task_id) = server_task_with(&server, &workdir);
+        // An existing mapping in the current directory: a follow-up.
+        write_mapping(&server.client, task_id, "ses_idle", &workdir).unwrap();
+        let stub = Stub::start(vec![status_response(200, PROMPTED)]);
+        let temp =
+            TempRegistration::new("dispatch-reuse", &registration_json(&stub.url, "pw"));
+        let registry = Mutex::new(HashSet::new());
+
+        dispatch(&server.client, &temp.path, task_id, "follow-up", &registry).unwrap();
+
+        let requests = stub.requests();
+        // No session create: the prompt goes to the mapped session.
+        assert_eq!(requests.len(), 1);
+        assert_eq!(requests[0].path, "/api/session/ses_idle/prompt");
+        stub.stop();
+    }
+
+    #[test]
+    fn a_changed_working_directory_creates_a_fresh_session_and_replaces_the_mapping() {
+        let old_dir = real_dir("dispatch-changed-old");
+        let new_dir = real_dir("dispatch-changed-new");
+        let server = TestServer::start("dispatch-changed-server");
+        let (project_id, task_id) = server_task_with(&server, &old_dir);
+        // The mapped session was created in the old directory.
+        write_mapping(&server.client, task_id, "ses_old", &old_dir).unwrap();
+        // The project moves to a new directory on the server.
+        server.client
+            .call(
+                "project_update",
+                json!({
+                    "id": project_id,
+                    "name": "Garden",
+                    "color_index": 0,
+                    "workdir": new_dir,
+                }),
+            )
+            .unwrap();
+        let stub = Stub::start(vec![
+            status_response(200, r#"{"data":{"id":"ses_fresh"}}"#),
+            status_response(200, PROMPTED),
+        ]);
+        let temp = TempRegistration::new(
+            "dispatch-changed",
+            &registration_json(&stub.url, "pw"),
+        );
+        let registry = Mutex::new(HashSet::new());
+
+        dispatch(&server.client, &temp.path, task_id, "new directory", &registry)
+            .unwrap();
+
+        let requests = stub.requests();
+        assert_eq!(requests.len(), 2);
+        // A fresh session in the new directory...
+        let body: serde_json::Value = serde_json::from_slice(&requests[0].body).unwrap();
+        assert_eq!(
+            body,
+            serde_json::json!({ "location": { "directory": new_dir } })
+        );
+        // ...and the prompt goes to it, not to the old session.
+        assert_eq!(requests[1].path, "/api/session/ses_fresh/prompt");
+        // The mapping is replaced on the server; the old session is left
+        // untouched (no call ever mentions it).
+        let mapping = read_mapping(&server.client, task_id).unwrap().unwrap();
+        assert_eq!(mapping.session_id, "ses_fresh");
+        assert_eq!(mapping.directory, new_dir);
+        assert!(!requests
+            .iter()
+            .any(|request| request.path.contains("ses_old")));
+        stub.stop();
+    }
+
+    #[test]
+    fn each_dispatch_carries_a_fresh_message_id() {
+        let workdir = real_dir("dispatch-fresh-id-dir");
+        let server = TestServer::start("dispatch-fresh-id-server");
+        let (_project_id, task_id) = server_task_with(&server, &workdir);
+        write_mapping(&server.client, task_id, "ses_idle", &workdir).unwrap();
+        let stub = Stub::start(vec![
+            status_response(200, PROMPTED),
+            status_response(200, PROMPTED),
+        ]);
+        let temp =
+            TempRegistration::new("dispatch-fresh-id", &registration_json(&stub.url, "pw"));
+        let registry = Mutex::new(HashSet::new());
+
+        dispatch(&server.client, &temp.path, task_id, "first", &registry).unwrap();
+        dispatch(&server.client, &temp.path, task_id, "second", &registry).unwrap();
+
+        let ids: Vec<String> = stub
+            .requests()
+            .iter()
+            .map(|request| {
+                let body: serde_json::Value = serde_json::from_slice(&request.body).unwrap();
+                body["id"].as_str().unwrap().to_string()
+            })
+            .collect();
+        assert_ne!(ids[0], ids[1], "both sends carried the same id: {ids:?}");
+        stub.stop();
+    }
+
+    #[test]
+    fn a_double_activation_sends_one_prompt() {
+        let workdir = real_dir("dispatch-double-dir");
+        let server = TestServer::start("dispatch-double-server");
+        let (_project_id, task_id) = server_task_with(&server, &workdir);
+
+        // The stub blocks the first request until the test releases it, so
+        // the second activation lands while the first is still in flight.
+        let (release_tx, release_rx) = std::sync::mpsc::channel::<()>();
+        let release_rx = Mutex::new(Some(release_rx));
+        let stub = Stub::start_with_hook(
+            vec![status_response(200, CREATED), status_response(200, PROMPTED)],
+            Arc::new(move |_count: usize| {
+                let mut slot = release_rx.lock().unwrap();
+                if let Some(receiver) = slot.as_mut() {
+                    let _ = receiver.recv();
+                    *slot = None;
+                }
+            }),
+        );
+        let temp =
+            TempRegistration::new("dispatch-double", &registration_json(&stub.url, "pw"));
+        let registry: Arc<InFlight> = Arc::new(Mutex::new(HashSet::new()));
+
+        let (result_tx, result_rx) = std::sync::mpsc::channel();
+        let handle = {
+            let registration_path = temp.path.clone();
+            let registry = Arc::clone(&registry);
+            let server_client = Arc::clone(&server.client);
+            std::thread::spawn(move || {
+                let result = dispatch(
+                    &server_client,
+                    &registration_path,
+                    task_id,
+                    "double",
+                    &registry,
+                );
+                result_tx.send(result).unwrap();
+            })
+        };
+        // Wait until the first dispatch holds the single-flight slot: it is
+        // taken before the first HTTP call, so the stub is about to block.
+        let deadline = std::time::Instant::now() + std::time::Duration::from_secs(10);
+        while !registry.lock().unwrap().contains(&task_id) {
+            assert!(
+                std::time::Instant::now() < deadline,
+                "the first dispatch never took the slot"
+            );
+            std::thread::sleep(std::time::Duration::from_millis(10));
+        }
+
+        // The second activation is rejected, never queued into a prompt.
+        let error =
+            dispatch(&server.client, &temp.path, task_id, "double", &registry).unwrap_err();
+        assert!(
+            error.contains("already in progress"),
+            "unexpected error: {error}"
+        );
+
+        // Release the stub; the first dispatch completes and frees the slot.
+        release_tx.send(()).unwrap();
+        handle.join().unwrap();
+        let result = result_rx.recv().unwrap();
+        result.unwrap();
+
+        // Exactly one prompt for the dispatch: one create, one prompt.
+        let requests = stub.requests();
+        assert_eq!(requests.len(), 2);
+        assert_eq!(
+            requests
+                .iter()
+                .filter(|request| request.path.ends_with("/prompt"))
+                .count(),
+            1
+        );
+        assert!(!registry.lock().unwrap().contains(&task_id));
+        stub.stop();
+    }
+
+    #[test]
+    fn interrupt_sends_the_interrupt_for_the_mapped_session() {
+        let server = TestServer::start("dispatch-interrupt-server");
+        let (_, task_id) = server_twin(&server);
+        write_mapping(&server.client, task_id, "ses_run", "C:\\work").unwrap();
+        let stub = Stub::start(vec![status_response(200, INTERRUPTED)]);
+        let temp =
+            TempRegistration::new("dispatch-interrupt", &registration_json(&stub.url, "pw"));
+
+        interrupt(&server.client, &temp.path, task_id).unwrap();
+
+        let requests = stub.requests();
+        assert_eq!(requests.len(), 1);
+        assert_eq!(requests[0].method, "POST");
+        assert_eq!(requests[0].path, "/api/session/ses_run/interrupt");
+        stub.stop();
+    }
+
+    #[test]
+    fn interrupt_without_a_session_reports_instead_of_calling() {
+        let server = TestServer::start("dispatch-interrupt-missing-server");
+        let stub = Stub::start(vec![]);
+        let temp = TempRegistration::new(
+            "dispatch-interrupt-missing",
+            &registration_json(&stub.url, "pw"),
+        );
+
+        let error = interrupt(&server.client, &temp.path, 7).unwrap_err();
+        assert!(error.contains("no OpenCode session"), "unexpected error: {error}");
+        assert_eq!(stub.request_count(), 0);
+        stub.stop();
+    }
+
+    #[test]
+    fn reply_once_sends_the_decision_for_the_mapped_request() {
+        let server = TestServer::start("dispatch-reply-once-server");
+        let (_, task_id) = server_twin(&server);
+        write_mapping(&server.client, task_id, "ses_run", "C:\\work").unwrap();
+        let stub = Stub::start(vec![status_response(204, "")]);
+        let temp =
+            TempRegistration::new("dispatch-reply-once", &registration_json(&stub.url, "pw"));
+
+        reply_permission(&server.client, &temp.path, task_id, "pr_1", true).unwrap();
+
+        let requests = stub.requests();
+        assert_eq!(requests.len(), 1);
+        assert_eq!(requests[0].method, "POST");
+        assert_eq!(requests[0].path, "/api/session/ses_run/permission/pr_1/reply");
+        let body: Value = serde_json::from_slice(&requests[0].body).unwrap();
+        assert_eq!(body, json!({ "decision": "once" }));
+        stub.stop();
+    }
+
+    #[test]
+    fn reply_reject_sends_the_reject_decision() {
+        let server = TestServer::start("dispatch-reply-reject-server");
+        let (_, task_id) = server_twin(&server);
+        write_mapping(&server.client, task_id, "ses_run", "C:\\work").unwrap();
+        let stub = Stub::start(vec![status_response(204, "")]);
+        let temp =
+            TempRegistration::new("dispatch-reply-reject", &registration_json(&stub.url, "pw"));
+
+        reply_permission(&server.client, &temp.path, task_id, "pr_1", false).unwrap();
+
+        let requests = stub.requests();
+        assert_eq!(requests.len(), 1);
+        let body: Value = serde_json::from_slice(&requests[0].body).unwrap();
+        assert_eq!(body, json!({ "decision": "reject" }));
+        stub.stop();
+    }
+
+    #[test]
+    fn a_reply_to_an_already_resolved_request_is_stale_not_an_error() {
+        let server = TestServer::start("dispatch-reply-stale-server");
+        let (_, task_id) = server_twin(&server);
+        write_mapping(&server.client, task_id, "ses_run", "C:\\work").unwrap();
+        let stub = Stub::start(vec![status_response(
+            404,
+            r#"{"_tag":"PermissionNotFoundError"}"#,
+        )]);
+        let temp =
+            TempRegistration::new("dispatch-reply-stale", &registration_json(&stub.url, "pw"));
+
+        // The request was answered in another client: an ordinary outcome,
+        // the approval view closes, no error travels.
+        reply_permission(&server.client, &temp.path, task_id, "pr_gone", true).unwrap();
+        stub.stop();
+    }
+
+    #[test]
+    fn a_foreign_404_on_a_reply_stays_an_error() {
+        let server = TestServer::start("dispatch-reply-foreign-404-server");
+        let (_, task_id) = server_twin(&server);
+        write_mapping(&server.client, task_id, "ses_run", "C:\\work").unwrap();
+        let stub = Stub::start(vec![status_response(404, r#"{"_tag":"SessionNotFoundError"}"#)]);
+        let temp = TempRegistration::new(
+            "dispatch-reply-foreign-404",
+            &registration_json(&stub.url, "pw"),
+        );
+
+        let error = reply_permission(&server.client, &temp.path, task_id, "pr_1", true)
+            .unwrap_err();
+        assert!(error.contains("HTTP 404"), "unexpected error: {error}");
+        stub.stop();
+    }
+
+    #[test]
+    fn reply_without_a_session_reports_instead_of_calling() {
+        let server = TestServer::start("dispatch-reply-missing-server");
+        let stub = Stub::start(vec![]);
+        let temp = TempRegistration::new(
+            "dispatch-reply-missing",
+            &registration_json(&stub.url, "pw"),
+        );
+
+        let error = reply_permission(&server.client, &temp.path, 7, "pr_1", true).unwrap_err();
+        assert!(error.contains("no OpenCode session"), "unexpected error: {error}");
+        assert_eq!(stub.request_count(), 0);
+        stub.stop();
+    }
+
+    #[test]
+    fn agent_statuses_resolves_outcomes_and_pending_permissions() {
+        let server = TestServer::start("dispatch-statuses-server");
+        let (_, task_id) = server_twin(&server);
+        write_mapping(&server.client, task_id, "ses_run", "C:\\work").unwrap();
+        let stub = Stub::start(vec![
+            status_response(
+                200,
+                r#"{"data":{"id":"ses_run","outcome":"succeeded"}}"#,
+            ),
+            status_response(
+                200,
+                r#"{"data":[{"id":"perm_x","sessionID":"ses_run","action":"bash","resources":["git push"],"message":"Push?"}]}"#,
+            ),
+        ]);
+        let temp =
+            TempRegistration::new("dispatch-statuses", &registration_json(&stub.url, "pw"));
+
+        let statuses = agent_statuses(&server.client, &temp.path).unwrap();
+
+        assert_eq!(statuses.len(), 1);
+        assert_eq!(statuses[0].task_id, task_id);
+        assert_eq!(statuses[0].session_id, "ses_run");
+        assert_eq!(statuses[0].outcome.as_deref(), Some("succeeded"));
+        assert_eq!(statuses[0].permissions.len(), 1);
+        assert_eq!(statuses[0].permissions[0].id, "perm_x");
+        assert_eq!(statuses[0].permissions[0].action, "bash");
+        assert_eq!(statuses[0].error, None);
+        stub.stop();
+    }
+
+    #[test]
+    fn agent_statuses_reports_service_failures_per_row() {
+        let server = TestServer::start("dispatch-statuses-error-server");
+        let (_, task_id) = server_twin(&server);
+        write_mapping(&server.client, task_id, "ses_gone", "C:\\work").unwrap();
+        // The session is gone from the service: the row keeps its identity
+        // and carries the error, no outcome, no permissions.
+        let stub = Stub::start(vec![status_response(
+            404,
+            r#"{"_tag":"SessionNotFoundError","id":"ses_gone","message":"gone"}"#,
+        )]);
+        let temp = TempRegistration::new(
+            "dispatch-statuses-error",
+            &registration_json(&stub.url, "pw"),
+        );
+
+        let statuses = agent_statuses(&server.client, &temp.path).unwrap();
+
+        assert_eq!(statuses.len(), 1);
+        assert_eq!(statuses[0].outcome, None);
+        assert!(statuses[0].permissions.is_empty());
+        let error = statuses[0].error.as_deref().unwrap();
+        assert!(error.contains("HTTP 404"), "unexpected error: {error}");
+        stub.stop();
+    }
+
+    #[test]
+    fn agent_statuses_without_a_registration_names_the_fix() {
+        let server = TestServer::start("dispatch-statuses-noreg-server");
+        let (_, task_id) = server_twin(&server);
+        write_mapping(&server.client, task_id, "ses_run", "C:\\work").unwrap();
+        let dir = db::temp_dir("dispatch-statuses-noreg-dir");
+        let missing = dir.join("service.json");
+
+        let statuses = agent_statuses(&server.client, &missing).unwrap();
+
+        assert_eq!(statuses.len(), 1);
+        let error = statuses[0].error.as_deref().unwrap();
+        assert!(
+            error.contains("start OpenCode"),
+            "the error must name the fix: {error}"
+        );
+    }
+
+    #[test]
+    fn before_task_delete_interrupts_the_mapped_run() {
+        let server = TestServer::start("dispatch-before-task-delete-server");
+        let (_, task_id) = server_twin(&server);
+        write_mapping(&server.client, task_id, "ses_run", "C:\\work").unwrap();
+        let stub = Stub::start(vec![status_response(200, INTERRUPTED)]);
+        let temp = TempRegistration::new(
+            "dispatch-before-task-delete",
+            &registration_json(&stub.url, "pw"),
+        );
+
+        before_task_delete(&server.client, &temp.path, task_id);
+
+        let requests = stub.requests();
+        assert_eq!(requests.len(), 1);
+        assert_eq!(requests[0].path, "/api/session/ses_run/interrupt");
+        // The delete itself still cascades the mapping away — through the
+        // server's database now.
+        server.client
+            .call("task_delete", json!({ "id": task_id }))
+            .unwrap();
+        assert!(read_mapping(&server.client, task_id).unwrap().is_none());
+        stub.stop();
+    }
+
+    #[test]
+    fn before_project_delete_interrupts_every_mapped_run_of_the_project() {
+        let server = TestServer::start("dispatch-before-project-delete-server");
+        let (project_id, first) = server_twin(&server);
+        let second = server_task(&server, project_id);
+        let other = server_project(&server, "Depot");
+        let outsider = server_task(&server, other);
+        write_mapping(&server.client, first, "ses_a", "C:\\work").unwrap();
+        write_mapping(&server.client, second, "ses_b", "C:\\work").unwrap();
+        write_mapping(&server.client, outsider, "ses_c", "C:\\work").unwrap();
+        let stub = Stub::start(vec![
+            status_response(200, INTERRUPTED),
+            status_response(200, INTERRUPTED),
+        ]);
+        let temp = TempRegistration::new(
+            "dispatch-before-project-delete",
+            &registration_json(&stub.url, "pw"),
+        );
+
+        before_project_delete(&server.client, &temp.path, project_id);
+
+        // Only the project's two runs are interrupted; the other project's
+        // session is untouched.
+        let requests = stub.requests();
+        let paths: Vec<&str> = requests.iter().map(|r| r.path.as_str()).collect();
+        assert_eq!(paths.len(), 2);
+        assert!(paths.contains(&"/api/session/ses_a/interrupt"));
+        assert!(paths.contains(&"/api/session/ses_b/interrupt"));
+        assert!(!paths.contains(&"/api/session/ses_c/interrupt"));
+        stub.stop();
+    }
+
+    #[test]
+    fn a_failed_interrupt_never_blocks_the_delete() {
+        let server = TestServer::start("dispatch-interrupt-fails-server");
+        let (_, task_id) = server_twin(&server);
+        write_mapping(&server.client, task_id, "ses_run", "C:\\work").unwrap();
+        // The service is away: the interrupt fails, the hook reports and
+        // returns; the delete proceeds.
+        let port = {
+            let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+            listener.local_addr().unwrap().port()
+        };
+        let temp = TempRegistration::new(
+            "dispatch-interrupt-fails",
+            &format!(
+                r#"{{"id":"x","version":"2.5.0","url":"http://127.0.0.1:{port}","pid":1,"password":"pw"}}"#
+            ),
+        );
+
+        before_task_delete(&server.client, &temp.path, task_id);
+
+        server.client
+            .call("task_delete", json!({ "id": task_id }))
+            .unwrap();
+        assert!(read_mapping(&server.client, task_id).unwrap().is_none());
+    }
+
+    // ---- the event pipeline ----
+
+    /// A stub serving one fake OpenCode service: `/api/event` answers with
+    /// the queued SSE batches — one batch per connection, closed after — and
+    /// every other path answers from the queued REST script, so one service
+    /// drives the stream and the resync together.
+    struct MixedStub {
+        url: String,
+        requests: Arc<Mutex<Vec<RecordedRequest>>>,
+        stop: Arc<AtomicBool>,
+    }
+
+    impl MixedStub {
+        fn start(sse_batches: Vec<Vec<String>>, rest: Vec<Vec<u8>>) -> Self {
+            let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+            let url = format!("http://{}", listener.local_addr().unwrap());
+            let sse = Arc::new(Mutex::new(sse_batches));
+            let rest = Arc::new(Mutex::new(rest));
+            let requests = Arc::new(Mutex::new(Vec::new()));
+            let stop = Arc::new(AtomicBool::new(false));
+            let (sse2, rest2, requests2, stop2) = (
+                sse.clone(),
+                rest.clone(),
+                requests.clone(),
+                stop.clone(),
+            );
+            std::thread::spawn(move || {
+                for stream in listener.incoming() {
+                    if stop2.load(Ordering::SeqCst) {
+                        break;
+                    }
+                    let Ok(mut stream) = stream else { break };
+                    let request = read_request(&mut stream);
+                    requests2.lock().unwrap().push(request.clone());
+                    if request.path == "/api/event" {
+                        let _ = stream.write_all(
+                            b"HTTP/1.1 200 OK\r\ncontent-type: text/event-stream\r\n\r\n",
+                        );
+                        // One queued batch per connection; when the batches
+                        // run out the connection closes at once.
+                        let batch = {
+                            let mut queue = sse2.lock().unwrap();
+                            if queue.is_empty() {
+                                None
+                            } else {
+                                Some(queue.remove(0))
+                            }
+                        };
+                        if let Some(batch) = batch {
+                            for payload in batch {
+                                let _ =
+                                    stream.write_all(format!("data: {payload}\n\n").as_bytes());
+                            }
+                            let _ = stream.flush();
+                        }
+                    } else {
+                        let response = {
+                            let mut queue = rest2.lock().unwrap();
+                            if queue.is_empty() {
+                                status_response(500, "")
+                            } else {
+                                queue.remove(0)
+                            }
+                        };
+                        let _ = stream.write_all(&response);
+                        let _ = stream.flush();
+                    }
+                }
+            });
+            Self {
+                url,
+                requests,
+                stop,
+            }
+        }
+
+        fn requests(&self) -> Vec<RecordedRequest> {
+            self.requests.lock().unwrap().clone()
+        }
+
+        fn stop(self) {
+            self.stop.store(true, Ordering::SeqCst);
+            if let Ok(addr) = self
+                .url
+                .strip_prefix("http://")
+                .unwrap()
+                .parse::<SocketAddr>()
+            {
+                let _ = TcpStream::connect(addr);
+            }
+        }
+    }
+
+    /// The test sink: records every payload instead of emitting it.
+    #[derive(Default)]
+    struct RecorderSink(Arc<Mutex<Vec<Value>>>);
+
+    impl EventSink for RecorderSink {
+        fn emit(&self, payload: Value) {
+            self.0.lock().unwrap().push(payload);
+        }
+    }
+
+    /// Collects stream messages until `count` arrived or the deadline passed.
+    fn collect_stream_messages(
+        receiver: &std::sync::mpsc::Receiver<StreamMessage>,
+        count: usize,
+    ) -> Vec<StreamMessage> {
+        let deadline = std::time::Instant::now() + std::time::Duration::from_secs(10);
+        let mut messages = Vec::new();
+        while messages.len() < count && std::time::Instant::now() < deadline {
+            match receiver.recv_timeout(std::time::Duration::from_millis(100)) {
+                Ok(message) => messages.push(message),
+                Err(RecvTimeoutError::Disconnected) => break,
+                Err(RecvTimeoutError::Timeout) => {}
+            }
+        }
+        messages
+    }
+
+    #[test]
+    fn a_dropped_connection_is_followed_by_a_resync_that_recovers_the_pending_approval() {
+        let server = TestServer::start("events-resync-server");
+        let (_, task_id) = server_twin(&server);
+        write_mapping(&server.client, task_id, "ses_x", "C:\\work").unwrap();
+        // One stream batch: the mapped session's frame plus a frame of a
+        // session no card maps to. The REST script answers the resync with
+        // the approval that was raised while the stream was down.
+        let started =
+            r#"{"id":"evt_1","type":"session.execution.started","data":{"sessionID":"ses_x"}}"#;
+        let foreign =
+            r#"{"id":"evt_2","type":"session.execution.succeeded","data":{"sessionID":"ses_other"}}"#;
+        let stub = MixedStub::start(
+            vec![vec![started.to_string(), foreign.to_string()]],
+            vec![
+                status_response(200, r#"{"data":{"id":"ses_x"}}"#),
+                status_response(
+                    200,
+                    r#"{"data":[{"id":"perm_1","sessionID":"ses_x","action":"bash","resources":["git push"],"message":"Push branch?"}]}"#,
+                ),
+            ],
+        );
+        let temp =
+            TempRegistration::new("events-resync", &registration_json(&stub.url, "pw"));
+        let recorder = RecorderSink::default();
+        let (sender, receiver) = std::sync::mpsc::channel();
+        let handle = EventHandle::spawn(temp.path.clone(), sender);
+
+        // The stream delivers the mapped frame and the foreign frame, then
+        // drops: the consumer sees Event, Event, Gap.
+        let messages = collect_stream_messages(&receiver, 3);
+        assert_eq!(messages.len(), 3, "the stream never delivered");
+        let mut events = 0;
+        for message in &messages {
+            match message {
+                StreamMessage::Event(frame) => {
+                    events += 1;
+                    forward_event(&recorder, &server.client, frame).unwrap();
+                }
+                StreamMessage::Gap => resync_statuses(&recorder, &server.client, &temp.path),
+            }
+        }
+        assert_eq!(events, 2);
+
+        // The sink carries the mapped frame — and only it — plus the resync
+        // status that recovered the pending approval.
+        let payloads = recorder.0.lock().unwrap();
+        assert_eq!(payloads.len(), 2, "unexpected payloads: {payloads:?}");
+        assert_eq!(
+            payloads[0],
+            json!({
+                "kind": "event",
+                "taskId": task_id,
+                "event": "session.execution.started",
+                "data": { "sessionID": "ses_x" },
+            })
+        );
+        assert_eq!(payloads[1]["kind"], json!("status"));
+        assert_eq!(payloads[1]["status"]["taskId"], json!(task_id));
+        assert_eq!(payloads[1]["status"]["sessionId"], json!("ses_x"));
+        assert_eq!(payloads[1]["status"]["outcome"], json!(null));
+        // The approval raised while the stream was down: recovered by the
+        // resync, waiting on the card.
+        assert_eq!(payloads[1]["status"]["permissions"], json!([
+            {
+                "id": "perm_1",
+                "action": "bash",
+                "resources": ["git push"],
+                "message": "Push branch?",
+            }
+        ]));
+        assert_eq!(payloads[1]["status"]["error"], json!(null));
+        // The resync went through the REST contract: the session state and
+        // its pending approvals.
+        let requests = stub.requests();
+        let paths: Vec<&str> = requests.iter().map(|r| r.path.as_str()).collect();
+        assert!(paths.contains(&"/api/session/ses_x"));
+        assert!(paths.contains(&"/api/session/ses_x/permission"));
+        handle.stop();
+        stub.stop();
+    }
+
+    #[test]
+    fn the_startup_push_emits_every_mapped_status() {
+        let server = TestServer::start("events-startup-server");
+        let (_, task_id) = server_twin(&server);
+        write_mapping(&server.client, task_id, "ses_x", "C:\\work").unwrap();
+        let stub = Stub::start(vec![
+            status_response(200, r#"{"data":{"id":"ses_x","outcome":"succeeded"}}"#),
+            status_response(200, r#"{"data":[]}"#),
+        ]);
+        let temp =
+            TempRegistration::new("events-startup", &registration_json(&stub.url, "pw"));
+        let recorder = RecorderSink::default();
+
+        resync_statuses(&recorder, &server.client, &temp.path);
+
+        let payloads = recorder.0.lock().unwrap();
+        assert_eq!(payloads.len(), 1);
+        assert_eq!(payloads[0]["kind"], json!("status"));
+        assert_eq!(payloads[0]["status"]["taskId"], json!(task_id));
+        assert_eq!(payloads[0]["status"]["outcome"], json!("succeeded"));
+        assert_eq!(payloads[0]["status"]["permissions"], json!([]));
+        stub.stop();
+    }
+
+    #[test]
+    fn events_of_unmapped_sessions_never_reach_the_frontend() {
+        let server = TestServer::start("events-filter-server");
+        let (_, task_id) = server_twin(&server);
+        write_mapping(&server.client, task_id, "ses_x", "C:\\work").unwrap();
+        let recorder = RecorderSink::default();
+
+        // A frame of a session no card maps to, and a frame without a
+        // session at all: both dropped.
+        let foreign = EventFrame::parse(
+            r#"{"id":"evt_1","type":"session.execution.succeeded","data":{"sessionID":"ses_other"}}"#,
+        )
+        .unwrap();
+        forward_event(&recorder, &server.client, &foreign).unwrap();
+        let anonymous =
+            EventFrame::parse(r#"{"id":"evt_2","type":"global.disposed"}"#).unwrap();
+        forward_event(&recorder, &server.client, &anonymous).unwrap();
+        assert!(recorder.0.lock().unwrap().is_empty());
+
+        // The mapped session's frame gets through, tagged with its task.
+        let mapped = EventFrame::parse(
+            r#"{"id":"evt_3","type":"permission.asked","data":{"id":"pr_1","sessionID":"ses_x","permission":"bash"}}"#,
+        )
+        .unwrap();
+        forward_event(&recorder, &server.client, &mapped).unwrap();
+        let payloads = recorder.0.lock().unwrap();
+        assert_eq!(payloads.len(), 1);
+        assert_eq!(payloads[0]["kind"], json!("event"));
+        assert_eq!(payloads[0]["taskId"], json!(task_id));
+        assert_eq!(payloads[0]["event"], json!("permission.asked"));
+    }
+
+    #[test]
+    fn a_message_delivered_after_the_stop_flag_is_not_handled_and_the_loop_breaks() {
+        let (sender, receiver) = std::sync::mpsc::channel();
+        let stopper = EventHandle::detached();
+        let handled = Arc::new(Mutex::new(0));
+        // Two messages are queued and the stop is already signalled: the
+        // loop breaks on the first received message instead of handling it,
+        // and returns without draining the channel.
+        sender.send(StreamMessage::Gap).unwrap();
+        stopper.stop();
+        sender.send(StreamMessage::Gap).unwrap();
+        drop(sender);
+        let counter = Arc::clone(&handled);
+        drain_until_stopped(&receiver, &stopper, move |_| {
+            *counter.lock().unwrap() += 1;
+        });
+        assert_eq!(*handled.lock().unwrap(), 0);
+    }
+
+    #[test]
+    fn the_drain_loop_ends_when_the_sender_is_dropped() {
+        let (sender, receiver) = std::sync::mpsc::channel();
+        let stopper = EventHandle::detached();
+        drop(sender);
+        // A disconnected channel ends the drain: the loop returns instead of
+        // blocking on a receiver that can never deliver again.
+        drain_until_stopped(&receiver, &stopper, |_| {});
+    }
+
+    // ---- the integration settings ----
+
+    #[test]
+    fn the_integration_defaults_to_off_and_opencode() {
+        let server = TestServer::start("integration-defaults-server");
+        let (enabled, provider) = read_integration(&server.client).unwrap();
+        assert!(!enabled, "the flag is off until stored as on");
+        assert_eq!(provider, DEFAULT_PROVIDER);
+        assert_eq!(provider, "opencode");
+    }
+
+    #[test]
+    fn the_integration_settings_round_trip_through_the_api() {
+        let server = TestServer::start("integration-round-trip-server");
+        set_integration_enabled(&server.client, true).unwrap();
+        set_provider(&server.client, "opencode").unwrap();
+        assert_eq!(
+            read_integration(&server.client).unwrap(),
+            (true, "opencode".to_string())
+        );
+        // Turning the flag off persists; the stored values are read back.
+        set_integration_enabled(&server.client, false).unwrap();
+        assert!(!read_integration(&server.client).unwrap().0);
+        // The write path refuses an unimplemented value (the selector never
+        // sends one, but the database can be hand-edited); the read side
+        // keeps the empty-means-default fallback, so an empty stored value
+        // reads as the default, never empty.
+        write_setting(&server.client, PROVIDER_KEY, "").unwrap();
+        assert_eq!(read_integration(&server.client).unwrap().1, DEFAULT_PROVIDER);
+    }
+
+    #[test]
+    fn the_provider_parse_accepts_only_the_implemented_provider() {
+        assert_eq!(Provider::parse("opencode").unwrap(), Provider::OpenCode);
+        for value in ["claude", "pi", "", "OPENCODE", "opencode2"] {
+            let error = Provider::parse(value).unwrap_err();
+            assert_eq!(
+                error,
+                format!("the agent provider {value} is not implemented")
+            );
+        }
+    }
+
+    #[test]
+    fn set_provider_refuses_an_unimplemented_value_and_keeps_the_selection() {
+        let server = TestServer::start("integration-provider-refused-server");
+        set_provider(&server.client, "opencode").unwrap();
+        let error = set_provider(&server.client, "claude").unwrap_err();
+        assert_eq!(error, "the agent provider claude is not implemented");
+        // The refused write left the stored selection untouched.
+        assert_eq!(read_integration(&server.client).unwrap().1, DEFAULT_PROVIDER);
+    }
+
+    #[test]
+    fn the_provider_check_reads_the_stored_selection_through_its_fallback() {
+        let server = TestServer::start("integration-provider-check-server");
+        // Absent: the default parses.
+        assert_eq!(
+            require_supported_provider(&server.client).unwrap(),
+            Provider::OpenCode
+        );
+        // Hand-edited empty: the read-side fallback parses as the default.
+        write_setting(&server.client, PROVIDER_KEY, "").unwrap();
+        assert_eq!(
+            require_supported_provider(&server.client).unwrap(),
+            Provider::OpenCode
+        );
+        // An unimplemented stored value is refused.
+        write_setting(&server.client, PROVIDER_KEY, "claude").unwrap();
+        assert_eq!(
+            require_supported_provider(&server.client).unwrap_err(),
+            "the agent provider claude is not implemented"
+        );
+    }
+
+    #[test]
+    fn the_integration_choice_survives_a_server_restart() {
+        // The preference pair is server data now (design D15): it lives in
+        // the server's database, so a restart keeps it and a different
+        // database starts from the defaults (the defaults test).
+        let server = TestServer::start("integration-restart-server");
+        set_integration_enabled(&server.client, true).unwrap();
+        set_provider(&server.client, "opencode").unwrap();
+
+        // The only clean stop is the authenticated shutdown; the respawn
+        // reads the same folder, config and database.
+        shutdown(&server.dir).unwrap();
+        crate::server_process::spawn(&server.dir).unwrap();
+        let deadline = std::time::Instant::now() + std::time::Duration::from_secs(15);
+        while !matches!(
+            server.client.refresh(),
+            crate::server_client::ConnectionState::Connected { .. }
+        ) {
+            assert!(
+                std::time::Instant::now() < deadline,
+                "the client must reconnect to the restarted server"
+            );
+            std::thread::sleep(std::time::Duration::from_millis(50));
+        }
+        assert_eq!(
+            read_integration(&server.client).unwrap(),
+            (true, "opencode".to_string())
+        );
+    }
+
+    // ---- the gate ----
+
+    #[test]
+    fn the_gate_refuses_while_the_integration_is_off_and_passes_when_on() {
+        let server = TestServer::start("integration-gate-server");
+        let error = require_integration_enabled(&server.client).unwrap_err();
+        assert_eq!(error, DISABLED_ERROR);
+        set_integration_enabled(&server.client, true).unwrap();
+        require_integration_enabled(&server.client).unwrap();
+    }
+
+    #[test]
+    fn the_gate_refuses_while_off_and_calls_neither_the_resolver_nor_the_action() {
+        let server = TestServer::start("gated-call-off-server");
+        let mut resolved = 0;
+        let mut acted = 0;
+        let error = gated_call(
+            &server.client,
+            || {
+                resolved += 1;
+                Ok(PathBuf::from("service.json"))
+            },
+            |_registration| {
+                acted += 1;
+                Ok(())
+            },
+        )
+        .unwrap_err();
+        assert_eq!(error, DISABLED_ERROR);
+        assert_eq!(resolved, 0);
+        assert_eq!(acted, 0);
+    }
+
+    #[test]
+    fn the_gate_refuses_an_unimplemented_provider_and_calls_neither_seam() {
+        let server = TestServer::start("gated-call-bad-provider-server");
+        set_integration_enabled(&server.client, true).unwrap();
+        // The stored selection is unimplemented (hand-edited database): the
+        // refusal is the provider error, before the registration or the call.
+        write_setting(&server.client, PROVIDER_KEY, "claude").unwrap();
+        let mut resolved = 0;
+        let mut acted = 0;
+        let error = gated_call(
+            &server.client,
+            || {
+                resolved += 1;
+                Ok(PathBuf::from("service.json"))
+            },
+            |_registration| {
+                acted += 1;
+                Ok(())
+            },
+        )
+        .unwrap_err();
+        assert_eq!(error, "the agent provider claude is not implemented");
+        assert_eq!(resolved, 0);
+        assert_eq!(acted, 0);
+    }
+
+    #[test]
+    fn a_resolver_error_propagates_and_the_action_is_not_called() {
+        let server = TestServer::start("gated-call-resolver-error-server");
+        set_integration_enabled(&server.client, true).unwrap();
+        let mut acted = 0;
+        let error = gated_call(
+            &server.client,
+            || Err("the OpenCode service registration is not usable".to_string()),
+            |_registration| {
+                acted += 1;
+                Ok(())
+            },
+        )
+        .unwrap_err();
+        assert_eq!(error, "the OpenCode service registration is not usable");
+        assert_eq!(acted, 0);
+    }
+
+    #[test]
+    fn a_resolved_path_reaches_the_action_and_its_result_returns() {
+        let server = TestServer::start("gated-call-ok-server");
+        set_integration_enabled(&server.client, true).unwrap();
+        let path = real_dir("gated-call-ok-registration");
+        let mut seen: Option<PathBuf> = None;
+        let result: String = gated_call(
+            &server.client,
+            || Ok(PathBuf::from(&path)),
+            |registration| {
+                seen = Some(registration.to_path_buf());
+                Ok("done".to_string())
+            },
+        )
+        .unwrap();
+        assert_eq!(result, "done");
+        assert_eq!(seen, Some(PathBuf::from(&path)));
+    }
+
+    // ---- the connection test ----
+
+    #[test]
+    fn a_healthy_service_is_reported_with_its_version() {
+        let stub = Stub::start(vec![status_response(200, r#"{"version":"2.5.0"}"#)]);
+        let temp = TempRegistration::new("conn-success", &registration_json(&stub.url, "pw"));
+        let result = connection_result(crate::opencode::service::verify_from(&temp.path));
+        assert!(result.ok);
+        assert_eq!(result.version.as_deref(), Some("2.5.0"));
+        assert_eq!(result.reason, None);
+        stub.stop();
+    }
+
+    #[test]
+    fn a_missing_registration_is_reported_as_not_running() {
+        // The registration file was never written: the provider is not
+        // running, and the code says exactly that.
+        let dir = db::temp_dir("conn-missing");
+        let path = dir.join("service.json");
+        let result = connection_result(crate::opencode::service::verify_from(&path));
+        assert!(!result.ok);
+        assert_eq!(result.reason.as_deref(), Some("not-running"));
+        assert_eq!(result.version, None);
+    }
+
+    #[test]
+    fn a_released_port_is_reported_as_unreachable() {
+        let port = {
+            let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+            listener.local_addr().unwrap().port()
+        };
+        let temp = TempRegistration::new(
+            "conn-unreachable",
+            &format!(
+                r#"{{"id":"x","version":"2.5.0","url":"http://127.0.0.1:{port}","pid":1,"password":"pw"}}"#
+            ),
+        );
+        let result = connection_result(crate::opencode::service::verify_from(&temp.path));
+        assert!(!result.ok);
+        assert_eq!(result.reason.as_deref(), Some("unreachable"));
+        assert_eq!(result.version, None);
+    }
+
+    #[test]
+    fn two_401_answers_are_reported_as_auth_failed() {
+        // The retry re-reads the registration and answers 401 again: the
+        // credentials are refused, and both exchanges happened.
+        let stub = Stub::start(vec![status_response(401, ""), status_response(401, "")]);
+        let temp = TempRegistration::new("conn-auth", &registration_json(&stub.url, "pw"));
+        let result = connection_result(crate::opencode::service::verify_from(&temp.path));
+        assert!(!result.ok);
+        assert_eq!(result.reason.as_deref(), Some("auth-failed"));
+        assert_eq!(stub.request_count(), 2);
+        stub.stop();
+    }
+
+    #[test]
+    fn an_unsupported_version_is_reported_with_its_version() {
+        for (tag, version) in [("conn-v1", "1.0.0"), ("conn-v3", "3.0.0-beta")] {
+            let stub = Stub::start(vec![status_response(
+                200,
+                &format!(r#"{{"version":"{version}"}}"#),
+            )]);
+            let temp =
+                TempRegistration::new(tag, &registration_json(&stub.url, "pw"));
+            let result = connection_result(crate::opencode::service::verify_from(&temp.path));
+            assert!(!result.ok);
+            assert_eq!(result.reason.as_deref(), Some("unsupported-version"));
+            // The answer's version travels so the failure can name it.
+            assert_eq!(result.version.as_deref(), Some(version));
+            stub.stop();
+        }
+    }
+
+    #[test]
+    fn every_failure_variant_maps_to_one_of_the_six_machine_codes() {
+        use crate::opencode::service::{HealthError, RegistrationError};
+        let cases = [
+            (
+                HealthError::NoRegistration(RegistrationError::Missing),
+                "not-running",
+            ),
+            (
+                HealthError::NoRegistration(RegistrationError::Io),
+                "invalid-registration",
+            ),
+            (
+                HealthError::NoRegistration(RegistrationError::Malformed),
+                "invalid-registration",
+            ),
+            (
+                HealthError::NoRegistration(RegistrationError::NoUserProfile),
+                "invalid-registration",
+            ),
+            (HealthError::BadUrl, "invalid-registration"),
+            (HealthError::Unreachable, "unreachable"),
+            (HealthError::Unauthorized, "auth-failed"),
+            (HealthError::Forbidden, "auth-failed"),
+            (HealthError::Rejected(500), "service-rejected"),
+            (HealthError::Malformed, "service-rejected"),
+        ];
+        for (error, code) in cases {
+            let result = connection_result(Err(error));
+            assert!(!result.ok);
+            assert_eq!(result.reason.as_deref(), Some(code));
+            assert_eq!(result.version, None);
+        }
+        // The unsupported version is the one failure that carries a version.
+        let result = connection_result(Err(HealthError::UnsupportedVersion("1.0.0".to_string())));
+        assert!(!result.ok);
+        assert_eq!(result.reason.as_deref(), Some("unsupported-version"));
+        assert_eq!(result.version.as_deref(), Some("1.0.0"));
+    }
+
+    // ---- the pipeline lifecycle ----
+
+    #[test]
+    fn enabling_spawns_the_pipeline_once_and_keeps_the_running_one() {
+        let mut slot = None;
+        let mut spawns = 0;
+        sync_pipeline_slot(&mut slot, true, || {
+            spawns += 1;
+            Some(EventHandle::detached())
+        });
+        assert_eq!(spawns, 1);
+        assert!(slot.is_some());
+        // Already running: another enabled sync keeps the handle, the spawn
+        // is not called again.
+        sync_pipeline_slot(&mut slot, true, || {
+            spawns += 1;
+            Some(EventHandle::detached())
+        });
+        assert_eq!(spawns, 1);
+        assert!(!slot.as_ref().unwrap().is_stopped());
+    }
+
+    #[test]
+    fn disabling_stops_the_running_pipeline_and_releases_the_slot() {
+        let handle = EventHandle::detached();
+        let mut slot = Some(handle.clone());
+        sync_pipeline_slot(&mut slot, false, || {
+            panic!("a disabled sync must not spawn");
+        });
+        assert!(slot.is_none());
+        // The stop signalled through the slot reached the stream handle:
+        // the pipeline's thread ends, the sessions on the provider do not.
+        assert!(handle.is_stopped());
+    }
+
+    #[test]
+    fn disabling_without_a_running_pipeline_is_a_no_op() {
+        let mut slot = None;
+        sync_pipeline_slot(&mut slot, false, || {
+            panic!("a disabled sync must not spawn");
+        });
+        assert!(slot.is_none());
+    }
+
+    #[test]
+    fn a_spawn_without_a_registration_leaves_the_slot_empty_and_retries_next_time() {
+        let mut slot = None;
+        let mut spawns = 0;
+        sync_pipeline_slot(&mut slot, true, || {
+            spawns += 1;
+            // No registration: nothing to hold, the slot stays empty.
+            None
+        });
+        assert_eq!(spawns, 1);
+        assert!(slot.is_none());
+        // The next enabled sync tries again — the registration may have
+        // appeared since.
+        sync_pipeline_slot(&mut slot, true, || {
+            spawns += 1;
+            Some(EventHandle::detached())
+        });
+        assert_eq!(spawns, 2);
+        assert!(slot.is_some());
+    }
+
+    #[test]
+    fn the_connect_sync_spawns_when_the_stored_pair_is_enabled() {
+        let server = TestServer::start("pipeline-on-connect-server");
+        set_integration_enabled(&server.client, true).unwrap();
+        let slot = Mutex::new(None);
+        let mut spawns = 0;
+        sync_pipeline_on_connect(&server.client, &slot, || {
+            spawns += 1;
+            Some(EventHandle::detached())
+        });
+        assert_eq!(spawns, 1);
+        assert!(slot.lock().unwrap().is_some());
+        // The decision re-derives the state on every transition: a pair
+        // disabled on the server releases a running handle (the state a
+        // server restart re-derives).
+        set_integration_enabled(&server.client, false).unwrap();
+        sync_pipeline_on_connect(&server.client, &slot, || {
+            panic!("a disabled pair must not spawn");
+        });
+        assert!(slot.lock().unwrap().is_none());
+    }
+
+    #[test]
+    fn the_connect_sync_stays_idle_while_the_server_is_unavailable() {
+        // A folder with a config but no server behind it: the preference
+        // read fails, so the spawn decision cannot run and the slot stays
+        // empty (design D15) — honest, because the pipeline reads its
+        // mappings through the API anyway.
+        let dir = client_folder("pipeline-server-down");
+        let client = Arc::new(ServerClient::spawn_in(
+            mode_cell(Mode::Portable),
+            resolver_for(dir.clone()),
+            std::time::Duration::from_millis(50),
+            Some(dir),
+        ));
+        client.refresh();
+        let slot = Mutex::new(None);
+        sync_pipeline_on_connect(&client, &slot, || {
+            panic!("a failed preference read must not spawn");
+        });
+        assert!(slot.lock().unwrap().is_none());
+    }
+
+    #[test]
+    fn a_transition_that_re_enters_the_hook_does_not_deadlock_on_the_slot() {
+        // The startup deadlock's shape: the preference read fails, the
+        // failure records a connection state change, and the transition hook
+        // runs on the calling thread — the hook's own sync must find the
+        // slot mutex free, because the read runs before any lock is taken.
+        // A read under a held lock would have this thread wait on a mutex
+        // it already holds, and the test would hang instead of passing.
+        let dir = client_folder("pipeline-reentrant-hook");
+        let client = Arc::new(ServerClient::spawn_in(
+            mode_cell(Mode::Portable),
+            resolver_for(dir.clone()),
+            std::time::Duration::from_millis(50),
+            Some(dir),
+        ));
+        let slot = Arc::new(Mutex::new(None::<EventHandle>));
+        // The hook re-enters the same decision: the transition a failed read
+        // records fires the hook again while the outer call is still running.
+        let hook_slot = Arc::clone(&slot);
+        let hook_client = Arc::clone(&client);
+        client.set_transition_hook(move |_| {
+            sync_pipeline_on_connect(&hook_client, &hook_slot, || {
+                panic!("a failed preference read must not spawn");
+            });
+        });
+        client.refresh();
+        // Reaching the assertion at all is the proof: the re-entered hook
+        // found the mutex free and the decision ran without a deadlock.
+        assert!(slot.lock().unwrap().is_none());
+    }
+}

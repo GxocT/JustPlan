@@ -169,6 +169,9 @@ mod tests {
 
         let error = write_config(&paths, &AppConfig::default()).unwrap_err();
 
-        assert!(error.contains("could not write"), "unexpected error: {error}");
+        assert!(
+            error.contains("could not write"),
+            "unexpected error: {error}"
+        );
     }
 }

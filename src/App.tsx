@@ -1,5 +1,14 @@
-import { useCallback, useEffect, useRef, useState } from "react";
-import { api, onMcpChanged, SETTINGS_KEYS } from "./api";
+import { useCallback, useEffect, useMemo, useRef, useState } from "react";
+import {
+  api,
+  DEFAULT_AGENT_DISPATCH_PROMPT,
+  DEFAULT_AGENT_PROMPT,
+  onAgentEvent,
+  onMcpChanged,
+  onServerState,
+  SETTINGS_KEYS,
+} from "./api";
+import { AgentApprovalDialog } from "./components/AgentApprovalDialog";
 import { Board } from "./components/Board";
 import { NameDialog } from "./components/Dialogs";
 import { ProjectSettingsDialog } from "./components/ProjectSettingsDialog";
@@ -9,11 +18,15 @@ import { TaskDetail, type DetailState } from "./components/TaskDetail";
 import { WeekStrip } from "./components/WeekStrip";
 import { setLanguage, useI18n, useT, type Language } from "./i18n";
 import type {
+  AgentConnectionDto,
+  AgentEventPayload,
+  AgentIntegrationDto,
+  AgentStatusDto,
   BoardDto,
   DatabaseInfoDto,
   ProjectDto,
+  ServerStatusDto,
   TaskDto,
-  TaskStatus,
   WeekViewDto,
 } from "./types";
 
@@ -21,7 +34,22 @@ type Theme = "light" | "dark";
 type View = "board" | "settings";
 
 function allTasks(board: BoardDto): TaskDto[] {
-  return [...board.backlog, ...board.todo, ...board.inProgress, ...board.done];
+  return board.columns.flatMap((column) => column.tasks);
+}
+
+// Sanitize-on-load for the agent prompt template: a missing or empty stored
+// value falls back to the built-in English default, the same pattern the clamp
+// settings use (documented defaults win over a broken or absent row).
+function storedAgentPrompt(stored: string | null): string {
+  return stored === null || stored === "" ? DEFAULT_AGENT_PROMPT : stored;
+}
+
+// The dispatch template sanitizes the same way: an empty stored value renders
+// the built-in dispatch default instead of an empty prompt.
+function storedAgentDispatchPrompt(stored: string | null): string {
+  return stored === null || stored === ""
+    ? DEFAULT_AGENT_DISPATCH_PROMPT
+    : stored;
 }
 
 // Local mirror of the backend's move-with-renumbering, so an optimistically
@@ -29,38 +57,34 @@ function allTasks(board: BoardDto): TaskDto[] {
 function applyBoardMove(
   board: BoardDto,
   taskId: number,
-  targetStatus: TaskStatus,
+  targetStatus: string,
   targetIndex: number,
 ): BoardDto {
-  const keys = ["backlog", "todo", "inProgress", "done"] as const;
-  const statusOf: Record<(typeof keys)[number], TaskStatus> = {
-    backlog: "backlog",
-    todo: "todo",
-    inProgress: "in_progress",
-    done: "done",
-  };
-  const cols: Record<(typeof keys)[number], TaskDto[]> = {
-    backlog: [...board.backlog],
-    todo: [...board.todo],
-    inProgress: [...board.inProgress],
-    done: [...board.done],
-  };
+  const columns = board.columns.map((column) => ({
+    ...column,
+    tasks: [...column.tasks],
+  }));
+  // An unknown target status is a no-op: the card stays where it is, and the
+  // server would reject the move anyway.
+  const target = columns.find((column) => column.status === targetStatus);
+  if (!target) return board;
   let moved: TaskDto | undefined;
-  for (const key of keys) {
-    const i = cols[key].findIndex((t) => t.id === taskId);
-    if (i !== -1) moved = cols[key].splice(i, 1)[0];
+  for (const column of columns) {
+    const i = column.tasks.findIndex((t) => t.id === taskId);
+    if (i !== -1) moved = column.tasks.splice(i, 1)[0];
   }
   if (!moved) return board;
-  const targetKey = keys.find((k) => statusOf[k] === targetStatus) ?? "backlog";
-  const target = cols[targetKey];
-  target.splice(Math.max(0, Math.min(targetIndex, target.length)), 0, moved);
-  const next: BoardDto = { backlog: [], todo: [], inProgress: [], done: [] };
-  for (const key of keys) {
-    next[key] = cols[key].map((t, i) =>
-      t.position === i && t.status === statusOf[key] ? t : { ...t, position: i, status: statusOf[key] },
-    );
-  }
-  return next;
+  target.tasks.splice(Math.max(0, Math.min(targetIndex, target.tasks.length)), 0, moved);
+  return {
+    columns: columns.map((column) => ({
+      ...column,
+      tasks: column.tasks.map((t, i) =>
+        t.position === i && t.status === column.status
+          ? t
+          : { ...t, position: i, status: column.status },
+      ),
+    })),
+  };
 }
 
 export default function App() {
@@ -70,15 +94,55 @@ export default function App() {
   const [activeProjectId, setActiveProjectId] = useState<number | null>(null);
   const [board, setBoard] = useState<BoardDto | null>(null);
   const [weekView, setWeekView] = useState<WeekViewDto | null>(null);
-  const [weekCollapsed, setWeekCollapsed] = useState(false);
+  // Session-only: the strip always starts collapsed and the state is never
+  // persisted, so a restart shows it collapsed again.
+  const [weekCollapsed, setWeekCollapsed] = useState(true);
   const [theme, setTheme] = useState<Theme>("light");
   const themeExplicit = useRef(false);
   const [detail, setDetail] = useState<DetailState | null>(null);
+  const [scrollToTaskId, setScrollToTaskId] = useState<number | null>(null);
+  const [clampEnabled, setClampEnabled] = useState(true);
+  const [clampLines, setClampLines] = useState(4);
+  const [agentPrompt, setAgentPrompt] = useState(DEFAULT_AGENT_PROMPT);
+  const [agentDispatchPrompt, setAgentDispatchPrompt] = useState(
+    DEFAULT_AGENT_DISPATCH_PROMPT,
+  );
   const [nameDialogOpen, setNameDialogOpen] = useState(false);
   const [settingsProjectId, setSettingsProjectId] = useState<number | null>(null);
   const [view, setView] = useState<View>("board");
   const [dbInfo, setDbInfo] = useState<DatabaseInfoDto | null>(null);
   const [dataEpoch, setDataEpoch] = useState(0);
+  // The server connection snapshot: the server-unavailable state renders
+  // from it. The backend pushes every change through the `server:state`
+  // event; the initial snapshot is read once on mount.
+  const [serverStatus, setServerStatus] = useState<ServerStatusDto | null>(null);
+  // The startup load failed because the server was away: the reconnect
+  // re-runs the full load, because the stored language, theme and prompts
+  // never reached the UI the first time.
+  const startupLoadFailed = useRef(false);
+  // The resolved agent state of every mapped task, keyed by task id: the
+  // board-load fetch is the baseline, the `agent-event` stream keeps it live.
+  const [agentStatuses, setAgentStatuses] = useState<Record<number, AgentStatusDto>>({});
+  // Transient dispatch/interrupt failures of the current attempt; a service
+  // answer for the task replaces them.
+  const [agentErrors, setAgentErrors] = useState<Record<number, string>>({});
+  // Permission requests the user dismissed without answering, by request id;
+  // they stay closed until the request set changes.
+  const [dismissedApprovals, setDismissedApprovals] = useState<Set<string>>(new Set());
+  // The tasks with a dispatch request in flight; a second activation is
+  // ignored until the first settles, mirroring the backend's single-flight.
+  const dispatchInFlight = useRef(new Set<number>());
+  // The agent integration preference pair and the most recent connection
+  // test result; `testing` is the busy state of the one-shot test. The
+  // preference belongs to the active database and reloads with it; the
+  // connection result reflects the provider service, not the database.
+  const [integration, setIntegration] = useState<AgentIntegrationDto>({
+    enabled: false,
+    provider: "opencode",
+  });
+  const [connection, setConnection] = useState<AgentConnectionDto | null>(null);
+  const [testing, setTesting] = useState(false);
+  const testInFlight = useRef(false);
 
   const selectProject = useCallback((id: number) => {
     setActiveProjectId(id);
@@ -86,31 +150,161 @@ export default function App() {
     void api.setSetting(SETTINGS_KEYS.lastActiveProject, String(id));
   }, []);
 
+  // The clamp preference is one persisted pair; the board repaints in the same
+  // frame because the live value lives in App state, not in a reload.
+  const changeClamp = useCallback((enabled: boolean, lines: number) => {
+    setClampEnabled(enabled);
+    setClampLines(lines);
+    void api.setSetting(SETTINGS_KEYS.clampEnabled, enabled ? "1" : "0");
+    void api.setSetting(SETTINGS_KEYS.clampLines, String(lines));
+  }, []);
+
+  // The agent prompt template persists immediately on change, like every other
+  // setting — there is no save action.
+  const changeAgentPrompt = useCallback((value: string) => {
+    setAgentPrompt(value);
+    void api.setSetting(SETTINGS_KEYS.agentPrompt, value);
+  }, []);
+
+  // The dispatch template persists the same way; the card agent menu's
+  // Execute item renders from it.
+  const changeAgentDispatchPrompt = useCallback((value: string) => {
+    setAgentDispatchPrompt(value);
+    void api.setSetting(SETTINGS_KEYS.agentDispatchPrompt, value);
+  }, []);
+
+  // The one-shot connection test: a second activation while a test runs is
+  // ignored, mirroring the backend's single-flight. The result is the most
+  // recent one the settings indicator reflects.
+  const runAgentTest = useCallback(() => {
+    if (testInFlight.current) return;
+    testInFlight.current = true;
+    setTesting(true);
+    void api
+      .agentTestConnection()
+      .then((result) => setConnection(result))
+      .catch((error: unknown) => {
+        // The test command itself rejected (an unimplemented provider): the
+        // stale result clears and the indicator stays neutral.
+        console.error("agent connection test rejected", error);
+        setConnection(null);
+      })
+      .finally(() => {
+        testInFlight.current = false;
+        setTesting(false);
+      });
+  }, []);
+
+  // The integration switch: persists immediately, and turning it on runs the
+  // test once so the indicator reflects reality without an extra activation.
+  // Turning it off sends no interrupt — sessions already running on the
+  // provider keep running untracked — and clears the connection claim.
+  const changeIntegrationEnabled = useCallback(
+    (enabled: boolean) => {
+      void api
+        .agentSetIntegrationEnabled(enabled)
+        .then((next) => {
+          setIntegration(next);
+          if (enabled) {
+            runAgentTest();
+          } else {
+            setConnection(null);
+          }
+        })
+        .catch((error: unknown) => {
+          console.error("integration toggle rejected", error);
+        });
+    },
+    [runAgentTest],
+  );
+
+  // The provider selector persists immediately, like every other setting.
+  const changeProvider = useCallback((provider: string) => {
+    void api
+      .agentSetProvider(provider)
+      .then((next) => {
+        setIntegration(next);
+        // The last result belonged to the previous provider: clearing it
+        // drops the indicator to the no-result state. No auto-retest — the
+        // spec ties the automatic test to enabling and startup only, and
+        // Connect remains available.
+        setConnection(null);
+      })
+      .catch((error: unknown) => {
+        console.error("provider change rejected", error);
+      });
+  }, []);
+
   // Startup load: the stored language, projects, persisted UI state and the
   // week view. Rendering waits behind `ready` so Russian never flashes English.
+  // A server outage fails the load as a whole — the shell still renders, the
+  // server-unavailable state reports the outage, and the reconnect re-runs
+  // the full load (the stored settings never reached the UI).
   useEffect(() => {
     void (async () => {
-      const [list, collapsed, lastActive, week, storedLanguage, info] = await Promise.all([
-        api.listProjects(),
-        api.getSetting(SETTINGS_KEYS.weekCollapsed),
-        api.getSetting(SETTINGS_KEYS.lastActiveProject),
-        api.getWeekView(),
-        api.getSetting(SETTINGS_KEYS.language),
-        api.getDatabaseInfo(),
-      ]);
-      if (storedLanguage === "en" || storedLanguage === "ru") {
-        setLanguage(storedLanguage);
+      try {
+        const [
+          list,
+          lastActive,
+          week,
+          storedLanguage,
+          info,
+          clampStored,
+          clampLinesStored,
+          agentPromptStored,
+          agentDispatchPromptStored,
+          integrationStored,
+        ] = await Promise.all([
+          api.listProjects(),
+          api.getSetting(SETTINGS_KEYS.lastActiveProject),
+          api.getWeekView(),
+          api.getSetting(SETTINGS_KEYS.language),
+          api.getDatabaseInfo(),
+          api.getSetting(SETTINGS_KEYS.clampEnabled),
+          api.getSetting(SETTINGS_KEYS.clampLines),
+          api.getSetting(SETTINGS_KEYS.agentPrompt),
+          api.getSetting(SETTINGS_KEYS.agentDispatchPrompt),
+          api.agentIntegrationStatus(),
+        ]);
+        if (storedLanguage === "en" || storedLanguage === "ru") {
+          setLanguage(storedLanguage);
+        }
+        setProjects(list);
+        setWeekView(week);
+        setDbInfo(info);
+        // Sanitize-on-load: a missing or corrupted row falls back to the
+        // documented defaults (enabled, 4 lines) instead of breaking the board.
+        setClampEnabled(clampStored !== "0");
+        const storedLines = Number(clampLinesStored);
+        setClampLines(
+          Number.isInteger(storedLines) &&
+            storedLines >= 2 &&
+            storedLines <= 16 &&
+            storedLines % 2 === 0
+            ? storedLines
+            : 4,
+        );
+        setAgentPrompt(storedAgentPrompt(agentPromptStored));
+        setAgentDispatchPrompt(storedAgentDispatchPrompt(agentDispatchPromptStored));
+        setIntegration(integrationStored);
+        // Starting with the integration on runs the connection test once, so
+        // the indicator reflects reality without an extra activation.
+        if (integrationStored.enabled) {
+          runAgentTest();
+        }
+        const stored = list.find((p) => p.id === Number(lastActive));
+        const initial = stored ?? list[0] ?? null;
+        if (initial) setActiveProjectId(initial.id);
+        setReady(true);
+      } catch (error) {
+        // The server was away at startup: the load is atomic, so the
+        // defaults stay and the reconnect re-runs it from scratch.
+        console.error("startup load failed", error);
+        startupLoadFailed.current = true;
+        setReady(true);
       }
-      setProjects(list);
-      setWeekCollapsed(collapsed === "1");
-      setWeekView(week);
-      setDbInfo(info);
-      const stored = list.find((p) => p.id === Number(lastActive));
-      const initial = stored ?? list[0] ?? null;
-      if (initial) setActiveProjectId(initial.id);
-      setReady(true);
     })();
-  }, []);
+  }, [runAgentTest]);
 
   useEffect(() => {
     document.documentElement.lang = language;
@@ -156,6 +350,176 @@ export default function App() {
     };
   }, [activeProjectId, dataEpoch]);
 
+  // The agent statuses ride along with the project selection: the board load
+  // is the resync point after a restart or a database switch — the stream is
+  // live-only, and the startup push may have landed before the listener —
+  // and the event stream keeps the record live afterwards. Off sends no
+  // request at all: the backend would refuse it, and the record clears —
+  // sessions already running keep running untracked.
+  const loadAgentStatuses = useCallback((enabled: boolean) => {
+    if (!enabled) {
+      setAgentStatuses({});
+      return;
+    }
+    void api.agentStatuses().then(
+      (statuses) => {
+        setAgentStatuses(Object.fromEntries(statuses.map((s) => [s.taskId, s])));
+      },
+      (error: unknown) => {
+        // No registration or the service is away: nothing resolves. The
+        // pipeline's next reconnect resyncs the record.
+        console.error("agent statuses unavailable", error);
+        setAgentStatuses({});
+      },
+    );
+  }, []);
+
+  const refreshAgentStatuses = useCallback(() => {
+    loadAgentStatuses(integration.enabled);
+  }, [integration.enabled, loadAgentStatuses]);
+
+  useEffect(() => {
+    if (activeProjectId === null) return;
+    refreshAgentStatuses();
+  }, [activeProjectId, refreshAgentStatuses]);
+
+  // The event stream: status pushes replace the row and clear its transient
+  // error; execution frames move the derived state directly; permission
+  // frames refetch, because the event data may not carry the full request
+  // and the service is the source of truth.
+  const handleAgentEvent = useCallback(
+    (payload: AgentEventPayload) => {
+      // Off stops tracking: while the switch is off no event or status is
+      // reflected, even if a provider-side session is still emitting. The
+      // backend consumer gate is authoritative; this covers frames already
+      // queued in the channel when the toggle landed.
+      if (!integration.enabled) return;
+      if (payload.kind === "status") {
+        const status = payload.status;
+        setAgentStatuses((prev) => ({ ...prev, [status.taskId]: status }));
+        setAgentErrors((prev) => {
+          if (!(status.taskId in prev)) return prev;
+          const next = { ...prev };
+          delete next[status.taskId];
+          return next;
+        });
+        return;
+      }
+      const { taskId, event, data } = payload;
+      if (event === "permission.asked" || event === "permission.replied") {
+        refreshAgentStatuses();
+        return;
+      }
+      if (
+        event === "session.execution.started" ||
+        event === "session.execution.succeeded" ||
+        event === "session.execution.failed" ||
+        event === "session.execution.interrupted"
+      ) {
+        const outcome =
+          event === "session.execution.started"
+            ? null
+            : event.slice("session.execution.".length);
+        setAgentStatuses((prev) => {
+          const existing = prev[taskId];
+          const sessionId =
+            existing?.sessionId ??
+            (typeof data.sessionID === "string" ? data.sessionID : "");
+          return {
+            ...prev,
+            [taskId]: {
+              taskId,
+              sessionId,
+              outcome,
+              permissions: existing?.permissions ?? [],
+              error: null,
+            },
+          };
+        });
+        setAgentErrors((prev) => {
+          if (!(taskId in prev)) return prev;
+          const next = { ...prev };
+          delete next[taskId];
+          return next;
+        });
+      }
+      // session.text.* and anything else: the card has no display for them.
+    },
+    [integration.enabled, refreshAgentStatuses],
+  );
+
+  useEffect(() => onAgentEvent(handleAgentEvent), [handleAgentEvent]);
+
+  // The card's dispatch button: render the dispatch template (Board owns the
+  // template and the project name) and send it; a second activation while
+  // the request is in flight is ignored.
+  const dispatchTask = useCallback(async (taskId: number, promptText: string) => {
+    if (dispatchInFlight.current.has(taskId)) return;
+    dispatchInFlight.current.add(taskId);
+    try {
+      await api.agentDispatch(taskId, promptText);
+      // The started event and the status push follow; a stale error goes.
+      setAgentErrors((prev) => {
+        if (!(taskId in prev)) return prev;
+        const next = { ...prev };
+        delete next[taskId];
+        return next;
+      });
+    } catch (error) {
+      console.error("agent dispatch rejected", error);
+      setAgentErrors((prev) => ({
+        ...prev,
+        [taskId]: error instanceof Error ? error.message : String(error),
+      }));
+    } finally {
+      dispatchInFlight.current.delete(taskId);
+    }
+  }, []);
+
+  const interruptTask = useCallback(async (taskId: number) => {
+    try {
+      await api.agentInterrupt(taskId);
+    } catch (error) {
+      console.error("agent interrupt rejected", error);
+      setAgentErrors((prev) => ({
+        ...prev,
+        [taskId]: error instanceof Error ? error.message : String(error),
+      }));
+    }
+  }, []);
+
+  // The approval overlay's decision. Applied and stale both resolve as
+  // success — the resync closes the overlay and updates the card; a failed
+  // reply keeps the overlay open for a retry.
+  const replyPermission = useCallback(
+    async (taskId: number, requestId: string, allow: boolean): Promise<boolean> => {
+      try {
+        await api.agentReplyPermission(taskId, requestId, allow);
+        refreshAgentStatuses();
+        return true;
+      } catch (error) {
+        console.error("permission reply rejected", error);
+        return false;
+      }
+    },
+    [refreshAgentStatuses],
+  );
+
+  // The approval target: the first waiting task whose first request the user
+  // has not dismissed, in task-id order — one request presented at a time.
+  const approvalStatus = useMemo(() => {
+    const waiting = Object.values(agentStatuses)
+      .filter((s) => s.permissions.length > 0)
+      .toSorted((a, b) => a.taskId - b.taskId);
+    return waiting.find((s) => !dismissedApprovals.has(s.permissions[0].id)) ?? null;
+  }, [agentStatuses, dismissedApprovals]);
+
+  const dismissApproval = useCallback(() => {
+    if (!approvalStatus) return;
+    const requestId = approvalStatus.permissions[0].id;
+    setDismissedApprovals((prev) => new Set(prev).add(requestId));
+  }, [approvalStatus]);
+
   const refreshWeek = useCallback(() => {
     void api.getWeekView().then(setWeekView);
   }, []);
@@ -193,10 +557,8 @@ export default function App() {
     await api.setSetting(SETTINGS_KEYS.theme, next);
   }
 
-  async function toggleCollapse() {
-    const next = !weekCollapsed;
-    setWeekCollapsed(next);
-    await api.setSetting(SETTINGS_KEYS.weekCollapsed, next ? "1" : "0");
+  function toggleCollapse() {
+    setWeekCollapsed((prev) => !prev);
   }
 
   function changeLanguage(next: Language) {
@@ -206,22 +568,45 @@ export default function App() {
 
   // Single reload path after a database switch: every piece of persisted state
   // comes from the newly active database, and `dataEpoch` refetches the board
-  // even when project ids overlap between the two databases.
+  // even when project ids overlap between the two databases. The week strip's
+  // collapse state is session-only and deliberately stays untouched here: a
+  // switch is not an app start.
   const reloadAll = useCallback(async () => {
-    const [info, list, collapsed, lastActive, week, storedLanguage, storedTheme] =
-      await Promise.all([
-        api.getDatabaseInfo(),
-        api.listProjects(),
-        api.getSetting(SETTINGS_KEYS.weekCollapsed),
-        api.getSetting(SETTINGS_KEYS.lastActiveProject),
-        api.getWeekView(),
-        api.getSetting(SETTINGS_KEYS.language),
-        api.getSetting(SETTINGS_KEYS.theme),
-      ]);
+    const [
+      info,
+      list,
+      lastActive,
+      week,
+      storedLanguage,
+      storedTheme,
+      agentPromptStored,
+      agentDispatchPromptStored,
+      integrationStored,
+    ] = await Promise.all([
+      api.getDatabaseInfo(),
+      api.listProjects(),
+      api.getSetting(SETTINGS_KEYS.lastActiveProject),
+      api.getWeekView(),
+      api.getSetting(SETTINGS_KEYS.language),
+      api.getSetting(SETTINGS_KEYS.theme),
+      api.getSetting(SETTINGS_KEYS.agentPrompt),
+      api.getSetting(SETTINGS_KEYS.agentDispatchPrompt),
+      api.agentIntegrationStatus(),
+    ]);
     setDbInfo(info);
     setProjects(list);
-    setWeekCollapsed(collapsed === "1");
     setWeekView(week);
+    setAgentPrompt(storedAgentPrompt(agentPromptStored));
+    setAgentDispatchPrompt(storedAgentDispatchPrompt(agentDispatchPromptStored));
+    // The integration choice belongs to the database just loaded: the new
+    // one's stored preference replaces the old, and the indicator follows —
+    // on runs the test once like startup does, off clears the stale claim.
+    setIntegration(integrationStored);
+    if (integrationStored.enabled) {
+      runAgentTest();
+    } else {
+      setConnection(null);
+    }
     if (storedLanguage === "en" || storedLanguage === "ru") {
       setLanguage(storedLanguage);
     }
@@ -236,7 +621,33 @@ export default function App() {
     const initial = stored ?? list[0] ?? null;
     setActiveProjectId(initial ? initial.id : null);
     setDataEpoch((epoch) => epoch + 1);
-  }, []);
+    // The agent record belongs to the database just left — task ids could
+    // overlap with the new one — so it clears and re-resolves from the
+    // newly active database, gated by the new database's stored preference.
+    setAgentStatuses({});
+    setAgentErrors({});
+    loadAgentStatuses(integrationStored.enabled);
+  }, [loadAgentStatuses, runAgentTest]);
+
+  // The server connection is a live surface: the backend pushes every
+  // change (`server:state` event) and the initial snapshot is read once.
+  // A reconnect after a failed startup re-runs the full load — the stored
+  // language, theme and prompts never reached the UI the first time. An
+  // ordinary reconnect while the data is up is already covered by the
+  // `mcp:changed` invalidation the revision poll emits.
+  useEffect(() => {
+    void api.serverStatus().then(setServerStatus);
+    return onServerState((status) => {
+      setServerStatus(status);
+      if (status.connected && startupLoadFailed.current) {
+        startupLoadFailed.current = false;
+        void reloadAll().catch((error: unknown) => {
+          console.error("reconnect reload failed", error);
+          startupLoadFailed.current = true;
+        });
+      }
+    });
+  }, [reloadAll]);
 
   async function submitNameDialog(name: string) {
     try {
@@ -254,9 +665,10 @@ export default function App() {
     name: string,
     colorIndex: number,
     iconImage: string | null,
+    workdir: string,
   ): Promise<boolean> {
     try {
-      const updated = await api.updateProject(id, name, colorIndex, iconImage);
+      const updated = await api.updateProject(id, name, colorIndex, iconImage, workdir);
       setProjects((prev) => prev.map((p) => (p.id === updated.id ? updated : p)));
       return true;
     } catch (error) {
@@ -277,13 +689,29 @@ export default function App() {
     refreshWeek();
   }
 
-  async function createTask(title: string, description: string): Promise<boolean> {
+  // A created card is scrolled fully into view once the board commit renders
+  // it; `block: "nearest"` is a no-op when the card is already visible.
+  useEffect(() => {
+    if (scrollToTaskId === null) return;
+    const el = document.getElementById(`task-card-${scrollToTaskId}`);
+    if (!el) return;
+    el.scrollIntoView({ block: "nearest" });
+    setScrollToTaskId(null);
+  }, [scrollToTaskId, board]);
+
+  async function createTask(
+    title: string,
+    description: string,
+    status: string,
+  ): Promise<boolean> {
     if (activeProjectId === null) return false;
     try {
-      // New work always enters through Backlog.
-      await api.addTask(activeProjectId, "backlog", title, description);
+      // New work enters through the column the "+" or the context menu named.
+      const created = await api.addTask(activeProjectId, status, title, description);
       refreshBoard();
       refreshWeek();
+      // The effect above waits for the board commit that renders the new card.
+      setScrollToTaskId(created.id);
       return true;
     } catch (error) {
       console.error("task creation rejected", error);
@@ -291,7 +719,7 @@ export default function App() {
     }
   }
 
-  async function moveTask(taskId: number, targetStatus: TaskStatus, targetIndex: number) {
+  async function moveTask(taskId: number, targetStatus: string, targetIndex: number) {
     // Optimistic reorder: the DragOverlay's drop animation needs the card to be
     // in its new slot in the same frame the drop happens, so the local board is
     // updated synchronously first and the API call lands in the background.
@@ -323,7 +751,7 @@ export default function App() {
   async function saveDetail(title: string, description: string): Promise<boolean> {
     if (!detail) return false;
     if (detail.mode === "create") {
-      const ok = await createTask(title, description);
+      const ok = await createTask(title, description, detail.targetStatus);
       if (ok) setDetail(null);
       return ok;
     }
@@ -351,6 +779,18 @@ export default function App() {
   // deleted; a stale id simply renders nothing.
   const settingsProject = projects.find((p) => p.id === settingsProjectId) ?? null;
 
+  // The approval dialog names the task when the visible board holds it; a
+  // task of another project still gets its decision without a title.
+  const approvalTaskTitle = useMemo(() => {
+    if (!approvalStatus || !board) return null;
+    const task = allTasks(board).find((x) => x.id === approvalStatus.taskId);
+    return task ? task.title : null;
+  }, [approvalStatus, board]);
+
+  // The active project's name feeds the [project_name] placeholder of the
+  // agent command; the board always shows the active project's tasks.
+  const activeProjectName = projects.find((p) => p.id === activeProjectId)?.name ?? "";
+
   // Neutral shell: no localized text can flash before the stored language and
   // first data resolve.
   if (!ready) {
@@ -372,18 +812,35 @@ export default function App() {
       />
 
       <main className="flex min-w-0 flex-1 flex-col">
+        {serverStatus && !serverStatus.connected && (
+          <ServerUnavailable status={serverStatus} />
+        )}
         {view === "settings" ? (
           <SettingsScreen
             language={language}
             onLanguageChange={changeLanguage}
             databasePath={dbInfo?.path ?? ""}
-            onDatabaseLoaded={() => void reloadAll()}
+            serverStatus={serverStatus}
+            clampEnabled={clampEnabled}
+            clampLines={clampLines}
+            onClampChange={changeClamp}
+            agentPrompt={agentPrompt}
+            onAgentPromptChange={changeAgentPrompt}
+            agentDispatchPrompt={agentDispatchPrompt}
+            onAgentDispatchPromptChange={changeAgentDispatchPrompt}
+            integration={integration}
+            connection={connection}
+            testing={testing}
+            onIntegrationToggle={changeIntegrationEnabled}
+            onProviderChange={changeProvider}
+            onTestConnection={runAgentTest}
           />
         ) : (
           <>
             {weekView && (
               <WeekStrip
                 view={weekView}
+                projects={projects}
                 collapsed={weekCollapsed}
                 onToggleCollapse={toggleCollapse}
                 onOpenTask={openTaskFromStrip}
@@ -392,9 +849,26 @@ export default function App() {
             {board ? (
               <Board
                 board={board}
-                onAddTask={() => setDetail({ mode: "create" })}
+                projectName={activeProjectName}
+                agentPrompt={agentPrompt}
+                agentDispatchPrompt={agentDispatchPrompt}
+                agentIntegrationEnabled={integration.enabled}
+                agentStatuses={agentStatuses}
+                agentErrors={agentErrors}
+                onAddTask={(status) => setDetail({ mode: "create", targetStatus: status })}
                 onOpenTask={openTaskFromBoard}
                 onMove={moveTask}
+                onMenuDelete={(taskId) => {
+                  // The card menu deletes immediately (no confirmation, by
+                  // design); the detail dialog keeps its confirmed path.
+                  void api.deleteTask(taskId);
+                  refreshBoard();
+                  refreshWeek();
+                }}
+                onAgentDispatch={dispatchTask}
+                onAgentInterrupt={interruptTask}
+                clampEnabled={clampEnabled}
+                clampLines={clampLines}
               />
             ) : (
               <EmptyState />
@@ -411,8 +885,8 @@ export default function App() {
           key={settingsProject.id}
           project={settingsProject}
           onClose={() => setSettingsProjectId(null)}
-          onSave={(name, colorIndex, iconImage) =>
-            saveProject(settingsProject.id, name, colorIndex, iconImage)
+          onSave={(name, colorIndex, iconImage, workdir) =>
+            saveProject(settingsProject.id, name, colorIndex, iconImage, workdir)
           }
           onDelete={() => {
             void deleteProject(settingsProject.id);
@@ -427,6 +901,21 @@ export default function App() {
           onClose={() => setDetail(null)}
           onSave={saveDetail}
           onDelete={deleteDetailTask}
+        />
+      )}
+      {/* Off omits the approval control: no session is tracked, so no request
+          can be presented. */}
+      {integration.enabled && approvalStatus && (
+        <AgentApprovalDialog
+          // One request at a time: the key remounts the dialog when the
+          // target moves to the next request, resetting its focus.
+          key={approvalStatus.permissions[0].id}
+          status={approvalStatus}
+          taskTitle={approvalTaskTitle}
+          onReply={(allow) =>
+            replyPermission(approvalStatus.taskId, approvalStatus.permissions[0].id, allow)
+          }
+          onClose={dismissApproval}
         />
       )}
     </div>
@@ -447,6 +936,64 @@ function EmptyState() {
         <h2 className="text-lg font-semibold">{t("empty.title")}</h2>
         <p className="mt-1 text-sm text-muted">{t("empty.hint")}</p>
       </div>
+    </div>
+  );
+}
+
+// The server-unavailable state (design D7): shown from any view whenever
+// the liveness probe is down. Portable mode reports the probe's reason and
+// the client keeps recovering on its own; the installed-service case adds
+// the SCM start action instead of ever starting a portable server.
+function ServerUnavailable({ status }: { status: ServerStatusDto }) {
+  const t = useT();
+  const [starting, setStarting] = useState(false);
+  const [startError, setStartError] = useState<string | null>(null);
+
+  function startService() {
+    if (starting) return;
+    setStarting(true);
+    setStartError(null);
+    void api
+      .startService()
+      .catch((error: unknown) => {
+        // A declined elevation prompt or a failed launch travels back; the
+        // button frees up for another attempt.
+        setStartError(error instanceof Error ? error.message : String(error));
+      })
+      .finally(() => setStarting(false));
+  }
+
+  return (
+    <div
+      role="status"
+      className="flex items-center gap-3 border-b border-line bg-warning/15 px-4 py-2 text-sm"
+    >
+      <div className="min-w-0 flex-1">
+        <p className="font-medium">{t("server.unavailable")}</p>
+        {status.mode === "service" && (
+          <p className="text-muted">{t("server.unavailable.service")}</p>
+        )}
+        {status.reason && (
+          <p className="truncate text-muted" title={status.reason}>
+            {status.reason}
+          </p>
+        )}
+        {startError && (
+          <p className="truncate text-danger" title={startError}>
+            {startError}
+          </p>
+        )}
+      </div>
+      {status.mode === "service" && (
+        <button
+          type="button"
+          onClick={startService}
+          disabled={starting}
+          className="shrink-0 rounded-lg bg-accent px-3 py-1.5 font-medium text-on-accent disabled:opacity-60"
+        >
+          {starting ? t("server.startService.pending") : t("server.startService")}
+        </button>
+      )}
     </div>
   );
 }

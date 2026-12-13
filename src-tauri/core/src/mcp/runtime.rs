@@ -1,6 +1,11 @@
 //! Listener lifecycle: synchronous bind, thread-per-connection serving,
 //! wake-up stop.
 //!
+//! The standalone server does not use this runtime: its routed listener must
+//! check the bearer token before the MCP parser runs, so it owns its accept
+//! loop. This module stays the embedded client's listener until the thin
+//! client stops embedding one.
+//!
 //! The runtime owns at most one [`ServerHandle`]. `start` binds in the
 //! calling thread, so a busy or invalid port is reported to the caller
 //! immediately instead of failing silently on a worker thread; `stop` sets a
@@ -19,7 +24,7 @@ use crate::mcp::{ServerConfig, ToolHandler};
 /// A bound listener, the thread accepting on it, and the connection threads
 /// it has handed out. The registry is what keeps `stop` deterministic: a
 /// slow client cannot outlive the stop that interrupts it.
-pub(crate) struct ServerHandle {
+pub struct ServerHandle {
     addr: SocketAddr,
     stop: Arc<AtomicBool>,
     thread: Option<JoinHandle<()>>,
@@ -58,7 +63,7 @@ impl ServerHandle {
 /// the accept thread never touches it, so `stop()` can join without a
 /// deadlock. Managed state: `Send + Sync + 'static`.
 #[derive(Default)]
-pub(crate) struct McpRuntime {
+pub struct McpRuntime {
     inner: Mutex<Option<ServerHandle>>,
 }
 
@@ -195,15 +200,15 @@ mod tests {
     struct Echo;
 
     impl ToolHandler for Echo {
-        fn list_tools(&self, _ctx: &RequestContext) -> Vec<ToolDefinition> {
-            vec![ToolDefinition {
+        fn list_tools(&self, _ctx: &RequestContext) -> Result<Vec<ToolDefinition>, ToolFailure> {
+            Ok(vec![ToolDefinition {
                 name: "echo".to_string(),
                 description: "Echoes its arguments".to_string(),
                 input_schema: json!({ "type": "object" }),
                 title: None,
                 output_schema: None,
                 annotations: None,
-            }]
+            }])
         }
 
         fn call_tool(
@@ -235,17 +240,17 @@ mod tests {
     }
 
     impl ToolHandler for SlowCounting {
-        fn list_tools(&self, _ctx: &RequestContext) -> Vec<ToolDefinition> {
+        fn list_tools(&self, _ctx: &RequestContext) -> Result<Vec<ToolDefinition>, ToolFailure> {
             std::thread::sleep(std::time::Duration::from_millis(200));
             self.calls.fetch_add(1, Ordering::Release);
-            vec![ToolDefinition {
+            Ok(vec![ToolDefinition {
                 name: "echo".to_string(),
                 description: "Echoes its arguments".to_string(),
                 input_schema: json!({ "type": "object" }),
                 title: None,
                 output_schema: None,
                 annotations: None,
-            }]
+            }])
         }
 
         fn call_tool(
@@ -321,9 +326,12 @@ mod tests {
     fn two_connections_are_served_at_the_same_time() {
         let runtime = McpRuntime::new();
         let addr = runtime
-            .start(&config(0), Arc::new(SlowCounting {
-                calls: Arc::new(AtomicUsize::new(0)),
-            }))
+            .start(
+                &config(0),
+                Arc::new(SlowCounting {
+                    calls: Arc::new(AtomicUsize::new(0)),
+                }),
+            )
             .expect("ephemeral bind must succeed");
         let started = std::time::Instant::now();
         let first = std::thread::spawn(move || round_trip(addr, &tools_list_request()));
@@ -348,7 +356,9 @@ mod tests {
         let addr = runtime
             .start(
                 &config(0),
-                Arc::new(SlowCounting { calls: Arc::clone(&calls) }),
+                Arc::new(SlowCounting {
+                    calls: Arc::clone(&calls),
+                }),
             )
             .expect("ephemeral bind must succeed");
         let client = std::thread::spawn(move || round_trip(addr, &tools_list_request()));
@@ -365,15 +375,17 @@ mod tests {
 
     #[test]
     fn a_busy_port_is_reported_to_the_caller_immediately() {
-        let blocker =
-            TcpListener::bind(SocketAddrV4::new(Ipv4Addr::LOCALHOST, 0)).unwrap();
+        let blocker = TcpListener::bind(SocketAddrV4::new(Ipv4Addr::LOCALHOST, 0)).unwrap();
         let port = blocker.local_addr().unwrap().port();
 
         let runtime = McpRuntime::new();
         let error = runtime
             .start(&config(port), Arc::new(Echo))
             .expect_err("a taken port must fail the synchronous bind");
-        assert!(error.contains("could not bind"), "unexpected error: {error}");
+        assert!(
+            error.contains("could not bind"),
+            "unexpected error: {error}"
+        );
         assert!(!runtime.is_running());
     }
 

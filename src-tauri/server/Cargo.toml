@@ -1,0 +1,21 @@
+[package]
+name = "justplan-server"
+version.workspace = true
+edition.workspace = true
+description = "The standalone JustPlan server process"
+
+[dependencies]
+justplan-core = { path = "../core" }
+justplan-protocol = { path = "../protocol" }
+rusqlite = { version = "0.43", features = ["bundled"] }
+serde = "1"
+serde_json = "1"
+
+[target.'cfg(windows)'.dependencies]
+# The raw Win32 service API the service lifecycle is built on — the same
+# declarations the client's mode detection uses.
+justplan-scm = { path = "../scm" }
+
+[dev-dependencies]
+# `db::temp_dir` is a test helper behind a feature.
+justplan-core = { path = "../core", features = ["test-util"] }

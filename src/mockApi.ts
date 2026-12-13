@@ -1,18 +1,29 @@
 // Browser stand-in for the Rust command layer (test harness only; never active
 // under Tauri - see api.ts). Mirrors src-tauri/src/{projects,tasks,week}.rs
 // rules: name/title/description validation, chip_label, append-at-end,
-// move-with-renumbering, and the week view that attaches every `todo` task to
-// today. State persists in localStorage["tp.mock.v1"] so a reload restores the
-// same projects, tasks, column order and settings; `?mockreset` on the URL or
-// window.__tpMock.reset() drops it back to the fresh-install empty state.
+// move-with-renumbering, the status rows seeded like the V3 migration and the
+// week view that attaches every `todo` task to today. State persists in
+// localStorage["tp.mock.v1"] so a reload restores the same projects, tasks,
+// status rows, column order and settings; `?mockreset` on the URL or
+// window.__tpMock.reset() drops it back to the fresh-install empty state, and
+// window.__tpMock.addStatus()/removeStatus() insert and remove status rows.
+// The module also carries a fake OpenCode service (see the agent section):
+// the dispatch command mirrors, the session lifecycle, the event fan-out and
+// the scripted transitions window.__tpMock.agent drives.
 
 import type {
+  AgentConnectionDto,
+  AgentEventPayload,
+  AgentIntegrationDto,
+  AgentStatusDto,
   BoardDto,
   DatabaseInfoDto,
+  McpChangedEvent,
   McpStatusDto,
   ProjectDto,
+  ServerStatusDto,
+  StatusDto,
   TaskDto,
-  TaskStatus,
   WeekViewDto,
 } from "./types";
 import { chipLabel, graphemeCount } from "./utils";
@@ -27,6 +38,7 @@ interface ProjectRow {
   name: string;
   colorIndex: number;
   iconImage: string | null;
+  workdir: string | null;
 }
 
 interface TaskRow {
@@ -34,15 +46,93 @@ interface TaskRow {
   projectId: number;
   title: string;
   description: string | null;
-  status: TaskStatus;
+  status: string;
   position: number;
 }
 
-const STATUSES: TaskStatus[] = ["backlog", "todo", "in_progress", "done"];
+// The status rows seeded like the V3 migration: the four starter columns and
+// their language-catalog entries. The harness never defines a set of its own;
+// window.__tpMock.addStatus()/removeStatus() edit these rows.
+function seedStatuses(): StatusDto[] {
+  return [
+    { key: "backlog", position: 0, labelKey: "column.backlog" },
+    { key: "todo", position: 1, labelKey: "column.todo" },
+    { key: "in_progress", position: 2, labelKey: "column.inProgress" },
+    { key: "done", position: 3, labelKey: "column.done" },
+  ];
+}
+
+// ---- the fake OpenCode service ----
+// Mirrors the backend's agent_dispatch rules against in-memory state instead
+// of a real service: the registration presence, the session lifecycle bound
+// to its directory, the prompt echo and the event fan-out. The scripted part
+// (permissions, outcomes, the agent's MCP write-back) is driven through
+// window.__tpMock.agent, so every card transition is deterministic.
+
+interface AgentPermissionReq {
+  id: string;
+  action: string;
+  resources: string[];
+  message: string | null;
+}
+
+interface AgentSessionRow {
+  id: string;
+  directory: string;
+  // The terminal result once the run reached one; null while it has not.
+  outcome: string | null;
+  running: boolean;
+  permissions: AgentPermissionReq[];
+}
+
+// The agent_runs mirror: the task-to-session mapping with the directory the
+// session was created in.
+interface AgentRunRow {
+  taskId: number;
+  sessionId: string;
+  directory: string;
+}
+
+interface AgentPromptEcho {
+  sessionId: string;
+  text: string;
+  messageId: string;
+}
+
+interface AgentServiceState {
+  // The registration file's presence: false mirrors "OpenCode is not
+  // running", which the backend reports instead of a service failure.
+  serviceRunning: boolean;
+  // The scripted connection-test failure code: when set, the test reports
+  // it instead of probing the service, so the harness drives every
+  // indicator state. Scoped to the connection test only.
+  serviceFailure: string | null;
+  sessions: AgentSessionRow[];
+  runs: AgentRunRow[];
+  prompts: AgentPromptEcho[];
+  nextSessionId: number;
+  nextRequestId: number;
+  nextMessageId: number;
+}
+
+function seedAgentService(): AgentServiceState {
+  return {
+    serviceRunning: true,
+    serviceFailure: null,
+    sessions: [],
+    runs: [],
+    prompts: [],
+    nextSessionId: 1,
+    nextRequestId: 1,
+    nextMessageId: 1,
+  };
+}
 
 interface MockState {
   projects: ProjectRow[];
   tasks: TaskRow[];
+  statuses: StatusDto[];
+  agent: AgentServiceState;
   nextProjectId: number;
   nextTaskId: number;
   colorCursor: number;
@@ -50,7 +140,18 @@ interface MockState {
 }
 
 function emptyState(): MockState {
-  return { projects: [], tasks: [], nextProjectId: 1, nextTaskId: 1, colorCursor: 0, settings: {} };
+  return {
+    projects: [],
+    tasks: [],
+    statuses: seedStatuses(),
+    agent: seedAgentService(),
+    nextProjectId: 1,
+    nextTaskId: 1,
+    colorCursor: 0,
+    // Clamp preferences mirror the backend defaults (enabled, 4 lines); the
+    // generic get/set_setting pair serves them like any other key.
+    settings: { "board.clamp.enabled": "1", "board.clamp.lines": "4" },
+  };
 }
 
 // Hydrate once from storage; `?mockreset` discards the stored entry first.
@@ -62,7 +163,21 @@ function hydrate(): MockState {
   const raw = localStorage.getItem(STORAGE_KEY);
   if (raw !== null) {
     try {
-      return JSON.parse(raw) as MockState;
+      const parsed = JSON.parse(raw) as MockState;
+      // Harness state written before the status rows existed: seed them like
+      // the migration does instead of breaking the board.
+      if (!Array.isArray(parsed.statuses)) parsed.statuses = seedStatuses();
+      // Harness state written before the fake service existed: seed it like
+      // the migration does, so a reload never breaks the agent commands.
+      if (!parsed.agent || !Array.isArray(parsed.agent.sessions)) {
+        parsed.agent = seedAgentService();
+      }
+      // Harness state written before the scripted failure existed: default
+      // it to no scripting, like a fresh install.
+      if (parsed.agent.serviceFailure === undefined) {
+        parsed.agent.serviceFailure = null;
+      }
+      return parsed;
     } catch {
       // A corrupt entry is treated like no stored state.
     }
@@ -81,14 +196,110 @@ function persist(): void {
 function reset(): void {
   localStorage.removeItem(STORAGE_KEY);
   state = emptyState();
+  serviceActionLog = [];
 }
 
 declare global {
   interface Window {
-    __tpMock?: { reset(): void };
+    __tpMock?: {
+      reset(): void;
+      addStatus(key: string, labelKey?: string): StatusDto;
+      removeStatus(key: string): void;
+      // Simulates the server outage so the server-unavailable state can be
+      // exercised; the event goes out like the backend's `server:state`.
+      setServerAvailable(available: boolean): void;
+      // Scripts the deployment mode (the Server group's mode text and its
+      // mode action) and the server-reported version (the update-required
+      // state against the client mirror); both emit like `server:state`.
+      setServerMode(mode: "portable" | "service"): void;
+      setServerVersion(version: string | null): void;
+      // The recorded service actions (install/uninstall/update) — the
+      // confirmation-flow assertions; cleared by reset().
+      serviceActions(): string[];
+      agent: {
+        // The registration presence: false makes the agent commands report
+        // "OpenCode is not running", like the backend without a registration.
+        setServiceRunning(running: boolean): void;
+        // Scripts the connection-test failure: the next test reports the
+        // code instead of probing the service; null restores the real
+        // presence-based outcome. Scoped to the connection test only.
+        setServiceFailure(code: string | null): void;
+        // Raises a permission request on the mapped session mid-run.
+        raisePermission(
+          taskId: number,
+          request: { action: string; resources: string[]; message?: string | null },
+        ): AgentPermissionReq;
+        // Ends the run with the scripted terminal outcome.
+        finishRun(taskId: number, outcome: "succeeded" | "failed"): void;
+        // Removes the session from the service; the mapping stays, so the
+        // next resolve reports the gone session as the row's error.
+        dropSession(taskId: number): void;
+        // The agent's MCP write-back: a scripted move through the mirrored
+        // status rows, with the same invalidation a real mutation triggers.
+        moveTaskAsAgent(taskId: number, status: string): TaskDto;
+        // A snapshot of the fake service for assertions.
+        state(): AgentServiceState;
+      };
+    };
   }
 }
-window.__tpMock = { reset };
+window.__tpMock = {
+  reset,
+  addStatus,
+  removeStatus,
+  setServerAvailable,
+  setServerMode,
+  setServerVersion,
+  serviceActions,
+  agent: {
+    setServiceRunning,
+    setServiceFailure,
+    raisePermission,
+    finishRun,
+    dropSession,
+    moveTaskAsAgent,
+    state: agentStateSnapshot,
+  },
+};
+
+// The event channels the real backend emits: `agent-event` (stream frames of
+// mapped sessions and resolved status pushes) and `mcp:changed`
+// (agent-driven mutations). The browser harness subscribes through the same
+// wrappers api.ts uses, so a scripted transition invalidates the UI exactly
+// like the real pipeline does.
+// Listeners are stored as unique wrapper objects, not bare handlers: React
+// StrictMode mounts, unmounts and remounts with the same stable callback,
+// and a Set keyed by the handler would deduplicate the second subscription
+// onto the first one's entry — then the first mount's late cleanup (the
+// subscribe promise resolves after the effect cycle) would delete the entry
+// the surviving subscription still needs. A per-call entry keeps each
+// subscription independent.
+const agentListeners = new Set<{ handler: (payload: AgentEventPayload) => void }>();
+const mcpListeners = new Set<{ handler: (event: McpChangedEvent) => void }>();
+
+export function onAgentEvent(handler: (payload: AgentEventPayload) => void): () => void {
+  const entry = { handler };
+  agentListeners.add(entry);
+  return () => {
+    agentListeners.delete(entry);
+  };
+}
+
+export function onMcpChanged(handler: (event: McpChangedEvent) => void): () => void {
+  const entry = { handler };
+  mcpListeners.add(entry);
+  return () => {
+    mcpListeners.delete(entry);
+  };
+}
+
+function emitAgentEvent(payload: AgentEventPayload): void {
+  for (const entry of [...agentListeners]) entry.handler(payload);
+}
+
+function emitMcpChanged(event: McpChangedEvent): void {
+  for (const entry of [...mcpListeners]) entry.handler(event);
+}
 
 // Port of projects.rs::validate_name.
 function validateName(raw: string): string {
@@ -134,10 +345,49 @@ function validateDescription(description: string): string {
   return trimmed;
 }
 
-function validateStatus(status: TaskStatus): void {
-  if (!STATUSES.includes(status)) {
+function validateStatus(status: string): void {
+  if (!state.statuses.some((s) => s.key === status)) {
     throw new Error(`unknown status ${JSON.stringify(status)}`);
   }
+}
+
+// Mirrors tasks.rs::list_statuses: position, then key.
+function orderedStatuses(): StatusDto[] {
+  return [...state.statuses].toSorted(
+    (a, b) => a.position - b.position || (a.key < b.key ? -1 : a.key > b.key ? 1 : 0),
+  );
+}
+
+// Harness hooks for the status rows (see the module header): the browser
+// scenarios insert an extra status and remove it again, which no screen does.
+// A row tasks still reference stays, mirroring the foreign key.
+export function addStatus(key: string, labelKey?: string): StatusDto {
+  const trimmed = key.trim();
+  if (trimmed === "") {
+    throw new Error("status key must not be empty");
+  }
+  if (state.statuses.some((s) => s.key === trimmed)) {
+    throw new Error(`status ${JSON.stringify(trimmed)} already exists`);
+  }
+  const status: StatusDto = {
+    key: trimmed,
+    position: state.statuses.reduce((max, s) => Math.max(max, s.position), -1) + 1,
+    labelKey: labelKey ?? `column.${trimmed}`,
+  };
+  state.statuses.push(status);
+  persist();
+  return { ...status };
+}
+
+export function removeStatus(key: string): void {
+  if (!state.statuses.some((s) => s.key === key)) {
+    throw new Error(`status ${JSON.stringify(key)} not found`);
+  }
+  if (state.tasks.some((t) => t.status === key)) {
+    throw new Error("FOREIGN KEY constraint failed");
+  }
+  state.statuses = state.statuses.filter((s) => s.key !== key);
+  persist();
 }
 
 function projectRow(p: ProjectRow): ProjectDto {
@@ -147,6 +397,7 @@ function projectRow(p: ProjectRow): ProjectDto {
     label: chipLabel(p.name),
     colorIndex: p.colorIndex,
     iconImage: p.iconImage ?? null,
+    workdir: p.workdir ?? null,
   };
 }
 
@@ -154,7 +405,7 @@ function taskRowCopy(t: TaskRow): TaskDto {
   return structuredClone(t);
 }
 
-function orderedColumn(projectId: number, status: TaskStatus): TaskRow[] {
+function orderedColumn(projectId: number, status: string): TaskRow[] {
   return state.tasks
     .filter((t) => t.projectId === projectId && t.status === status)
     .toSorted((a, b) => a.position - b.position || a.id - b.id);
@@ -175,7 +426,7 @@ export function addProject(name: string): ProjectDto {
   // Divergence from the backend's random palette pick: the harness assigns
   // colors round-robin from the persisted cursor so screenshots stay
   // reproducible across reloads.
-  const project = { id: state.nextProjectId++, name: trimmed, colorIndex: state.colorCursor++ % PALETTE_LEN, iconImage: null };
+  const project = { id: state.nextProjectId++, name: trimmed, colorIndex: state.colorCursor++ % PALETTE_LEN, iconImage: null, workdir: null };
   state.projects.push(project);
   persist();
   return projectRow(project);
@@ -186,6 +437,7 @@ export function updateProject(
   name: string,
   colorIndex: number,
   iconImage: string | null,
+  workdir: string | null,
 ): ProjectDto {
   const trimmed = validateName(name);
   if (!Number.isInteger(colorIndex) || colorIndex < 0 || colorIndex >= PALETTE_LEN) {
@@ -197,14 +449,22 @@ export function updateProject(
   project.name = trimmed;
   project.colorIndex = colorIndex;
   project.iconImage = iconImage;
+  // Port of the backend's rule: null clears, a blank string clears, anything
+  // else stores trimmed. The path itself is validated at dispatch, not here.
+  const dir = workdir?.trim() ?? "";
+  project.workdir = dir === "" ? null : dir;
   persist();
   return projectRow(project);
 }
 
 export function deleteProject(id: number): void {
-  // Mirrors the FK ON DELETE CASCADE: tasks of the project go with it.
+  const taskIds = state.tasks.filter((t) => t.projectId === id).map((t) => t.id);
+  // Mirrors the FK ON DELETE CASCADE: tasks of the project go with it, and
+  // with them their agent mappings. The sessions stay in the service, like
+  // the real OpenCode history.
   state.projects = state.projects.filter((p) => p.id !== id);
   state.tasks = state.tasks.filter((t) => t.projectId !== id);
+  state.agent.runs = state.agent.runs.filter((r) => !taskIds.includes(r.taskId));
   persist();
 }
 
@@ -216,7 +476,7 @@ export function readProjectImage(_path: string): string {
 
 export function addTask(
   projectId: number,
-  status: TaskStatus,
+  status: string,
   title: string,
   description: string,
 ): TaskDto {
@@ -251,22 +511,25 @@ export function updateTask(id: number, title: string, description: string): Task
 
 export function deleteTask(id: number): void {
   state.tasks = state.tasks.filter((t) => t.id !== id);
+  // The mapping cascades with the task; the session stays in the service.
+  state.agent.runs = state.agent.runs.filter((r) => r.taskId !== id);
   persist();
 }
 
 export function getBoard(projectId: number): BoardDto {
   return {
-    backlog: orderedColumn(projectId, "backlog").map(taskRowCopy),
-    todo: orderedColumn(projectId, "todo").map(taskRowCopy),
-    inProgress: orderedColumn(projectId, "in_progress").map(taskRowCopy),
-    done: orderedColumn(projectId, "done").map(taskRowCopy),
+    columns: orderedStatuses().map((status) => ({
+      status: status.key,
+      labelKey: status.labelKey,
+      tasks: orderedColumn(projectId, status.key).map(taskRowCopy),
+    })),
   };
 }
 
 // Port of tasks.rs::move_task: drop the task from its source column (when the
 // status changes), then re-insert into the target column at the clamped index
 // excluding itself, renumbering the affected columns 0..n.
-export function moveTask(taskId: number, targetStatus: TaskStatus, targetIndex: number): TaskDto {
+export function moveTask(taskId: number, targetStatus: string, targetIndex: number): TaskDto {
   validateStatus(targetStatus);
   const task = state.tasks.find((t) => t.id === taskId);
   if (!task) throw new Error(`task ${taskId} not found`);
@@ -341,64 +604,420 @@ export function getDatabaseInfo(): DatabaseInfoDto {
   return { directory: parentDirectory(path), path };
 }
 
-// Any non-empty path without the word "invalid" validates, so the disabled
-// Load path stays testable in the harness.
-export function validateDatabase(path: string): boolean {
-  const trimmed = path.trim();
-  return trimmed !== "" && !trimmed.toLowerCase().includes("invalid");
-}
-
-export function loadDatabase(path: string): DatabaseInfoDto {
-  const trimmed = path.trim();
-  if (!validateDatabase(trimmed)) {
-    throw new Error("not a valid JustPlan database file");
-  }
-  state.settings[DB_PATH_KEY] = trimmed;
-  persist();
-  return getDatabaseInfo();
-}
-
-export function pickDatabaseFile(): string | null {
-  const next = window.prompt(
-    'Simulated database file (include "invalid" to test a rejected path)',
-    getDatabaseInfo().path,
-  );
+export function pickDirectory(): string | null {
+  const next = window.prompt("Simulated working directory");
   const trimmed = next?.trim() ?? "";
   return trimmed === "" ? null : trimmed;
 }
 
-// MCP lifecycle mirror (ports.rs settings rules): there is no real listener in
-// the browser harness, so `running` simply tracks the stored preference. The
-// port range and the defaults match the backend commands.
-const MCP_ENABLED_KEY = "mcp.enabled";
-const MCP_PORT_KEY = "mcp.port";
+// MCP status mirror (composed client-side since the server took over the
+// endpoint): the harness has one fixed port, `running` tracks the scripted
+// server availability, and the error mirrors the outage reason — the same
+// shape the backend composes from the config and the liveness probe.
 const DEFAULT_MCP_PORT = 47821;
-const MIN_MCP_PORT = 1024;
-const MAX_MCP_PORT = 65535;
 
 export function mcpStatus(): McpStatusDto {
-  const enabled = state.settings[MCP_ENABLED_KEY] === "1";
-  const port = Number(state.settings[MCP_PORT_KEY] ?? DEFAULT_MCP_PORT);
   return {
-    enabled,
-    port,
-    running: enabled,
-    endpoint: `http://127.0.0.1:${port}/mcp`,
+    port: DEFAULT_MCP_PORT,
+    running: serverStatusState.connected,
+    endpoint: `http://127.0.0.1:${DEFAULT_MCP_PORT}/mcp`,
+    error: serverStatusState.connected ? null : serverStatusState.reason,
+  };
+}
+
+// Server connection mirror: the harness's server is "connected" by default,
+// and window.__tpMock scripts the states the settings Server group renders:
+// setServerAvailable(false) for the outage, setServerMode("service") for the
+// service deployment and setServerVersion(...) for the version mismatch that
+// triggers the update-required state. The event goes out through the same
+// wrapper api.ts uses.
+const serverListeners = new Set<{ handler: (status: ServerStatusDto) => void }>();
+const serverStatusState: ServerStatusDto = {
+  mode: "portable",
+  connected: true,
+  version: "mock",
+  reason: null,
+};
+
+// The client-version mirror: the harness has one fixed version, equal to the
+// mock server's by default so the update-required state stays off until
+// setServerVersion scripts a mismatch.
+export function clientVersion(): string {
+  return "mock";
+}
+
+function emitServerState(): void {
+  const snapshot = serverStatus();
+  for (const entry of [...serverListeners]) entry.handler(snapshot);
+}
+
+export function serverStatus(): ServerStatusDto {
+  return { ...serverStatusState };
+}
+
+export function onServerState(handler: (status: ServerStatusDto) => void): () => void {
+  const entry = { handler };
+  serverListeners.add(entry);
+  return () => {
+    serverListeners.delete(entry);
+  };
+}
+
+export function setServerAvailable(available: boolean): void {
+  serverStatusState.connected = available;
+  serverStatusState.reason = available ? null : "simulated outage (browser harness)";
+  emitServerState();
+}
+
+export function setServerMode(mode: "portable" | "service"): void {
+  serverStatusState.mode = mode;
+  emitServerState();
+}
+
+export function setServerVersion(version: string | null): void {
+  serverStatusState.version = version;
+  emitServerState();
+}
+
+export function startService(): void {
+  // The browser harness has no service manager; the action is inert here
+  // and the real SCM answer travels back from the backend under Tauri.
+}
+
+// The Server group's service actions: the harness has no service manager
+// and no installer, so a confirmed action is recorded instead of performed
+// — the confirmation gate is what the UI test asserts. The real elevated
+// flows come with the installer (6.2–6.4) and the upgrade tasks (7.1–7.2).
+let serviceActionLog: string[] = [];
+
+export function installService(): void {
+  serviceActionLog.push("install");
+}
+
+export function uninstallService(returnData: boolean): void {
+  serviceActionLog.push(returnData ? "uninstall:return-data" : "uninstall:keep-data");
+}
+
+export function updateServer(): void {
+  serviceActionLog.push("update");
+}
+
+export function serviceActions(): string[] {
+  return [...serviceActionLog];
+}
+
+// Agent integration settings mirror (ports the backend's settings rules):
+// the enabled flag defaults to off, the provider to OpenCode; the choice
+// lives in the same settings map, so it persists with the rest and belongs
+// to the mock's single database.
+const INTEGRATION_ENABLED_KEY = "agent_integration_enabled";
+const PROVIDER_KEY = "agent_provider";
+const DEFAULT_PROVIDER = "opencode";
+
+export function agentIntegrationStatus(): AgentIntegrationDto {
+  return {
+    enabled: state.settings[INTEGRATION_ENABLED_KEY] === "1",
+    provider: state.settings[PROVIDER_KEY] || DEFAULT_PROVIDER,
+  };
+}
+
+export function agentSetIntegrationEnabled(enabled: boolean): AgentIntegrationDto {
+  state.settings[INTEGRATION_ENABLED_KEY] = enabled ? "1" : "0";
+  persist();
+  return agentIntegrationStatus();
+}
+
+export function agentSetProvider(provider: string): AgentIntegrationDto {
+  // Mirror of the backend's set_provider validation: only the implemented
+  // providers store; an unimplemented value is refused with the same message
+  // and the stored selection remains.
+  if (provider !== DEFAULT_PROVIDER) {
+    throw new Error(`the agent provider ${provider} is not implemented`);
+  }
+  state.settings[PROVIDER_KEY] = provider;
+  persist();
+  return agentIntegrationStatus();
+}
+
+// Port of the connection test against the fake service: a scripted failure
+// code takes precedence, then the registration presence decides — down
+// mirrors "not running", up reports the version the fake service publishes.
+// The small delay mirrors the real command's IPC+HTTP round trip, so the
+// busy state is observable in the harness.
+export async function agentTestConnection(): Promise<AgentConnectionDto> {
+  await new Promise((resolve) => setTimeout(resolve, 40));
+  const failure = state.agent.serviceFailure;
+  if (failure !== null) {
+    return { ok: false, version: null, reason: failure };
+  }
+  if (!state.agent.serviceRunning) {
+    return { ok: false, version: null, reason: "not-running" };
+  }
+  return { ok: true, version: "2.5.0", reason: null };
+}
+
+// ---- the fake service's command mirrors and scripted transitions ----
+
+// The gate the real backend applies FIRST to the four agent commands: off
+// refuses with the exact backend message. The settings reads and the
+// connection test stay ungated — testing is how the integration gets turned
+// on. The frontend skips its status fetch when off, so the gate is the
+// mirror that keeps a direct call honest, not a path the UI relies on.
+const INTEGRATION_DISABLED = "agent integration is disabled";
+
+function requireIntegrationEnabled(): void {
+  if (!agentIntegrationStatus().enabled) {
+    throw new Error(INTEGRATION_DISABLED);
+  }
+}
+
+// Port of agent_dispatch::describe for the unavailable service: the message
+// names starting OpenCode as the fix.
+const SERVICE_DOWN = "OpenCode is not running: start OpenCode and try again";
+
+function requireService(): void {
+  if (!state.agent.serviceRunning) throw new Error(SERVICE_DOWN);
+}
+
+// The per-task single-flight guard, mirroring the backend's registry: the
+// mock's dispatch holds the flight across its short simulated round trip, so
+// an overlapping activation is rejected just like the backend's.
+const dispatchInFlight = new Set<number>();
+
+// Port of agent_dispatch::dispatch: the workdir rule, the session create-or-
+// reuse bound to its directory, the mapping written before the prompt and
+// the prompt echo under a fresh idempotency id. The browser has no
+// filesystem, so the path-existence check stays the backend's; the
+// set/unset rule is mirrored. The run starts here: the started event and
+// the status push follow the prompt, like the real pipeline's first frames.
+// The small delay mirrors the real command's IPC+HTTP round trip: a second
+// activation inside the flight window hits the single-flight guard, the same
+// window the backend's registry holds.
+export async function agentDispatch(taskId: number, promptText: string): Promise<void> {
+  requireIntegrationEnabled();
+  if (dispatchInFlight.has(taskId)) {
+    throw new Error("a dispatch for this task is already in progress");
+  }
+  dispatchInFlight.add(taskId);
+  try {
+    await new Promise((resolve) => setTimeout(resolve, 40));
+    requireService();
+    const task = state.tasks.find((t) => t.id === taskId);
+    if (!task) throw new Error(`task ${taskId} not found`);
+    const project = state.projects.find((p) => p.id === task.projectId);
+    if (!project) throw new Error(`project ${task.projectId} not found`);
+    const workdir = project.workdir?.trim() ?? "";
+    if (workdir === "") {
+      throw new Error(
+        "the project has no working directory: set one before dispatching",
+      );
+    }
+    const run = state.agent.runs.find((r) => r.taskId === taskId);
+    let session = run
+      ? state.agent.sessions.find((s) => s.id === run.sessionId)
+      : undefined;
+    if (!session || session.directory !== workdir) {
+      // No session, or it was created elsewhere: a fresh session in the
+      // current directory; the old session stays in the service untouched.
+      session = {
+        id: `ses_${state.agent.nextSessionId++}`,
+        directory: workdir,
+        outcome: null,
+        running: false,
+        permissions: [],
+      };
+      state.agent.sessions.push(session);
+      if (run) {
+        run.sessionId = session.id;
+        run.directory = workdir;
+      } else {
+        state.agent.runs.push({ taskId, sessionId: session.id, directory: workdir });
+      }
+    }
+    const messageId = `msg_${String(state.agent.nextMessageId++).padStart(16, "0")}`;
+    // Idempotent by message id: a retry never echoes twice.
+    if (!state.agent.prompts.some((p) => p.messageId === messageId)) {
+      state.agent.prompts.push({ sessionId: session.id, text: promptText, messageId });
+    }
+    session.running = true;
+    session.outcome = null;
+    persist();
+    emitSessionEvent(taskId, session.id, "session.execution.started", {});
+    pushStatus(taskId);
+  } finally {
+    dispatchInFlight.delete(taskId);
+  }
+}
+
+// Port of agent_dispatch::interrupt: the mapped run stops, the interrupted
+// outcome arrives through the event stream, and the board column never moves.
+export function agentInterrupt(taskId: number): void {
+  requireIntegrationEnabled();
+  requireService();
+  const run = state.agent.runs.find((r) => r.taskId === taskId);
+  if (!run) {
+    throw new Error("this task has no OpenCode session to interrupt");
+  }
+  const session = state.agent.sessions.find((s) => s.id === run.sessionId);
+  // Interrupting an idle or gone session cancels nothing, like the service.
+  if (!session || !session.running) return;
+  session.running = false;
+  session.outcome = "interrupted";
+  persist();
+  emitSessionEvent(taskId, session.id, "session.execution.interrupted", {});
+  pushStatus(taskId);
+}
+
+// Port of agent_dispatch::agent_statuses: every mapped task's resolved
+// state, ordered by task id. Without a service the whole command fails like
+// the backend's registration check; one gone session only colors its own row.
+export function agentStatuses(): AgentStatusDto[] {
+  requireIntegrationEnabled();
+  requireService();
+  return [...state.agent.runs]
+    .toSorted((a, b) => a.taskId - b.taskId)
+    .map((run) => statusForTask(run.taskId));
+}
+
+// Port of agent_dispatch::statusForTask: the session outcome plus its
+// pending approvals. A session gone from the service surfaces as the row's
+// error, mirroring the backend's HTTP 404 describe.
+function statusForTask(taskId: number): AgentStatusDto {
+  const run = state.agent.runs.find((r) => r.taskId === taskId);
+  const session = run
+    ? state.agent.sessions.find((s) => s.id === run.sessionId)
+    : undefined;
+  if (!run || !session) {
+    return {
+      taskId,
+      sessionId: run?.sessionId ?? "",
+      outcome: null,
+      permissions: [],
+      error: "OpenCode answered with HTTP 404",
+    };
+  }
+  return {
+    taskId,
+    sessionId: session.id,
+    outcome: session.outcome,
+    permissions: session.permissions.map((p) => ({
+      ...p,
+      resources: [...p.resources],
+    })),
     error: null,
   };
 }
 
-export function setMcpEnabled(enabled: boolean): McpStatusDto {
-  state.settings[MCP_ENABLED_KEY] = enabled ? "1" : "0";
-  persist();
-  return mcpStatus();
+function pushStatus(taskId: number): void {
+  emitAgentEvent({ kind: "status", status: statusForTask(taskId) });
 }
 
-export function setMcpPort(port: number): McpStatusDto {
-  if (!Number.isInteger(port) || port < MIN_MCP_PORT || port > MAX_MCP_PORT) {
-    throw new Error(`port ${port} is outside the accepted range`);
+function emitSessionEvent(
+  taskId: number,
+  sessionId: string,
+  event: string,
+  data: Record<string, unknown>,
+): void {
+  emitAgentEvent({ kind: "event", taskId, event, data: { sessionID: sessionId, ...data } });
+}
+
+// The permission reply the approval overlay sends: `once` or `reject`. A
+// request already answered elsewhere is stale — it resolves silently like
+// the backend's Stale, never as an error. The run keeps going; the scripted
+// outcome finishes it.
+export function agentReplyPermission(
+  requestId: string,
+  decision: "once" | "reject",
+): "applied" | "stale" {
+  requireIntegrationEnabled();
+  requireService();
+  for (const session of state.agent.sessions) {
+    if (!session.permissions.some((p) => p.id === requestId)) continue;
+    session.permissions = session.permissions.filter((p) => p.id !== requestId);
+    const run = state.agent.runs.find((r) => r.sessionId === session.id);
+    persist();
+    if (run) {
+      emitSessionEvent(run.taskId, session.id, "permission.replied", {
+        id: requestId,
+        decision,
+      });
+      pushStatus(run.taskId);
+    }
+    return "applied";
   }
-  state.settings[MCP_PORT_KEY] = String(port);
+  return "stale";
+}
+
+// ---- the scripted transitions (window.__tpMock.agent) ----
+
+function setServiceRunning(running: boolean): void {
+  state.agent.serviceRunning = running;
   persist();
-  return mcpStatus();
+}
+
+function setServiceFailure(code: string | null): void {
+  state.agent.serviceFailure = code;
+  persist();
+}
+
+function mappedSession(taskId: number): AgentSessionRow {
+  const run = state.agent.runs.find((r) => r.taskId === taskId);
+  const session = run
+    ? state.agent.sessions.find((s) => s.id === run.sessionId)
+    : undefined;
+  if (!session) throw new Error(`task ${taskId} has no OpenCode session`);
+  return session;
+}
+
+function raisePermission(
+  taskId: number,
+  request: { action: string; resources: string[]; message?: string | null },
+): AgentPermissionReq {
+  const session = mappedSession(taskId);
+  const permission: AgentPermissionReq = {
+    id: `pr_${state.agent.nextRequestId++}`,
+    action: request.action,
+    resources: [...request.resources],
+    message: request.message ?? null,
+  };
+  session.permissions.push(permission);
+  persist();
+  // mappedSession resolved a run, so the task is mapped and the status push
+  // reaches a card.
+  emitSessionEvent(taskId, session.id, "permission.asked", { id: permission.id });
+  pushStatus(taskId);
+  return { ...permission };
+}
+
+function finishRun(taskId: number, outcome: "succeeded" | "failed"): void {
+  const session = mappedSession(taskId);
+  session.running = false;
+  session.outcome = outcome;
+  persist();
+  emitSessionEvent(taskId, session.id, `session.execution.${outcome}`, {});
+  pushStatus(taskId);
+}
+
+function dropSession(taskId: number): void {
+  const run = state.agent.runs.find((r) => r.taskId === taskId);
+  if (!run) throw new Error(`task ${taskId} has no OpenCode session`);
+  state.agent.sessions = state.agent.sessions.filter((s) => s.id !== run.sessionId);
+  persist();
+  // The mapping stays on purpose: the next resolve reports the gone session
+  // as the row's error, which is how the card's error state gets exercised.
+}
+
+function moveTaskAsAgent(taskId: number, status: string): TaskDto {
+  const task = state.tasks.find((t) => t.id === taskId);
+  if (!task) throw new Error(`task ${taskId} not found`);
+  // The agent's write-back: the mirrored moveTask through the status rows
+  // (appended at the end of the target column), then the same invalidation
+  // the real MCP mutation triggers.
+  const moved = moveTask(taskId, status, Number.MAX_SAFE_INTEGER);
+  emitMcpChanged({ kind: "task-move", projectId: task.projectId });
+  return moved;
+}
+
+function agentStateSnapshot(): AgentServiceState {
+  return structuredClone(state.agent);
 }

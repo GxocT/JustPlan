@@ -1914,18 +1914,55 @@ dependencies = [
 
 [[package]]
 name = "justplan"
-version = "0.3.0"
+version = "0.4.0"
 dependencies = [
  "chrono",
- "rand",
+ "justplan-core",
+ "justplan-protocol",
+ "justplan-scm",
  "rusqlite",
- "serde",
  "serde_json",
  "tauri",
  "tauri-build",
  "tauri-plugin-dialog",
  "tauri-plugin-opener",
+]
+
+[[package]]
+name = "justplan-core"
+version = "0.4.0"
+dependencies = [
+ "chrono",
+ "justplan-protocol",
+ "rand",
+ "rusqlite",
+ "serde",
+ "serde_json",
  "unicode-segmentation",
+]
+
+[[package]]
+name = "justplan-protocol"
+version = "0.4.0"
+dependencies = [
+ "serde",
+ "serde_json",
+]
+
+[[package]]
+name = "justplan-scm"
+version = "0.4.0"
+
+[[package]]
+name = "justplan-server"
+version = "0.4.0"
+dependencies = [
+ "justplan-core",
+ "justplan-protocol",
+ "justplan-scm",
+ "rusqlite",
+ "serde",
+ "serde_json",
 ]
 
 [[package]]

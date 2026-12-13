@@ -1,0 +1,7 @@
+[package]
+name = "justplan-scm"
+version.workspace = true
+edition.workspace = true
+description = "The raw Win32 service API (advapi32) shared by the client and the server"
+
+[dependencies]

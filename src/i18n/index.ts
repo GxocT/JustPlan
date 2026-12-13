@@ -42,6 +42,14 @@ export function t(key: MessageKey, ...args: string[]): string {
   return typeof entry === "function" ? entry(args[0] ?? "") : entry;
 }
 
+// Whether the active catalog defines `key`. Server-driven column label keys
+// arrive as plain strings from the database, so the board header guards the
+// lookup and falls back to the raw status key. `Object.hasOwn` keeps
+// inherited names (like "toString") out.
+export function hasMessageKey(key: string): key is MessageKey {
+  return Object.hasOwn(catalogs[language], key);
+}
+
 export function getLocaleTag(): string {
   return LOCALE_TAGS[language];
 }

@@ -4,19 +4,25 @@ import { useT } from "../i18n";
 import { CHIP_CLASSES } from "../palette";
 import type { ProjectDto } from "../types";
 import { chipLabel, cn, isValidProjectName } from "../utils";
+import { CloseIcon } from "./Icons";
 import { ProjectAvatar } from "./ProjectAvatar";
 
 interface ProjectSettingsDialogProps {
   project: ProjectDto;
   onClose(): void;
   // Returns false when the backend rejects the save; the dialog stays open.
-  onSave(name: string, colorIndex: number, iconImage: string | null): Promise<boolean>;
+  onSave(
+    name: string,
+    colorIndex: number,
+    iconImage: string | null,
+    workdir: string,
+  ): Promise<boolean>;
   onDelete(): void;
 }
 
-// One modal for name, palette, image and delete. Every field is a local draft:
-// nothing reaches the project until Save, and Escape, Cancel or a backdrop
-// click unmounts the dialog and drops the draft.
+// One modal for name, working directory, palette, image and delete. Every
+// field is a local draft: nothing reaches the project until Save, and Escape,
+// Cancel or a backdrop click unmounts the dialog and drops the draft.
 export function ProjectSettingsDialog({
   project,
   onClose,
@@ -26,6 +32,7 @@ export function ProjectSettingsDialog({
   const t = useT();
   const dialogRef = useRef<HTMLDialogElement>(null);
   const [name, setName] = useState(project.name);
+  const [workdir, setWorkdir] = useState(project.workdir ?? "");
   const [colorIndex, setColorIndex] = useState(project.colorIndex);
   const [iconImage, setIconImage] = useState<string | null>(project.iconImage);
   const [imageError, setImageError] = useState("");
@@ -50,12 +57,22 @@ export function ProjectSettingsDialog({
     }
   }
 
+  async function handlePickDirectory() {
+    try {
+      const picked = await api.pickDirectory();
+      // A cancelled picker leaves the draft untouched.
+      if (picked) setWorkdir(picked);
+    } catch (error) {
+      console.error("folder picker failed", error);
+    }
+  }
+
   async function handleSubmit(e: React.FormEvent) {
     e.preventDefault();
     if (confirmDelete || !canSave) return;
     setSaving(true);
     setSaveError("");
-    const saved = await onSave(name.trim(), colorIndex, iconImage);
+    const saved = await onSave(name.trim(), colorIndex, iconImage, workdir);
     setSaving(false);
     if (saved) {
       onClose();
@@ -78,10 +95,26 @@ export function ProjectSettingsDialog({
       </h1>
       <form onSubmit={handleSubmit}>
         <div className="mb-3 flex items-center gap-3">
-          <ProjectAvatar
-            project={{ label: chipLabel(name), colorIndex, iconImage }}
-            className="size-14 text-base"
-          />
+          {/* The remove control lives on the preview itself: an X at the
+              top-right corner, shown only while the draft has an image. It is
+              a sibling of the avatar (which is aria-hidden), not a child. */}
+          <div className="relative shrink-0">
+            <ProjectAvatar
+              project={{ label: chipLabel(name), colorIndex, iconImage }}
+              className="size-14 text-base"
+            />
+            {iconImage && (
+              <button
+                type="button"
+                disabled={saving}
+                onClick={() => setIconImage(null)}
+                aria-label={t("projectSettings.imageRemove")}
+                className="absolute -top-1.5 -right-1.5 grid size-5 place-items-center rounded-full border border-line bg-raised text-muted hover:bg-sunken hover:text-ink disabled:cursor-not-allowed disabled:opacity-50"
+              >
+                <CloseIcon className="size-3" />
+              </button>
+            )}
+          </div>
           <div className="min-w-0 flex-1">
             <label
               htmlFor="project-settings-name"
@@ -97,6 +130,35 @@ export function ProjectSettingsDialog({
               className="w-full rounded-lg border border-line bg-input px-3 py-2 text-sm text-ink"
             />
           </div>
+        </div>
+
+        {/* Working directory: the draft feeds dispatch, the backend validates
+            the path when a task is dispatched. An empty field means unset. */}
+        <div className="mb-3">
+          <label
+            htmlFor="project-settings-workdir"
+            className="mb-1 block text-xs font-medium text-muted"
+          >
+            {t("projectSettings.workdirLabel")}
+          </label>
+          <div className="flex gap-2">
+            <input
+              id="project-settings-workdir"
+              value={workdir}
+              onChange={(e) => setWorkdir(e.target.value)}
+              spellCheck={false}
+              className="min-w-0 flex-1 rounded-lg border border-line bg-input px-3 py-2 text-sm text-ink"
+            />
+            <button
+              type="button"
+              disabled={saving}
+              onClick={handlePickDirectory}
+              className="shrink-0 rounded-lg border border-line px-3 py-1.5 text-sm hover:bg-sunken disabled:cursor-not-allowed disabled:opacity-50"
+            >
+              {t("projectSettings.workdirChoose")}
+            </button>
+          </div>
+          <p className="mt-1 text-xs text-muted">{t("projectSettings.workdirHint")}</p>
         </div>
 
         <fieldset>
@@ -139,16 +201,6 @@ export function ProjectSettingsDialog({
             >
               {t("projectSettings.imageChoose")}
             </button>
-            {iconImage && (
-              <button
-                type="button"
-                disabled={saving}
-                onClick={() => setIconImage(null)}
-                className="rounded-lg border border-danger px-3 py-1.5 text-sm font-medium text-danger hover:bg-sunken disabled:cursor-not-allowed disabled:opacity-50"
-              >
-                {t("projectSettings.imageRemove")}
-              </button>
-            )}
           </div>
           {imageError && (
             <p role="alert" className="mt-1 text-xs text-danger">
@@ -206,7 +258,7 @@ export function ProjectSettingsDialog({
                 <button
                   type="submit"
                   disabled={!canSave}
-                  className="rounded-lg bg-accent px-3 py-1.5 text-sm font-medium text-white disabled:cursor-not-allowed disabled:opacity-50"
+                  className="rounded-lg bg-accent px-3 py-1.5 text-sm font-medium text-on-accent disabled:cursor-not-allowed disabled:opacity-50"
                 >
                   {t("dialog.action.save")}
                 </button>
