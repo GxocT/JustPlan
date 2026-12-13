@@ -6,7 +6,7 @@
   "build": {
     "beforeDevCommand": "npm run dev",
     "devUrl": "http://localhost:1420",
-    "beforeBuildCommand": "cargo build -p justplan-server --release && npm run build",
+    "beforeBuildCommand": "cargo build --manifest-path src-tauri/Cargo.toml -p justplan-server --release && npm run build",
     "frontendDist": "../dist"
   },
   "app": {
