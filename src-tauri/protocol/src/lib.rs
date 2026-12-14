@@ -75,6 +75,26 @@ pub struct DayColumnDto {
     pub tasks: Vec<WeekTaskDto>,
 }
 
+/// One stored task attachment as its metadata travels: the identity, the
+/// sniffed content type, the stored size and the order, plus the dimensions
+/// a later change fills in. Image content never rides along — a listing
+/// carries metadata only, and the bytes travel solely through the
+/// on-demand read.
+#[derive(Serialize, Deserialize, Clone, Debug, PartialEq)]
+#[serde(rename_all = "camelCase")]
+pub struct AttachmentDto {
+    pub id: i64,
+    pub task_id: i64,
+    /// The content type derived from the bytes at storage time.
+    pub mime: String,
+    pub byte_size: i64,
+    /// The position in the task's image order, 0-based and gap-free.
+    pub position: i64,
+    /// NULL until a change that decodes images populates them.
+    pub width: Option<i64>,
+    pub height: Option<i64>,
+}
+
 #[derive(Serialize, Deserialize, Clone, Debug, PartialEq)]
 #[serde(rename_all = "camelCase")]
 pub struct DatabaseInfoDto {
@@ -268,6 +288,38 @@ mod tests {
         );
         let back: StatusDto = serde_json::from_value(value).unwrap();
         assert_eq!(back, status);
+    }
+
+    #[test]
+    fn attachment_metadata_travels_as_camel_case_without_content() {
+        let attachment = AttachmentDto {
+            id: 7,
+            task_id: 3,
+            mime: "image/png".to_string(),
+            byte_size: 2048,
+            position: 1,
+            width: None,
+            height: None,
+        };
+        let value = serde_json::to_value(&attachment).unwrap();
+        assert_eq!(
+            value,
+            serde_json::json!({
+                "id": 7,
+                "taskId": 3,
+                "mime": "image/png",
+                "byteSize": 2048,
+                "position": 1,
+                "width": null,
+                "height": null,
+            })
+        );
+        // No image content in any list shape: the DTO simply has no field
+        // for it, so neither name can ever appear.
+        assert!(value.get("data").is_none());
+        assert!(value.get("content").is_none());
+        let back: AttachmentDto = serde_json::from_value(value).unwrap();
+        assert_eq!(back, attachment);
     }
 
     #[test]
