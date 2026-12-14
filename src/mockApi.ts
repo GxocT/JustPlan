@@ -16,6 +16,7 @@ import type {
   AgentEventPayload,
   AgentIntegrationDto,
   AgentStatusDto,
+  AttachmentDto,
   BoardDto,
   DatabaseInfoDto,
   McpChangedEvent,
@@ -48,6 +49,17 @@ interface TaskRow {
   description: string | null;
   status: string;
   position: number;
+}
+
+// The task_attachments mirror: the base64 payload rides in state so the
+// on-demand read answers with the stored data URL, like the BLOB column.
+interface AttachmentRow {
+  id: number;
+  taskId: number;
+  position: number;
+  mime: string;
+  byteSize: number;
+  payload: string;
 }
 
 // The status rows seeded like the V3 migration: the four starter columns and
@@ -131,10 +143,12 @@ function seedAgentService(): AgentServiceState {
 interface MockState {
   projects: ProjectRow[];
   tasks: TaskRow[];
+  attachments: AttachmentRow[];
   statuses: StatusDto[];
   agent: AgentServiceState;
   nextProjectId: number;
   nextTaskId: number;
+  nextAttachmentId: number;
   colorCursor: number;
   settings: Record<string, string>;
 }
@@ -143,10 +157,12 @@ function emptyState(): MockState {
   return {
     projects: [],
     tasks: [],
+    attachments: [],
     statuses: seedStatuses(),
     agent: seedAgentService(),
     nextProjectId: 1,
     nextTaskId: 1,
+    nextAttachmentId: 1,
     colorCursor: 0,
     // Clamp preferences mirror the backend defaults (enabled, 4 lines); the
     // generic get/set_setting pair serves them like any other key.
@@ -167,6 +183,10 @@ function hydrate(): MockState {
       // Harness state written before the status rows existed: seed them like
       // the migration does instead of breaking the board.
       if (!Array.isArray(parsed.statuses)) parsed.statuses = seedStatuses();
+      // Harness state written before the attachment table existed: start it
+      // empty instead of breaking the attachment commands.
+      if (!Array.isArray(parsed.attachments)) parsed.attachments = [];
+      if (!Number.isInteger(parsed.nextAttachmentId)) parsed.nextAttachmentId = 1;
       // Harness state written before the fake service existed: seed it like
       // the migration does, so a reload never breaks the agent commands.
       if (!parsed.agent || !Array.isArray(parsed.agent.sessions)) {
@@ -187,9 +207,15 @@ function hydrate(): MockState {
 
 let state: MockState = hydrate();
 
-// Rewrite the storage entry after every mutation.
+// Rewrite the storage entry after every mutation. A very large harness image
+// set can exceed the localStorage quota: the in-memory state stays the truth
+// for the session, and the next smaller mutation rewrites the entry.
 function persist(): void {
-  localStorage.setItem(STORAGE_KEY, JSON.stringify(state));
+  try {
+    localStorage.setItem(STORAGE_KEY, JSON.stringify(state));
+  } catch {
+    // Quota exceeded: persistence degrades to session-only.
+  }
 }
 
 // Discard the stored state and return to the fresh-install state in memory.
@@ -460,10 +486,11 @@ export function updateProject(
 export function deleteProject(id: number): void {
   const taskIds = state.tasks.filter((t) => t.projectId === id).map((t) => t.id);
   // Mirrors the FK ON DELETE CASCADE: tasks of the project go with it, and
-  // with them their agent mappings. The sessions stay in the service, like
-  // the real OpenCode history.
+  // with them their images and agent mappings. The sessions stay in the
+  // service, like the real OpenCode history.
   state.projects = state.projects.filter((p) => p.id !== id);
   state.tasks = state.tasks.filter((t) => t.projectId !== id);
+  state.attachments = state.attachments.filter((a) => !taskIds.includes(a.taskId));
   state.agent.runs = state.agent.runs.filter((r) => !taskIds.includes(r.taskId));
   persist();
 }
@@ -479,10 +506,15 @@ export function addTask(
   status: string,
   title: string,
   description: string,
+  images: string[] = [],
 ): TaskDto {
   validateStatus(status);
   const trimmed = validateTitle(title);
   const desc = validateDescription(description);
+  // A new task starts empty: the cap applies to the batch alone, and the
+  // validation runs before the task exists, so a rejected image creates no
+  // task and stores no image (the all-or-nothing rule).
+  const validated = validateAttachmentBatch(images, 0);
   const column = orderedColumn(projectId, status);
   const position = column.length === 0 ? 0 : column.at(-1)!.position + 1;
   const task: TaskRow = {
@@ -494,8 +526,172 @@ export function addTask(
     position,
   };
   state.tasks.push(task);
+  validated.forEach((item, offset) => {
+    state.attachments.push({
+      id: state.nextAttachmentId++,
+      taskId: task.id,
+      position: offset,
+      mime: item.mime,
+      byteSize: item.byteSize,
+      payload: item.payload,
+    });
+  });
   persist();
   return taskRowCopy(task);
+}
+
+// Port of attachments.rs: the limits and the rules, so the harness rejects
+// exactly what the server rejects — same caps, same allowlist, same error
+// text with the 1-based element position.
+const MAX_ATTACHMENTS_PER_TASK = 10;
+const MAX_ATTACHMENT_BYTES = 1024 * 1024;
+
+// Port of the attachment-narrowed sniff: png/jpeg/webp by magic bytes, the
+// declared MIME never decides.
+function sniffAttachmentMime(bytes: Uint8Array): string | null {
+  if (
+    bytes.length >= 8 &&
+    bytes[0] === 0x89 && bytes[1] === 0x50 && bytes[2] === 0x4e && bytes[3] === 0x47 &&
+    bytes[4] === 0x0d && bytes[5] === 0x0a && bytes[6] === 0x1a && bytes[7] === 0x0a
+  ) {
+    return "image/png";
+  }
+  if (bytes.length >= 3 && bytes[0] === 0xff && bytes[1] === 0xd8 && bytes[2] === 0xff) {
+    return "image/jpeg";
+  }
+  const tag = (offset: number, text: string) =>
+    [...text].every((ch, i) => bytes[offset + i] === ch.charCodeAt(0));
+  if (bytes.length >= 12 && tag(0, "RIFF") && tag(8, "WEBP")) {
+    return "image/webp";
+  }
+  return null;
+}
+
+interface ValidatedAttachment {
+  mime: string;
+  payload: string;
+  byteSize: number;
+}
+
+// Port of attachments.rs::validate_attachment: the data-URL shape, the
+// decoded-size cap and the content allowlist. The error text names the rule
+// the element broke, without the request position (the caller names it).
+function validateAttachment(value: string): ValidatedAttachment {
+  const comma = value.indexOf(",");
+  const header = comma === -1 ? "" : value.slice(0, comma);
+  if (comma === -1) throw new Error("must be a data URL");
+  if (!header.startsWith("data:") || !header.endsWith(";base64")) {
+    throw new Error("must be a base64 data URL");
+  }
+  const payload = value.slice(comma + 1);
+  if (
+    payload.length === 0 ||
+    payload.length % 4 !== 0 ||
+    !/^[A-Za-z0-9+/]*={0,2}$/.test(payload)
+  ) {
+    throw new Error("is not valid base64");
+  }
+  const padding = payload.endsWith("==") ? 2 : payload.endsWith("=") ? 1 : 0;
+  if ((payload.length / 4) * 3 - padding > MAX_ATTACHMENT_BYTES) {
+    throw new Error("is larger than 1 MiB");
+  }
+  let binary: string;
+  try {
+    binary = atob(payload);
+  } catch {
+    throw new Error("is not valid base64");
+  }
+  const bytes = Uint8Array.from(binary, (ch) => ch.charCodeAt(0));
+  const mime = sniffAttachmentMime(bytes);
+  if (mime === null) throw new Error("is not a supported image");
+  return { mime, payload, byteSize: bytes.length };
+}
+
+// Port of attachments.rs::validate_batch: every element first — the first
+// offending element names its 1-based position in the request — then the
+// count against the images the task already holds.
+function validateAttachmentBatch(images: string[], existing: number): ValidatedAttachment[] {
+  const validated = images.map((image, index) => {
+    try {
+      return validateAttachment(image);
+    } catch (error) {
+      throw new Error(`image ${index + 1} ${error instanceof Error ? error.message : String(error)}`);
+    }
+  });
+  if (existing + validated.length > MAX_ATTACHMENTS_PER_TASK) {
+    throw new Error(`a task holds at most ${MAX_ATTACHMENTS_PER_TASK} images`);
+  }
+  return validated;
+}
+
+function attachmentRowCopy(a: AttachmentRow): AttachmentDto {
+  return {
+    id: a.id,
+    taskId: a.taskId,
+    mime: a.mime,
+    byteSize: a.byteSize,
+    position: a.position,
+    width: null,
+    height: null,
+  };
+}
+
+// Mirrors attachments.rs::list_for_task: metadata only, never the bytes.
+export function listTaskAttachments(taskId: number): AttachmentDto[] {
+  return state.attachments
+    .filter((a) => a.taskId === taskId)
+    .toSorted((a, b) => a.position - b.position || a.id - b.id)
+    .map(attachmentRowCopy);
+}
+
+// Mirrors attachments.rs::get: the read names both the task and the image;
+// an image of another task is not found.
+export function getTaskAttachment(taskId: number, attachmentId: number): string {
+  const attachment = state.attachments.find(
+    (a) => a.taskId === taskId && a.id === attachmentId,
+  );
+  if (!attachment) throw new Error(`attachment ${attachmentId} not found`);
+  return `data:${attachment.mime};base64,${attachment.payload}`;
+}
+
+// Mirrors attachments.rs::add_many: validate the whole batch first — the
+// count against the task's current images included — and only then store.
+export function addTaskAttachments(taskId: number, images: string[]): AttachmentDto[] {
+  const task = state.tasks.find((t) => t.id === taskId);
+  if (!task) throw new Error(`task ${taskId} not found`);
+  const existing = state.attachments.filter((a) => a.taskId === taskId).length;
+  const validated = validateAttachmentBatch(images, existing);
+  const added = validated.map((item, offset) => {
+    const row: AttachmentRow = {
+      id: state.nextAttachmentId++,
+      taskId,
+      position: existing + offset,
+      mime: item.mime,
+      byteSize: item.byteSize,
+      payload: item.payload,
+    };
+    state.attachments.push(row);
+    return attachmentRowCopy(row);
+  });
+  persist();
+  return added;
+}
+
+// Mirrors attachments.rs::delete: only that image goes, and the order gap
+// closes — the remaining images renumber without one.
+export function deleteTaskAttachment(taskId: number, attachmentId: number): void {
+  const attachment = state.attachments.find(
+    (a) => a.taskId === taskId && a.id === attachmentId,
+  );
+  if (!attachment) throw new Error(`attachment ${attachmentId} not found`);
+  const removed = attachment.position;
+  state.attachments = state.attachments.filter((a) => a.id !== attachmentId);
+  state.attachments
+    .filter((a) => a.taskId === taskId && a.position > removed)
+    .forEach((a) => {
+      a.position -= 1;
+    });
+  persist();
 }
 
 export function updateTask(id: number, title: string, description: string): TaskDto {
@@ -511,7 +707,9 @@ export function updateTask(id: number, title: string, description: string): Task
 
 export function deleteTask(id: number): void {
   state.tasks = state.tasks.filter((t) => t.id !== id);
-  // The mapping cascades with the task; the session stays in the service.
+  // The images and the mapping cascade with the task; the session stays in
+  // the service.
+  state.attachments = state.attachments.filter((a) => a.taskId !== id);
   state.agent.runs = state.agent.runs.filter((r) => r.taskId !== id);
   persist();
 }

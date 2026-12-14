@@ -1,12 +1,13 @@
 import { getVersion } from "@tauri-apps/api/app";
 import { invoke } from "@tauri-apps/api/core";
 import { listen } from "@tauri-apps/api/event";
-import { downscaleImage, pickImageFile } from "./image";
+import { downscaleImage, pickAttachmentFiles, pickImageFile, prepareAttachment } from "./image";
 import type {
   AgentConnectionDto,
   AgentEventPayload,
   AgentIntegrationDto,
   AgentStatusDto,
+  AttachmentDto,
   BoardDto,
   DatabaseInfoDto,
   McpChangedEvent,
@@ -109,10 +110,18 @@ export const api = {
     const selected = await open({ directory: true, multiple: false });
     return typeof selected === "string" ? selected : null;
   },
-  addTask: (projectId: number, status: string, title: string, description: string) =>
+  // The optional image batch rides along with the creation: the task and
+  // its images commit as one operation. Absent means none.
+  addTask: (
+    projectId: number,
+    status: string,
+    title: string,
+    description: string,
+    images: string[] = [],
+  ) =>
     hasTauriIpc
-      ? invoke<TaskDto>("add_task", { projectId, status, title, description })
-      : (mock(m => m.addTask(projectId, status, title, description)) as Promise<TaskDto>),
+      ? invoke<TaskDto>("add_task", { projectId, status, title, description, images })
+      : (mock(m => m.addTask(projectId, status, title, description, images)) as Promise<TaskDto>),
   updateTask: (id: number, title: string, description: string) =>
     hasTauriIpc
       ? invoke<TaskDto>("update_task", { id, title, description })
@@ -121,6 +130,57 @@ export const api = {
     hasTauriIpc
       ? invoke<void>("delete_task", { id })
       : (mock(m => m.deleteTask(id)) as Promise<void>),
+  // The task attachments: a listing carries metadata only; the bytes travel
+  // solely through the on-demand read. The mutating pair is all-or-nothing,
+  // and the rejection travels back unchanged for the view to name it.
+  listTaskAttachments: (taskId: number) =>
+    hasTauriIpc
+      ? invoke<AttachmentDto[]>("task_attachment_list", { taskId })
+      : (mock(m => m.listTaskAttachments(taskId)) as Promise<AttachmentDto[]>),
+  getTaskAttachment: (taskId: number, attachmentId: number) =>
+    hasTauriIpc
+      ? invoke<string>("task_attachment_get", { taskId, attachmentId })
+      : (mock(m => m.getTaskAttachment(taskId, attachmentId)) as Promise<string>),
+  addTaskAttachments: (taskId: number, images: string[]) =>
+    hasTauriIpc
+      ? invoke<AttachmentDto[]>("task_attachment_add", { taskId, images })
+      : (mock(m => m.addTaskAttachments(taskId, images)) as Promise<AttachmentDto[]>),
+  deleteTaskAttachment: (taskId: number, attachmentId: number) =>
+    hasTauriIpc
+      ? invoke<void>("task_attachment_delete", { taskId, attachmentId })
+      : (mock(m => m.deleteTaskAttachment(taskId, attachmentId)) as Promise<void>),
+  // Platform picker for attachment images: a native multi-select under
+  // Tauri, a file input in the browser harness; both feed the same prepare
+  // ladder, so the rejection happens locally before anything is sent.
+  // Resolves with null when the user cancels.
+  pickAttachmentImages: async (): Promise<string[] | null> => {
+    if (!hasTauriIpc) {
+      const sources = await pickAttachmentFiles();
+      if (!sources) return null;
+      const prepared: string[] = [];
+      for (const source of sources) prepared.push(await prepareAttachment(source));
+      return prepared;
+    }
+    const { open } = await import("@tauri-apps/plugin-dialog");
+    const selected = await open({
+      multiple: true,
+      directory: false,
+      filters: [{ name: "Images", extensions: ["png", "jpg", "jpeg", "webp"] }],
+    });
+    const paths =
+      selected === null
+        ? []
+        : Array.isArray(selected)
+          ? selected
+          : [selected];
+    if (paths.length === 0) return null;
+    const prepared: string[] = [];
+    for (const path of paths) {
+      const source = await invoke<string>("read_project_image", { path });
+      prepared.push(await prepareAttachment(source));
+    }
+    return prepared;
+  },
   getBoard: (projectId: number) =>
     hasTauriIpc
       ? invoke<BoardDto>("get_board", { projectId })
