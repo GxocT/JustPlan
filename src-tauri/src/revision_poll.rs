@@ -150,7 +150,7 @@ mod tests {
         })
         .unwrap();
         justplan_core::revision::with_mutation(&conn, |conn| {
-            justplan_core::tasks::add_task(conn, project.id, "todo", "Water", "The roses")
+            justplan_core::tasks::add_task(conn, project.id, "todo", "Water", "The roses", &[])
         })
         .unwrap();
         drop(conn);

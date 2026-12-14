@@ -78,11 +78,11 @@ mod tests {
 
         let a = add_project(&conn, "Garden").unwrap();
         let b = add_project(&conn, "Home Renovation").unwrap();
-        add_task(&conn, a.id, "todo", "Water plants", "Morning routine").unwrap();
-        add_task(&conn, a.id, "backlog", "Buy seeds", "Garden store").unwrap();
-        add_task(&conn, a.id, "in_progress", "Dig beds", "Two rows").unwrap();
-        add_task(&conn, a.id, "done", "Plan layout", "Signed off").unwrap();
-        add_task(&conn, b.id, "todo", "Paint walls", "Living room").unwrap();
+        add_task(&conn, a.id, "todo", "Water plants", "Morning routine", &[]).unwrap();
+        add_task(&conn, a.id, "backlog", "Buy seeds", "Garden store", &[]).unwrap();
+        add_task(&conn, a.id, "in_progress", "Dig beds", "Two rows", &[]).unwrap();
+        add_task(&conn, a.id, "done", "Plan layout", "Signed off", &[]).unwrap();
+        add_task(&conn, b.id, "todo", "Paint walls", "Living room", &[]).unwrap();
 
         let view = get_week_view(&conn).unwrap();
         let titles: Vec<&str> = view.days[0]

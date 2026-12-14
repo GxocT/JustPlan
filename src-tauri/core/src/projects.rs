@@ -102,7 +102,8 @@ fn validate_image_data_url(value: &str) -> Result<(), String> {
 }
 
 /// Identifies a raster image by its magic bytes; the extension is not trusted.
-fn sniff_image_mime(data: &[u8]) -> Option<&'static str> {
+/// Shared with the attachment rules, which narrow the accepted set.
+pub(crate) fn sniff_image_mime(data: &[u8]) -> Option<&'static str> {
     if data.starts_with(b"\x89PNG\r\n\x1a\n") {
         Some("image/png")
     } else if data.starts_with(b"\xFF\xD8\xFF") {
@@ -118,7 +119,7 @@ fn sniff_image_mime(data: &[u8]) -> Option<&'static str> {
     }
 }
 
-fn base64_encode(data: &[u8]) -> String {
+pub(crate) fn base64_encode(data: &[u8]) -> String {
     const ALPHABET: &[u8; 64] = b"ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789+/";
     let mut out = String::with_capacity(data.len().div_ceil(3) * 4);
     for chunk in data.chunks(3) {
@@ -356,9 +357,9 @@ mod tests {
     fn deleting_a_project_cascades_to_its_tasks() {
         let conn = seeded_db("projects-cascade");
         let project = add_project(&conn, "Garden").unwrap();
-        crate::tasks::add_task(&conn, project.id, "todo", "Water plants", "Morning routine")
+        crate::tasks::add_task(&conn, project.id, "todo", "Water plants", "Morning routine", &[])
             .unwrap();
-        crate::tasks::add_task(&conn, project.id, "done", "Buy soil", "Garden store").unwrap();
+        crate::tasks::add_task(&conn, project.id, "done", "Buy soil", "Garden store", &[]).unwrap();
 
         delete_project(&conn, project.id).unwrap();
 
