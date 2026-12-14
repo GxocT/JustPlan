@@ -528,7 +528,7 @@ export function Board({
         }}
       >
         {activeTask && (
-          <div className="overflow-hidden rounded-xl border border-line bg-raised p-3 pb-1.5 text-sm shadow-xl scale-[1.03]">
+          <div className="overflow-hidden rounded-xl border border-line bg-raised p-3 pb-0 text-sm shadow-xl scale-[1.03]">
             {/* The preview carries the status display for visual parity; its
                 buttons render inert because the handlers are omitted. */}
             <TaskCardSurface
@@ -729,7 +729,7 @@ function TaskCardSurface({
         <span
           title={view.label}
           className={cn(
-            "truncate text-xs leading-none",
+            "truncate text-xs leading-4",
             view.state === "failed" || view.state === "error"
               ? "text-danger"
               : "text-muted",
@@ -809,7 +809,7 @@ function TaskCard({
         // without it the `overflow-hidden` below (which zeroes the automatic
         // min-height) lets flex shrink the card instead of overflowing, killing
         // the column scroll.
-        "shrink-0 cursor-grab touch-none overflow-hidden rounded-xl border border-line bg-raised p-3 pb-1.5 text-sm active:cursor-grabbing",
+        "shrink-0 cursor-grab touch-none overflow-hidden rounded-xl border border-line bg-raised p-3 pb-0 text-sm active:cursor-grabbing",
         isDragging && "opacity-40",
         // Invisible, not removed: dnd-kit still measures this rect as the drop
         // animation's landing point, but only the preview should be visible.
