@@ -9,7 +9,7 @@ pub const LOG_FILE_NAME: &str = "planner.log";
 
 /// Highest schema version this build understands. Databases above it are
 /// rejected instead of being opened by an older build.
-pub const CURRENT_SCHEMA_VERSION: i64 = 5;
+pub const CURRENT_SCHEMA_VERSION: i64 = 6;
 
 #[derive(Debug)]
 pub struct DbHandle {
@@ -261,6 +261,28 @@ CREATE TABLE revision (
 INSERT INTO revision (id, value) VALUES (1, 1);
 ";
 
+/// V5 → V6: the task attachments. Images live as BLOBs in the database, so
+/// the database file stays the whole of a task's visual record; deleting a
+/// task cascades its images away. `width`/`height` stay NULL in this change —
+/// nothing consumes them yet — but they are part of the step now so a later
+/// change populates them without a second migration. The unique constraint
+/// keeps a task's order gap-free; the index serves the per-task reads.
+pub(crate) const SCHEMA_V5_TO_V6: &str = "
+CREATE TABLE task_attachments (
+    id INTEGER PRIMARY KEY AUTOINCREMENT,
+    task_id INTEGER NOT NULL REFERENCES tasks(id) ON DELETE CASCADE,
+    position INTEGER NOT NULL,
+    mime TEXT NOT NULL,
+    byte_size INTEGER NOT NULL,
+    width INTEGER NULL,
+    height INTEGER NULL,
+    data BLOB NOT NULL,
+    created_at TEXT NOT NULL,
+    UNIQUE (task_id, position)
+);
+CREATE INDEX idx_task_attachments_task_id ON task_attachments (task_id);
+";
+
 pub fn current_version(conn: &Connection) -> rusqlite::Result<i64> {
     conn.execute_batch("CREATE TABLE IF NOT EXISTS schema_version (version INTEGER NOT NULL);")?;
     let mut stmt = conn.prepare("SELECT version FROM schema_version")?;
@@ -312,6 +334,12 @@ pub fn migrate(conn: &Connection) -> Result<(), String> {
         // Additive step: the single-row change revision, seeded at 1.
         conn.execute_batch(SCHEMA_V4_TO_V5).map_err(|e| e.to_string())?;
         conn.execute("INSERT INTO schema_version (version) VALUES (5)", [])
+            .map_err(|e| e.to_string())?;
+    }
+    if version < 6 {
+        // Additive step: the task attachment table and its task index.
+        conn.execute_batch(SCHEMA_V5_TO_V6).map_err(|e| e.to_string())?;
+        conn.execute("INSERT INTO schema_version (version) VALUES (6)", [])
             .map_err(|e| e.to_string())?;
     }
     Ok(())
@@ -509,6 +537,32 @@ mod tests {
         conn.execute_batch(SCHEMA_V2_TO_V3).unwrap();
         conn.execute("INSERT INTO schema_version (version) VALUES (3)", [])
             .unwrap();
+    }
+
+    /// A database at version 5, exactly what the previous build left: every
+    /// step up to the change revision applied, with a seeded board.
+    fn write_v5_database_at(path: &Path) {
+        fs::create_dir_all(path.parent().unwrap()).unwrap();
+        let conn = Connection::open(path).unwrap();
+        conn.execute_batch(SCHEMA_V1).unwrap();
+        conn.execute_batch("CREATE TABLE schema_version (version INTEGER NOT NULL);")
+            .unwrap();
+        conn.execute("INSERT INTO schema_version (version) VALUES (1)", [])
+            .unwrap();
+        conn.execute_batch("ALTER TABLE projects ADD COLUMN icon_image TEXT NULL;")
+            .unwrap();
+        conn.execute("INSERT INTO schema_version (version) VALUES (2)", [])
+            .unwrap();
+        conn.execute_batch(SCHEMA_V2_TO_V3).unwrap();
+        conn.execute("INSERT INTO schema_version (version) VALUES (3)", [])
+            .unwrap();
+        conn.execute_batch(SCHEMA_V3_TO_V4).unwrap();
+        conn.execute("INSERT INTO schema_version (version) VALUES (4)", [])
+            .unwrap();
+        conn.execute_batch(SCHEMA_V4_TO_V5).unwrap();
+        conn.execute("INSERT INTO schema_version (version) VALUES (5)", [])
+            .unwrap();
+        seed_v2_board(&conn);
     }
 
     fn seed_v2_board(conn: &Connection) {
@@ -1131,6 +1185,66 @@ mod tests {
             .query_row("SELECT COUNT(*) FROM agent_runs", [], |row| row.get(0))
             .unwrap();
         assert_eq!(left, 0);
+    }
+
+    #[test]
+    fn v6_migration_creates_the_attachment_table_and_index() {
+        let root = temp_dir("v6-upgrade");
+        let path = root.join("data").join(DB_FILE_NAME);
+        write_v5_database_at(&path);
+
+        let handle = open_existing(&path).unwrap();
+
+        assert_eq!(
+            current_version(&handle.conn).unwrap(),
+            CURRENT_SCHEMA_VERSION
+        );
+        let table_exists: i64 = handle
+            .conn
+            .query_row(
+                "SELECT COUNT(*) FROM sqlite_master WHERE type = 'table' AND name = 'task_attachments'",
+                [],
+                |row| row.get(0),
+            )
+            .unwrap();
+        assert_eq!(table_exists, 1, "the task_attachments table must exist");
+        let index_exists: i64 = handle
+            .conn
+            .query_row(
+                "SELECT COUNT(*) FROM sqlite_master WHERE type = 'index' AND name = 'idx_task_attachments_task_id'",
+                [],
+                |row| row.get(0),
+            )
+            .unwrap();
+        assert_eq!(index_exists, 1, "the task_id index must exist");
+        // The table starts empty and carries the columns the step defines.
+        let rows: i64 = handle
+            .conn
+            .query_row("SELECT COUNT(*) FROM task_attachments", [], |row| row.get(0))
+            .unwrap();
+        assert_eq!(rows, 0);
+        let columns: Vec<String> = handle
+            .conn
+            .prepare("SELECT name FROM pragma_table_info('task_attachments') ORDER BY cid")
+            .unwrap()
+            .query_map([], |row| row.get::<_, String>(0))
+            .unwrap()
+            .collect::<Result<Vec<_>, _>>()
+            .unwrap();
+        assert_eq!(
+            columns,
+            vec![
+                "id",
+                "task_id",
+                "position",
+                "mime",
+                "byte_size",
+                "width",
+                "height",
+                "data",
+                "created_at",
+            ]
+        );
     }
 
     #[test]
