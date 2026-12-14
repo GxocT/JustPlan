@@ -101,8 +101,6 @@ export default function App() {
   const themeExplicit = useRef(false);
   const [detail, setDetail] = useState<DetailState | null>(null);
   const [scrollToTaskId, setScrollToTaskId] = useState<number | null>(null);
-  const [clampEnabled, setClampEnabled] = useState(true);
-  const [clampLines, setClampLines] = useState(4);
   const [agentPrompt, setAgentPrompt] = useState(DEFAULT_AGENT_PROMPT);
   const [agentDispatchPrompt, setAgentDispatchPrompt] = useState(
     DEFAULT_AGENT_DISPATCH_PROMPT,
@@ -148,15 +146,6 @@ export default function App() {
     setActiveProjectId(id);
     setView("board");
     void api.setSetting(SETTINGS_KEYS.lastActiveProject, String(id));
-  }, []);
-
-  // The clamp preference is one persisted pair; the board repaints in the same
-  // frame because the live value lives in App state, not in a reload.
-  const changeClamp = useCallback((enabled: boolean, lines: number) => {
-    setClampEnabled(enabled);
-    setClampLines(lines);
-    void api.setSetting(SETTINGS_KEYS.clampEnabled, enabled ? "1" : "0");
-    void api.setSetting(SETTINGS_KEYS.clampLines, String(lines));
   }, []);
 
   // The agent prompt template persists immediately on change, like every other
@@ -249,8 +238,6 @@ export default function App() {
           week,
           storedLanguage,
           info,
-          clampStored,
-          clampLinesStored,
           agentPromptStored,
           agentDispatchPromptStored,
           integrationStored,
@@ -260,8 +247,6 @@ export default function App() {
           api.getWeekView(),
           api.getSetting(SETTINGS_KEYS.language),
           api.getDatabaseInfo(),
-          api.getSetting(SETTINGS_KEYS.clampEnabled),
-          api.getSetting(SETTINGS_KEYS.clampLines),
           api.getSetting(SETTINGS_KEYS.agentPrompt),
           api.getSetting(SETTINGS_KEYS.agentDispatchPrompt),
           api.agentIntegrationStatus(),
@@ -272,18 +257,6 @@ export default function App() {
         setProjects(list);
         setWeekView(week);
         setDbInfo(info);
-        // Sanitize-on-load: a missing or corrupted row falls back to the
-        // documented defaults (enabled, 4 lines) instead of breaking the board.
-        setClampEnabled(clampStored !== "0");
-        const storedLines = Number(clampLinesStored);
-        setClampLines(
-          Number.isInteger(storedLines) &&
-            storedLines >= 2 &&
-            storedLines <= 16 &&
-            storedLines % 2 === 0
-            ? storedLines
-            : 4,
-        );
         setAgentPrompt(storedAgentPrompt(agentPromptStored));
         setAgentDispatchPrompt(storedAgentDispatchPrompt(agentDispatchPromptStored));
         setIntegration(integrationStored);
@@ -829,9 +802,6 @@ export default function App() {
             onLanguageChange={changeLanguage}
             databasePath={dbInfo?.path ?? ""}
             serverStatus={serverStatus}
-            clampEnabled={clampEnabled}
-            clampLines={clampLines}
-            onClampChange={changeClamp}
             agentPrompt={agentPrompt}
             onAgentPromptChange={changeAgentPrompt}
             agentDispatchPrompt={agentDispatchPrompt}
@@ -875,8 +845,6 @@ export default function App() {
                 }}
                 onAgentDispatch={dispatchTask}
                 onAgentInterrupt={interruptTask}
-                clampEnabled={clampEnabled}
-                clampLines={clampLines}
               />
             ) : (
               <EmptyState />

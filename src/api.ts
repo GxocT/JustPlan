@@ -23,8 +23,6 @@ export const SETTINGS_KEYS = {
   lastActiveProject: "last_active_project",
   theme: "theme",
   language: "language",
-  clampEnabled: "board.clamp.enabled",
-  clampLines: "board.clamp.lines",
   agentPrompt: "board.agent.prompt",
   agentDispatchPrompt: "board.agent.dispatch.prompt",
 } as const;

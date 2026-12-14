@@ -38,9 +38,6 @@ interface SettingsScreenProps {
   // deployment mode, the unavailable state and the update-required state
   // from it.
   serverStatus: ServerStatusDto | null;
-  clampEnabled: boolean;
-  clampLines: number;
-  onClampChange(enabled: boolean, lines: number): void;
   agentPrompt: string;
   onAgentPromptChange(value: string): void;
   agentDispatchPrompt: string;
@@ -63,9 +60,6 @@ export function SettingsScreen({
   onLanguageChange,
   databasePath,
   serverStatus,
-  clampEnabled,
-  clampLines,
-  onClampChange,
   agentPrompt,
   onAgentPromptChange,
   agentDispatchPrompt,
@@ -256,43 +250,6 @@ export function SettingsScreen({
                     </option>
                   ))}
                 </select>
-              </div>
-
-              <div className="min-w-0">
-                {/* A native switch keeps keyboard and screen-reader
-                    semantics, the pattern the Agent Integration switch
-                    uses. */}
-                <label className="flex w-fit cursor-pointer items-center gap-3 text-sm">
-                  <input
-                    type="checkbox"
-                    {...{ switch: "" }}
-                    checked={clampEnabled}
-                    onChange={(e) => onClampChange(e.target.checked, clampLines)}
-                    className="size-4 accent-accent"
-                  />
-                  {t("settings.general.clampEnabled")}
-                </label>
-                <div className="mt-3 flex items-center gap-3">
-                  <label htmlFor="settings-clamp-lines" className="text-xs text-muted">
-                    {t("settings.general.clampLines")}
-                  </label>
-                  {/* Native range: even steps only, native keyboard and pointer. */}
-                  <input
-                    id="settings-clamp-lines"
-                    type="range"
-                    min={2}
-                    max={16}
-                    step={2}
-                    value={clampLines}
-                    aria-valuetext={t("settings.general.clampUnit", String(clampLines))}
-                    onChange={(e) => onClampChange(clampEnabled, Number(e.target.value))}
-                    className="clamp-slider w-56"
-                  />
-                  {/* The readout carries the value in ordinary DOM content. */}
-                  <span className="text-sm text-ink tabular-nums">
-                    {t("settings.general.clampUnit", String(clampLines))}
-                  </span>
-                </div>
               </div>
 
               {serverStatus && (

@@ -25,6 +25,7 @@ export const ru: Catalog = {
   "agent.status.succeeded": "Успешно завершено",
   "agent.status.failed": "Завершено с ошибкой",
   "agent.status.interrupted": "Прервано",
+  "agent.status.notDispatched": "Запустить агент",
   "agent.approval.title": "Запрос разрешения",
   "agent.approval.action": "Действие",
   "agent.approval.resources": "Ресурсы",
@@ -79,12 +80,6 @@ export const ru: Catalog = {
   "detail.attachment.unsupported": "Принимаются только изображения PNG, JPEG и WebP.",
   "detail.attachment.cap": "Задача вмещает не более 10 изображений.",
   "detail.attachment.failed": "Не удалось добавить изображение. Повторите попытку.",
-  "settings.general.clampEnabled": "Обрезать описания карточек",
-  "settings.general.clampLines": "Строк",
-  "settings.general.clampUnit": (n: string) => {
-    const v = Number(n);
-    return `${v} ${v % 10 === 2 || v % 10 === 4 ? "строки" : "строк"}`;
-  },
   "detail.delete": "Удалить задачу",
   "projectSettings.title": "Настройки проекта",
   "projectSettings.nameLabel": "Название",
