@@ -20,6 +20,7 @@ use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex, MutexGuard};
 use std::thread::JoinHandle;
 
+use justplan_core::attachments::MAX_ATTACHMENT_BODY_BYTES;
 use justplan_core::mcp::http::{
     self, ENDPOINT_PATH, MAX_BODY_BYTES, MAX_HEADER_BYTES, SOCKET_TIMEOUT,
 };
@@ -283,7 +284,7 @@ fn serve_connection(
             let _ = http::write_response(stream, 405, None, &[("Allow", "POST")], b"");
             return;
         }
-        let (status, payload) = match read_body(stream, &head, &buffered) {
+        let (status, payload) = match read_body(stream, &head, &buffered, body_cap(operation)) {
             Ok(body) => api::handle(state, operation, &body),
             Err((status, message)) => api::rejection(status, &message),
         };
@@ -329,6 +330,17 @@ fn drain_body(stream: &mut TcpStream, head: &RequestHead, buffered: &[u8]) {
     let _ = std::io::copy(&mut limited, &mut std::io::sink());
 }
 
+/// The body cap for one API operation: the 2 MiB default everywhere, and the
+/// attachment-derived cap on the two operations that carry image batches. The
+/// cap comes from the same core constant the storage validation uses, so the
+/// wire limit and the rule can never drift apart.
+fn body_cap(operation: &str) -> usize {
+    match operation {
+        "task_add" | "task_attachment_add" => MAX_ATTACHMENT_BODY_BYTES,
+        _ => MAX_BODY_BYTES,
+    }
+}
+
 /// Reads the declared body for the API route. The bytes the head reader
 /// already buffered are consumed first; anything past `Content-Length` is
 /// ignored, because one request per connection is the only contract.
@@ -336,6 +348,7 @@ fn read_body(
     stream: &mut TcpStream,
     head: &RequestHead,
     buffered: &[u8],
+    cap: usize,
 ) -> Result<Vec<u8>, (u16, String)> {
     let length = match head.header("Content-Length") {
         Some(value) => value
@@ -343,7 +356,7 @@ fn read_body(
             .map_err(|_| (400, "invalid Content-Length".to_string()))?,
         None => 0,
     };
-    if length > MAX_BODY_BYTES {
+    if length > cap {
         return Err((413, "request body too large".to_string()));
     }
     let body_start = head_end(buffered).unwrap_or(buffered.len());
@@ -766,6 +779,54 @@ mod tests {
             "stop returned before the in-flight request finished"
         );
         assert!(client.join().unwrap().starts_with("HTTP/1.1 200 OK"));
+    }
+
+    #[test]
+    fn the_body_cap_is_per_operation() {
+        let handle = start_with(Arc::new(Echo));
+        let addr = handle.addr();
+
+        // A normal operation still stops at the 2 MiB default: the cap is
+        // checked against the declared length, so the head alone is enough
+        // to trigger the 413 — and keeping the body unwritten keeps the
+        // connection clean instead of resetting a mid-flight write.
+        let response = round_trip(
+            addr,
+            &format!(
+                "POST /api/project_list HTTP/1.1\r\nAuthorization: Bearer {TOKEN}\r\nContent-Length: {}\r\n\r\n",
+                2 * 1024 * 1024 + 1
+            ),
+        );
+        assert!(response.starts_with("HTTP/1.1 413"), "{response}");
+
+        // The array-carrying operations get the attachment-derived cap: a
+        // 15 MiB body passes the cap and reaches the dispatch (rejected as
+        // a malformed call, but not as oversized).
+        let under = format!(r#"{{"pad":"{}"}}"#, "x".repeat(15 * 1024 * 1024));
+        let response = round_trip(
+            addr,
+            &format!(
+                "POST /api/task_add HTTP/1.1\r\nAuthorization: Bearer {TOKEN}\r\nContent-Length: {}\r\n\r\n{under}",
+                under.len()
+            ),
+        );
+        assert!(
+            !response.starts_with("HTTP/1.1 413"),
+            "a 15 MiB body must pass the task_add cap: {}",
+            &response[..response.len().min(120)]
+        );
+
+        // The same operation over the cap is still rejected with 413, again
+        // on the declared length alone.
+        let response = round_trip(
+            addr,
+            &format!(
+                "POST /api/task_attachment_add HTTP/1.1\r\nAuthorization: Bearer {TOKEN}\r\nContent-Length: {}\r\n\r\n",
+                17 * 1024 * 1024
+            ),
+        );
+        assert!(response.starts_with("HTTP/1.1 413"), "{response}");
+        handle.stop();
     }
 
     #[test]

@@ -11,7 +11,7 @@
 
 use justplan_core::agent_mappings;
 use justplan_core::{
-    projects, revision, settings, tasks, week,
+    attachments, projects, revision, settings, tasks, week,
 };
 use justplan_protocol::{ApiErrorDto, DatabaseInfoDto};
 use rusqlite::Connection;
@@ -88,6 +88,10 @@ fn call(state: &ServerState, operation: &str, args: &Map<String, Value>) -> Resu
             let status = arg_str(args, "status")?;
             let title = arg_str(args, "title")?;
             let description = arg_str(args, "description")?;
+            // The optional image batch rides along with the creation: the
+            // task and its images commit as one operation. Absent means
+            // none, so today's callers keep working.
+            let images = arg_str_array(args, "images")?;
             mutate(db, |conn| {
                 json(tasks::add_task(
                     conn,
@@ -95,6 +99,7 @@ fn call(state: &ServerState, operation: &str, args: &Map<String, Value>) -> Resu
                     &status,
                     &title,
                     &description,
+                    &images,
                 )?)
             })
         }
@@ -122,6 +127,28 @@ fn call(state: &ServerState, operation: &str, args: &Map<String, Value>) -> Resu
                     target_index,
                 )?)
             })
+        }
+        // The task attachments: a listing carries metadata only, the bytes
+        // travel solely through the on-demand read, and the mutating pair
+        // runs inside `mutate()` so the revision advances with them.
+        "task_attachment_list" => {
+            let task_id = arg_id(args, "task_id")?;
+            db.with(|conn| json(attachments::list_for_task(conn, task_id)?))
+        }
+        "task_attachment_get" => {
+            let task_id = arg_id(args, "task_id")?;
+            let attachment_id = arg_id(args, "attachment_id")?;
+            db.with(|conn| json(attachments::get(conn, task_id, attachment_id)?))
+        }
+        "task_attachment_add" => {
+            let task_id = arg_id(args, "task_id")?;
+            let images = arg_str_array(args, "images")?;
+            mutate(db, |conn| json(attachments::add_many(conn, task_id, &images)?))
+        }
+        "task_attachment_delete" => {
+            let task_id = arg_id(args, "task_id")?;
+            let attachment_id = arg_id(args, "attachment_id")?;
+            mutate(db, |conn| json(attachments::delete(conn, task_id, attachment_id)?))
         }
         "board_get" => {
             let project_id = arg_id(args, "project_id")?;
@@ -236,6 +263,26 @@ fn arg_id(args: &Map<String, Value>, key: &str) -> Result<i64, String> {
     args.get(key)
         .and_then(Value::as_i64)
         .ok_or_else(|| format!("argument {key} must be an integer"))
+}
+
+/// A string array argument; absent or null reads as an empty array, so the
+/// image batches stay optional for their operations.
+fn arg_str_array(args: &Map<String, Value>, key: &str) -> Result<Vec<String>, String> {
+    match args.get(key) {
+        None | Some(Value::Null) => Ok(Vec::new()),
+        Some(Value::Array(items)) => {
+            let mut values = Vec::with_capacity(items.len());
+            for item in items {
+                values.push(
+                    item.as_str()
+                        .ok_or_else(|| format!("argument {key} must be an array of strings"))?
+                        .to_string(),
+                );
+            }
+            Ok(values)
+        }
+        Some(_) => Err(format!("argument {key} must be an array of strings")),
+    }
 }
 
 
@@ -429,6 +476,255 @@ mod tests {
         handle.stop();
     }
 
+    /// A minimal PNG data URL: the 8-byte PNG signature, sniffable as
+    /// image/png whatever the header claims.
+    const PNG_URL: &str = "data:image/png;base64,iVBORw0KGgo=";
+    /// A minimal JPEG data URL: the start-of-image marker plus one byte.
+    const JPEG_URL: &str = "data:image/jpeg;base64,/9j/4A==";
+
+    #[test]
+    fn the_task_attachment_operations_round_trip() {
+        let (handle, state) = serve("api-attachments");
+        let addr = handle.addr();
+        let (_, project) = post(addr, "project_add", json!({ "name": "Garden" }));
+        let project_id = project["id"].as_i64().unwrap();
+        let (_, task) = post(
+            addr,
+            "task_add",
+            json!({ "project_id": project_id, "status": "todo", "title": "Water", "description": "Can" }),
+        );
+        let task_id = task["id"].as_i64().unwrap();
+        let (_, other_task) = post(
+            addr,
+            "task_add",
+            json!({ "project_id": project_id, "status": "todo", "title": "Mow", "description": "Lawn" }),
+        );
+        let other_id = other_task["id"].as_i64().unwrap();
+        let revision_before = state.db.with(revision::current).unwrap();
+
+        // A successful batch advances the revision by exactly one and
+        // answers with the metadata, in the order sent.
+        let (status, added) = post(
+            addr,
+            "task_attachment_add",
+            json!({ "task_id": task_id, "images": [PNG_URL, JPEG_URL] }),
+        );
+        assert!(status.starts_with("HTTP/1.1 200"), "{status}: {added}");
+        let added = added.as_array().unwrap();
+        assert_eq!(added.len(), 2);
+        assert_eq!(added[0]["position"], json!(0));
+        assert_eq!(added[1]["position"], json!(1));
+        assert_eq!(added[0]["taskId"], json!(task_id));
+        assert_eq!(added[0]["mime"], json!("image/png"));
+        assert_eq!(added[1]["mime"], json!("image/jpeg"));
+        assert_eq!(added[0]["byteSize"], json!(8));
+        // Metadata only: no content in any list shape.
+        assert!(added[0].get("data").is_none());
+        assert!(added[0].get("content").is_none());
+        assert_eq!(
+            state.db.with(revision::current).unwrap(),
+            revision_before + 1
+        );
+        let first_id = added[0]["id"].as_i64().unwrap();
+        let second_id = added[1]["id"].as_i64().unwrap();
+
+        // The listing returns the metadata in order; reads leave the
+        // revision alone.
+        let (status, listed) =
+            post(addr, "task_attachment_list", json!({ "task_id": task_id }));
+        assert!(status.starts_with("HTTP/1.1 200"), "{status}: {listed}");
+        let listed = listed.as_array().unwrap();
+        assert_eq!(listed.len(), 2);
+        assert_eq!(listed[0]["id"], json!(first_id));
+        assert_eq!(listed[1]["id"], json!(second_id));
+        assert!(listed[0].get("data").is_none());
+
+        // One image is read on demand, as its stored data URL.
+        let (status, url) = post(
+            addr,
+            "task_attachment_get",
+            json!({ "task_id": task_id, "attachment_id": first_id }),
+        );
+        assert!(status.starts_with("HTTP/1.1 200"), "{status}: {url}");
+        assert_eq!(url, json!(PNG_URL));
+        assert_eq!(
+            state.db.with(revision::current).unwrap(),
+            revision_before + 1
+        );
+
+        // A cross-task read is refused: the image of one task requested
+        // through another task's identifier is not found.
+        let (status, body) = post(
+            addr,
+            "task_attachment_get",
+            json!({ "task_id": other_id, "attachment_id": second_id }),
+        );
+        assert!(status.starts_with("HTTP/1.1 400"), "{status}: {body}");
+        assert_eq!(
+            body["error"],
+            json!(format!("attachment {second_id} not found"))
+        );
+
+        // Removal takes effect at once: the remaining image keeps its
+        // content and renumbers without a gap.
+        let (status, _) = post(
+            addr,
+            "task_attachment_delete",
+            json!({ "task_id": task_id, "attachment_id": first_id }),
+        );
+        assert!(status.starts_with("HTTP/1.1 200"), "{status}");
+        let (status, listed) =
+            post(addr, "task_attachment_list", json!({ "task_id": task_id }));
+        assert!(status.starts_with("HTTP/1.1 200"), "{status}: {listed}");
+        let listed = listed.as_array().unwrap();
+        assert_eq!(listed.len(), 1);
+        assert_eq!(listed[0]["id"], json!(second_id));
+        assert_eq!(listed[0]["position"], json!(0));
+        // The delete advanced the revision once more; the reads did not.
+        assert_eq!(
+            state.db.with(revision::current).unwrap(),
+            revision_before + 2
+        );
+
+        // Removing the same image again is not found, and the failed
+        // calls change nothing.
+        let (status, body) = post(
+            addr,
+            "task_attachment_delete",
+            json!({ "task_id": task_id, "attachment_id": first_id }),
+        );
+        assert!(status.starts_with("HTTP/1.1 400"), "{status}: {body}");
+        assert_eq!(
+            body["error"],
+            json!(format!("attachment {first_id} not found"))
+        );
+        let (status, body) = post(
+            addr,
+            "task_attachment_add",
+            json!({ "task_id": 9999, "images": [PNG_URL] }),
+        );
+        assert!(status.starts_with("HTTP/1.1 400"), "{status}: {body}");
+        assert_eq!(body["error"], json!("task 9999 not found"));
+        let (status, listed) =
+            post(addr, "task_attachment_list", json!({ "task_id": task_id }));
+        assert_eq!(listed.as_array().unwrap().len(), 1);
+        assert_eq!(
+            state.db.with(revision::current).unwrap(),
+            revision_before + 2
+        );
+
+        handle.stop();
+    }
+
+    #[test]
+    fn a_rejected_batch_stores_nothing_and_leaves_the_revision_alone() {
+        let (handle, state) = serve("api-attachments-atomic");
+        let addr = handle.addr();
+        let (_, project) = post(addr, "project_add", json!({ "name": "Garden" }));
+        let project_id = project["id"].as_i64().unwrap();
+        let (_, task) = post(
+            addr,
+            "task_add",
+            json!({ "project_id": project_id, "status": "todo", "title": "Water", "description": "Can" }),
+        );
+        let task_id = task["id"].as_i64().unwrap();
+        let revision_before = state.db.with(revision::current).unwrap();
+
+        // The fourth of five images is not a supported format: the call is
+        // rejected and the task's image set is exactly what it was before.
+        let (status, body) = post(
+            addr,
+            "task_attachment_add",
+            json!({
+                "task_id": task_id,
+                // "R0lGODlh" decodes to the GIF signature — valid base64,
+                // content the attachment rules do not accept.
+                "images": [PNG_URL, PNG_URL, PNG_URL, "data:image/gif;base64,R0lGODlh", PNG_URL],
+            }),
+        );
+        assert!(status.starts_with("HTTP/1.1 400"), "{status}: {body}");
+        assert_eq!(body["error"], json!("image 4 is not a supported image"));
+        let (status, listed) =
+            post(addr, "task_attachment_list", json!({ "task_id": task_id }));
+        assert_eq!(listed.as_array().unwrap().len(), 0);
+        assert_eq!(state.db.with(revision::current).unwrap(), revision_before);
+
+        handle.stop();
+    }
+
+    #[test]
+    fn task_add_carries_an_optional_image_batch() {
+        let (handle, _state) = serve("api-task-add-images");
+        let addr = handle.addr();
+        let (_, project) = post(addr, "project_add", json!({ "name": "Garden" }));
+        let project_id = project["id"].as_i64().unwrap();
+
+        // With images: the task and its images become retrievable
+        // together, in the order they were sent.
+        let (status, task) = post(
+            addr,
+            "task_add",
+            json!({
+                "project_id": project_id,
+                "status": "todo",
+                "title": "Water",
+                "description": "Can",
+                "images": [PNG_URL, JPEG_URL],
+            }),
+        );
+        assert!(status.starts_with("HTTP/1.1 200"), "{status}: {task}");
+        let task_id = task["id"].as_i64().unwrap();
+        let (status, listed) =
+            post(addr, "task_attachment_list", json!({ "task_id": task_id }));
+        assert!(status.starts_with("HTTP/1.1 200"), "{status}: {listed}");
+        let listed = listed.as_array().unwrap();
+        assert_eq!(listed.len(), 2);
+        assert_eq!(listed[0]["position"], json!(0));
+        assert_eq!(listed[0]["mime"], json!("image/png"));
+        assert_eq!(listed[1]["position"], json!(1));
+        assert_eq!(listed[1]["mime"], json!("image/jpeg"));
+
+        // Without the argument: behaves exactly as before — no images.
+        let (status, plain) = post(
+            addr,
+            "task_add",
+            json!({ "project_id": project_id, "status": "todo", "title": "Mow", "description": "Lawn" }),
+        );
+        assert!(status.starts_with("HTTP/1.1 200"), "{status}: {plain}");
+        let plain_id = plain["id"].as_i64().unwrap();
+        let (status, listed) =
+            post(addr, "task_attachment_list", json!({ "task_id": plain_id }));
+        assert!(status.starts_with("HTTP/1.1 200"), "{status}: {listed}");
+        assert_eq!(listed.as_array().unwrap().len(), 0);
+
+        // A rejected image prevents the creation: the error names the
+        // element and the board is unchanged.
+        let (status, body) = post(
+            addr,
+            "task_add",
+            json!({
+                "project_id": project_id,
+                "status": "todo",
+                "title": "Ghost",
+                "description": "Never",
+                "images": [PNG_URL, "data:image/png;base64,@@@@"],
+            }),
+        );
+        assert!(status.starts_with("HTTP/1.1 400"), "{status}: {body}");
+        assert_eq!(body["error"], json!("image 2 is not valid base64"));
+        let (status, board) = post(addr, "board_get", json!({ "project_id": project_id }));
+        assert!(status.starts_with("HTTP/1.1 200"), "{status}: {board}");
+        let on_board: usize = board["columns"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .map(|column| column["tasks"].as_array().unwrap().len())
+            .sum();
+        assert_eq!(on_board, 2);
+
+        handle.stop();
+    }
+
     #[test]
     fn the_dispatch_target_resolves_through_the_api() {
         let (handle, state) = serve("api-dispatch-target");
@@ -516,7 +812,7 @@ mod tests {
         // wording of its own.
         let expected = state
             .db
-            .with(|conn| tasks::add_task(conn, project_id, "todo", "  ", "D"))
+            .with(|conn| tasks::add_task(conn, project_id, "todo", "  ", "D", &[]))
             .unwrap_err();
         assert_eq!(body["error"], json!(expected));
 
