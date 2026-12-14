@@ -734,7 +734,11 @@ export default function App() {
   ): Promise<string | null> {
     if (!detail) return null;
     if (detail.mode === "create") {
-      return createTask(title, description, detail.targetStatus, images);
+      // A successful creation closes the overlay like an edit save does; a
+      // refused one keeps the view open with its fields and pending images.
+      const failure = await createTask(title, description, detail.targetStatus, images);
+      if (failure === null) setDetail(null);
+      return failure;
     }
     try {
       await api.updateTask(detail.task.id, title, description);
