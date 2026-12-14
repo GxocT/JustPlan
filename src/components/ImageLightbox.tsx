@@ -1,4 +1,5 @@
 import { useEffect, useRef, useState } from "react";
+import { createPortal } from "react-dom";
 import { ChevronIcon, CloseIcon } from "./Icons";
 
 // Wheel-zoom bounds: half the fitted size up to five times it. The step is
@@ -22,14 +23,19 @@ interface ImageLightboxProps {
 }
 
 // The preview is a full-viewport lightbox, not a card-sized dialog: a
-// `<dialog>` is `position: absolute` by default, so a nested preview
-// positioned itself against the detail card and a large image extended past
-// the viewport, scrolling the window. `fixed inset-0` anchors the box to the
-// viewport whatever DOM it sits in, and `overflow-hidden` keeps every pixel
-// of the image — fitted or zoomed — inside the clipped stage, so the window
-// can never scroll. It is still a nested modal dialog — the same pattern the
-// delete confirmation uses — so Escape closes the lightbox only and the
-// detail view stays open underneath with its fields unchanged.
+// `<dialog>` is `position: absolute` by default, so a preview rendered
+// against the detail card left a large image extending past the viewport,
+// scrolling the window. `fixed inset-0` anchors the box to the viewport, and
+// `overflow-hidden` keeps every pixel of the image — fitted or zoomed —
+// inside the clipped stage, so the window can never scroll. Escape closes the
+// lightbox only; the detail view stays open underneath with its fields
+// unchanged.
+//
+// The dialog portals to <body> instead of rendering inside the detail dialog:
+// `fixed` resolves against the nearest transformed ancestor, and the dialog
+// entry animation leaves the detail dialog carrying an identity transform —
+// enough to become that containing block and shrink the lightbox to the card's
+// box. The body carries no transform, so the fixed box is the viewport again.
 export function ImageLightbox({
   urls,
   index,
@@ -128,16 +134,27 @@ export function ImageLightbox({
     if (dragRef.current?.pointerId === e.pointerId) dragRef.current = null;
   }
 
-  return (
+  return createPortal(
     <dialog
       ref={ref}
-      onClose={onClose}
+      onClose={(event) => {
+        // The close event bubbles, and a portal carries DOM events up the
+        // React tree: unhandled, the preview's close would reach the detail
+        // dialog's onClose and tear the whole detail view down with it.
+        event.stopPropagation();
+        onClose();
+      }}
       // Light dismiss: a viewport-filling dialog has no outside for the
       // native light-dismiss to catch, so Escape comes from the dialog and
       // the darkened-area click from the stage below.
       {...({ closedby: "any" } as object)}
       aria-label={closeLabel}
-      className="lightbox fixed inset-0 m-0 overflow-hidden bg-black/70"
+      // Two UA dialog rules fight a viewport-filling box: width/height
+      // fit-content would make it image-sized in the corner (h-full and
+      // w-full override them), and max-width/max-height of
+      // calc(100% - 6px - 2em) would shave 38px off the right and bottom
+      // (max-w-none and max-h-none remove the cap).
+      className="lightbox fixed inset-0 m-0 h-full w-full max-w-none max-h-none overflow-hidden bg-black/70"
       onWheel={handleWheel}
       onKeyDown={handleKeyDown}
     >
@@ -212,6 +229,7 @@ export function ImageLightbox({
           </p>
         </>
       )}
-    </dialog>
+    </dialog>,
+    document.body,
   );
 }

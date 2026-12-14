@@ -234,6 +234,12 @@ export function TaskDetail({ detail, onClose, onSave, onDelete }: TaskDetailProp
     <dialog
       ref={dialogRef}
       onClose={onClose}
+      // The engine delivers the cancel event to every open modal dialog, so
+      // while the preview is stacked on top the detail refuses it: Escape
+      // belongs to the lightbox, and the detail stays put underneath.
+      onCancel={(e) => {
+        if (previewIndex !== null) e.preventDefault();
+      }}
       // Light dismiss: backdrop clicks close the dialog natively.
       {...({ closedby: "any" } as object)}
       aria-labelledby="detail-title-label"
