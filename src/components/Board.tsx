@@ -47,8 +47,6 @@ interface BoardProps {
   onMenuDelete(taskId: number): void;
   onAgentDispatch(taskId: number, promptText: string): void;
   onAgentInterrupt(taskId: number): void;
-  clampEnabled: boolean;
-  clampLines: number;
 }
 
 // The busy rule: a running session or pending approvals — dispatch does
@@ -191,8 +189,6 @@ export function Board({
   onMenuDelete,
   onAgentDispatch,
   onAgentInterrupt,
-  clampEnabled,
-  clampLines,
 }: BoardProps) {
   const sensors = useSensors(
     useSensor(PointerSensor, { activationConstraint: { distance: 6 } }),
@@ -394,15 +390,8 @@ export function Board({
       <div
         className="grid min-h-0 flex-1 gap-3 p-3"
         // One equal-width track per status row, so every column the table can
-        // hold stays side by side in a single row. The clamp line count
-        // travels as a CSS custom property so every card description picks it
-        // up without a class per column; `none` disables.
-        style={
-          {
-            gridTemplateColumns: `repeat(${board.columns.length}, minmax(0, 1fr))`,
-            "--card-clamp-lines": clampEnabled ? String(clampLines) : "none",
-          } as React.CSSProperties
-        }
+        // hold stays side by side in a single row.
+        style={{ gridTemplateColumns: `repeat(${board.columns.length}, minmax(0, 1fr))` }}
       >
         {board.columns.map((column, index) => (
           <BoardColumn
@@ -539,21 +528,7 @@ export function Board({
         }}
       >
         {activeTask && (
-          <div
-            className={cn(
-              "overflow-hidden rounded-xl border border-line bg-raised p-3 text-sm shadow-xl scale-[1.03]",
-              // The preview's bottom band follows the dragged card: cards with a
-              // description keep the normal padding under it, the rest end tighter.
-              activeTask.description !== null ? "pb-1.5" : "pb-0",
-            )}
-            // Same clamp var as the board root: the preview must match the
-            // landing card, not the CSS fallback.
-            style={
-              {
-                "--card-clamp-lines": clampEnabled ? String(clampLines) : "none",
-              } as React.CSSProperties
-            }
-          >
+          <div className="overflow-hidden rounded-xl border border-line bg-raised p-3 pb-1.5 text-sm shadow-xl scale-[1.03]">
             {/* The preview carries the status display for visual parity; its
                 buttons render inert because the handlers are omitted. */}
             <TaskCardSurface
@@ -702,9 +677,9 @@ interface CardProps {
 }
 
 // Presentational card body, shared by the sortable card and the drag preview.
-// The title sits in a sunken header band; when a description follows, a 1px
-// divider in the card's border tone separates the two. The description keeps
-// the line breaks the user entered.
+// The title sits in a sunken header band; below it runs the dispatch status
+// row. Cards render no description on purpose — descriptions live in the task
+// detail view.
 interface TaskCardSurfaceProps {
   task: TaskDto;
   // Agent wiring; the drag preview copy omits the handlers, so the button
@@ -727,7 +702,6 @@ function TaskCardSurface({
 }: TaskCardSurfaceProps) {
   const view = agentView(agentStatus, agentError);
   const running = view.state === "running";
-  const showDescription = task.description !== null;
   return (
     <>
       <div className="-mx-3 -mt-3 flex items-center gap-2 border-b border-line bg-sunken px-3 py-1.5 text-sm font-semibold text-ink">
@@ -747,12 +721,7 @@ function TaskCardSurface({
           </button>
         )}
       </div>
-      <div
-        className={cn(
-          "flex items-center gap-1.5 px-3 pt-1.5 pb-1",
-          showDescription && "border-b border-line pb-1.5",
-        )}
-      >
+      <div className="flex h-[26px] items-center gap-1.5 px-3">
         <span
           aria-hidden="true"
           className={cn("size-1.5 shrink-0 rounded-full", AGENT_DOT_CLASSES[view.state])}
@@ -760,7 +729,7 @@ function TaskCardSurface({
         <span
           title={view.label}
           className={cn(
-            "truncate text-xs",
+            "truncate text-xs leading-none",
             view.state === "failed" || view.state === "error"
               ? "text-danger"
               : "text-muted",
@@ -783,7 +752,7 @@ function TaskCardSurface({
               e.stopPropagation();
               onAgentMenu?.(e);
             }}
-            className="ml-auto grid size-7 shrink-0 cursor-pointer place-items-center rounded-lg text-muted hover:bg-raised hover:text-ink"
+            className="ml-auto grid size-6 shrink-0 cursor-pointer place-items-center rounded-lg text-muted hover:bg-raised hover:text-ink"
           >
             {agentChecked ? (
               <CheckIcon className="size-5" />
@@ -793,13 +762,6 @@ function TaskCardSurface({
           </button>
         )}
       </div>
-      {showDescription && (
-        // The clamp box must stay exactly N × --card-desc-leading tall, so the
-        // vertical spacing lives in margins, not padding (see .card-clamp).
-        <div className="card-clamp mt-2 mb-1.5 text-[13px] leading-[var(--card-desc-leading)] whitespace-pre-wrap break-words text-muted">
-          {task.description}
-        </div>
-      )}
     </>
   );
 }
@@ -819,7 +781,6 @@ function TaskCard({
     id: task.id,
     data: { status: task.status },
   });
-  const showDescription = task.description !== null;
 
   return (
     <article
@@ -848,10 +809,7 @@ function TaskCard({
         // without it the `overflow-hidden` below (which zeroes the automatic
         // min-height) lets flex shrink the card instead of overflowing, killing
         // the column scroll.
-        "shrink-0 cursor-grab touch-none overflow-hidden rounded-xl border border-line bg-raised p-3 text-sm active:cursor-grabbing",
-        // Cards with a description keep the normal band under it; the rest end
-        // tighter at the status row.
-        showDescription ? "pb-1.5" : "pb-0",
+        "shrink-0 cursor-grab touch-none overflow-hidden rounded-xl border border-line bg-raised p-3 pb-1.5 text-sm active:cursor-grabbing",
         isDragging && "opacity-40",
         // Invisible, not removed: dnd-kit still measures this rect as the drop
         // animation's landing point, but only the preview should be visible.
