@@ -73,6 +73,8 @@ export const ru: Catalog = {
   "detail.attachment.remove": "Удалить изображение",
   "detail.attachment.open": "Открыть изображение",
   "detail.attachment.previewClose": "Закрыть предпросмотр",
+  "detail.attachment.previewPrev": "Предыдущее изображение",
+  "detail.attachment.previewNext": "Следующее изображение",
   "detail.attachment.tooLarge": "Изображение больше 1 МиБ.",
   "detail.attachment.unsupported": "Принимаются только изображения PNG, JPEG и WebP.",
   "detail.attachment.cap": "Задача вмещает не более 10 изображений.",

@@ -68,6 +68,8 @@ const catalog = {
   "detail.attachment.remove": "Remove image",
   "detail.attachment.open": "Open image",
   "detail.attachment.previewClose": "Close preview",
+  "detail.attachment.previewPrev": "Previous image",
+  "detail.attachment.previewNext": "Next image",
   "detail.attachment.tooLarge": "An image is larger than 1 MiB.",
   "detail.attachment.unsupported": "Only PNG, JPEG and WebP images are accepted.",
   "detail.attachment.cap": "A task holds at most 10 images.",

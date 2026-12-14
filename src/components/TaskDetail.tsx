@@ -4,6 +4,7 @@ import { prepareAttachmentFile } from "../image";
 import { useT } from "../i18n";
 import type { AttachmentDto, TaskDto } from "../types";
 import { CloseIcon, PlusIcon, TrashIcon } from "./Icons";
+import { ImageLightbox } from "./ImageLightbox";
 
 // App state driving the overlay: edit an existing task, or create a new one
 // in the column the "+" or the board context menu named. There is no close
@@ -62,7 +63,10 @@ export function TaskDetail({ detail, onClose, onSave, onDelete }: TaskDetailProp
   const [pending, setPending] = useState<{ key: number; url: string }[]>([]);
   const pendingKey = useRef(1);
   const [imageError, setImageError] = useState<string | null>(null);
-  const [previewUrl, setPreviewUrl] = useState<string | null>(null);
+  // The lightbox opens on a strip position; null keeps it closed. The
+  // component mounts fresh on every open, so its internal state (position,
+  // zoom, pan) starts over each time.
+  const [previewIndex, setPreviewIndex] = useState<number | null>(null);
   const [busy, setBusy] = useState(false);
 
   // (Re)reads the stored set and every image's content: the persisted state
@@ -94,6 +98,15 @@ export function TaskDetail({ detail, onClose, onSave, onDelete }: TaskDetailProp
   // shifts between states.
   const canSave = title.trim() !== "";
   const atCap = stored.length + pending.length >= MAX_IMAGES;
+
+  // The lightbox reads the URLs already in memory: the strip's stored
+  // contents in position order, then the pending items. A stored entry is
+  // undefined only while reload's content fetches are in flight; the
+  // lightbox shows its image area empty until the data URL arrives.
+  const previewUrls: (string | undefined)[] = [
+    ...stored.map((attachment) => contents[attachment.id]),
+    ...pending.map((item) => item.url),
+  ];
 
   function handleSubmit(e: React.FormEvent) {
     e.preventDefault();
@@ -202,22 +215,6 @@ export function TaskDetail({ detail, onClose, onSave, onDelete }: TaskDetailProp
     }
   }
 
-  // A thumbnail opens the preview: the fetched content when it is here, one
-  // on-demand read otherwise.
-  async function openStoredPreview(id: number) {
-    const known = contents[id];
-    if (known !== undefined) {
-      setPreviewUrl(known);
-      return;
-    }
-    if (taskId === null) return;
-    try {
-      setPreviewUrl(await api.getTaskAttachment(taskId, id));
-    } catch (error) {
-      setImageError(mapAttachmentError(error, t));
-    }
-  }
-
   function removeTile(item: { kind: "stored"; attachment: AttachmentDto } | { kind: "pending"; key: number }, label: string) {
     return (
       <button
@@ -298,11 +295,11 @@ export function TaskDetail({ detail, onClose, onSave, onDelete }: TaskDetailProp
           {/* The attachment strip: present in both states, empty tasks
               included; the add tile closes the row and is inert at the cap. */}
           <div className="flex flex-wrap gap-2 p-2">
-            {stored.map((attachment) => (
+            {stored.map((attachment, index) => (
               <div key={attachment.id} className="relative">
                 <button
                   type="button"
-                  onClick={() => void openStoredPreview(attachment.id)}
+                  onClick={() => setPreviewIndex(index)}
                   aria-label={t("detail.attachment.open")}
                   className="detail-focus block size-18 overflow-hidden rounded-lg border border-line bg-raised"
                 >
@@ -317,11 +314,11 @@ export function TaskDetail({ detail, onClose, onSave, onDelete }: TaskDetailProp
                 {removeTile({ kind: "stored", attachment }, t("detail.attachment.remove"))}
               </div>
             ))}
-            {pending.map((item) => (
+            {pending.map((item, index) => (
               <div key={item.key} className="relative">
                 <button
                   type="button"
-                  onClick={() => setPreviewUrl(item.url)}
+                  onClick={() => setPreviewIndex(stored.length + index)}
                   aria-label={t("detail.attachment.open")}
                   className="detail-focus block size-18 overflow-hidden rounded-lg border border-line bg-raised"
                 >
@@ -412,54 +409,16 @@ export function TaskDetail({ detail, onClose, onSave, onDelete }: TaskDetailProp
         </dialog>
       )}
 
-      {previewUrl !== null && (
-        <ImagePreview
-          url={previewUrl}
+      {previewIndex !== null && (
+        <ImageLightbox
+          urls={previewUrls}
+          index={previewIndex}
           closeLabel={t("detail.attachment.previewClose")}
-          onClose={() => setPreviewUrl(null)}
+          prevLabel={t("detail.attachment.previewPrev")}
+          nextLabel={t("detail.attachment.previewNext")}
+          onClose={() => setPreviewIndex(null)}
         />
       )}
-    </dialog>
-  );
-}
-
-// The nested preview: a second <dialog> — the same pattern the delete
-// confirmation uses — so Escape closes the preview only and the detail view
-// stays open underneath with its fields unchanged.
-function ImagePreview({
-  url,
-  closeLabel,
-  onClose,
-}: {
-  url: string;
-  closeLabel: string;
-  onClose(): void;
-}) {
-  const ref = useRef<HTMLDialogElement>(null);
-
-  useEffect(() => {
-    ref.current?.showModal();
-  }, []);
-
-  return (
-    <dialog
-      ref={ref}
-      onClose={onClose}
-      {...({ closedby: "any" } as object)}
-      aria-label={closeLabel}
-      className="m-auto rounded-xl border border-line bg-sunken p-1 shadow-xl backdrop:bg-black/60"
-    >
-      {/* The image keeps its aspect ratio within 90vw/85vh of the viewport. */}
-      <img src={url} alt="" className="block max-h-[85vh] max-w-[90vw] object-contain" />
-      <button
-        type="button"
-        onClick={() => ref.current?.close()}
-        aria-label={closeLabel}
-        title={closeLabel}
-        className="detail-focus absolute -top-2 -right-2 grid size-6 place-items-center rounded-full border border-line bg-raised text-ink shadow"
-      >
-        <CloseIcon className="size-3.5" />
-      </button>
     </dialog>
   );
 }
