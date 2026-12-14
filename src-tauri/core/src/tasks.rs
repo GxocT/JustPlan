@@ -76,17 +76,45 @@ fn tasks_in(conn: &Connection, project_id: i64, status: &str) -> Result<Vec<Task
 }
 
 /// Creates a task appended at the end of its column. Both title and
-/// description are mandatory; legacy NULL descriptions stay readable.
+/// description are mandatory; legacy NULL descriptions stay readable. The
+/// optional image batch commits together with the task row: every element
+/// is validated before the task exists, so a rejected image creates no task
+/// and an empty batch behaves exactly as before.
 pub fn add_task(
     conn: &Connection,
     project_id: i64,
     status: &str,
     title: &str,
     description: &str,
+    images: &[String],
 ) -> Result<TaskDto, String> {
     validate_status(conn, status)?;
     let title = validate_title(title)?;
     let description = validate_description(description)?;
+    // A new task starts empty: the cap applies to the batch alone.
+    let validated = crate::attachments::validate_batch(images, 0)?;
+    if validated.is_empty() {
+        return add_task_row(conn, project_id, status, &title, &description);
+    }
+    // A caller that already opened a transaction (the revision-bumping
+    // dispatch) owns the commit and the rollback; otherwise the task and
+    // its images form one unit of work.
+    if !conn.is_autocommit() {
+        return add_task_with_images(conn, project_id, status, &title, &description, &validated);
+    }
+    let tx = conn.unchecked_transaction().map_err(|e| e.to_string())?;
+    let task = add_task_with_images(&tx, project_id, status, &title, &description, &validated)?;
+    tx.commit().map_err(|e| e.to_string())?;
+    Ok(task)
+}
+
+fn add_task_row(
+    conn: &Connection,
+    project_id: i64,
+    status: &str,
+    title: &str,
+    description: &str,
+) -> Result<TaskDto, String> {
     conn.execute(
         "INSERT INTO tasks (project_id, title, description, status, position, created_at)
          SELECT ?1, ?2, ?3, ?4, COALESCE(MAX(position) + 1, 0), ?5 FROM tasks
@@ -95,6 +123,19 @@ pub fn add_task(
     )
     .map_err(|e| e.to_string())?;
     task_row(conn, conn.last_insert_rowid())
+}
+
+fn add_task_with_images(
+    conn: &Connection,
+    project_id: i64,
+    status: &str,
+    title: &str,
+    description: &str,
+    validated: &[crate::attachments::ValidatedAttachment],
+) -> Result<TaskDto, String> {
+    let task = add_task_row(conn, project_id, status, title, description)?;
+    crate::attachments::insert_batch(conn, task.id, 0, validated)?;
+    Ok(task)
 }
 
 pub fn update_task(
@@ -362,7 +403,7 @@ mod tests {
     #[test]
     fn create_update_delete_round_trip() {
         let (conn, project_id) = seeded_db("tasks-roundtrip");
-        let created = add_task(&conn, project_id, "todo", "Write draft", "with notes").unwrap();
+        let created = add_task(&conn, project_id, "todo", "Write draft", "with notes", &[]).unwrap();
         assert_eq!(created.title, "Write draft");
         assert_eq!(created.status, "todo");
         assert_eq!(created.position, 0);
@@ -377,11 +418,85 @@ mod tests {
         assert!(column_tasks(&board, "todo").is_empty());
     }
 
+    /// A data URL for the given bytes, declared as PNG.
+    fn png_url(bytes: &[u8]) -> String {
+        format!(
+            "data:image/png;base64,{}",
+            crate::projects::base64_encode(bytes)
+        )
+    }
+
+    fn png_bytes(tag: u8) -> Vec<u8> {
+        let mut data = b"\x89PNG\r\n\x1a\n".to_vec();
+        data.push(tag);
+        data
+    }
+
+    #[test]
+    fn creation_commits_the_task_and_its_images_together() {
+        let (conn, project_id) = seeded_db("tasks-create-images");
+        let created = add_task(
+            &conn,
+            project_id,
+            "todo",
+            "Water",
+            "Can",
+            &[png_url(&png_bytes(1)), png_url(&png_bytes(2))],
+        )
+        .unwrap();
+        // The task and both images become retrievable together, in order.
+        let listed = crate::attachments::list_for_task(&conn, created.id).unwrap();
+        assert_eq!(listed.len(), 2);
+        assert_eq!(
+            listed.iter().map(|a| a.position).collect::<Vec<_>>(),
+            [0, 1]
+        );
+        assert!(listed.iter().all(|a| a.task_id == created.id));
+    }
+
+    #[test]
+    fn a_rejected_image_creates_no_task() {
+        let (conn, project_id) = seeded_db("tasks-create-rejected");
+        // The second element is oversized: the error names image 2 and the
+        // board and the attachment table stay untouched.
+        let oversized = format!(
+            "data:image/png;base64,{}",
+            crate::projects::base64_encode(&vec![0; crate::attachments::MAX_ATTACHMENT_BYTES + 1])
+        );
+        let error = add_task(
+            &conn,
+            project_id,
+            "todo",
+            "Ghost",
+            "Never",
+            &[png_url(&png_bytes(1)), oversized],
+        )
+        .unwrap_err();
+        assert_eq!(error, "image 2 is larger than 1 MiB");
+        let board = get_board(&conn, project_id).unwrap();
+        assert!(column_tasks(&board, "todo").is_empty());
+        let stored: i64 = conn
+            .query_row("SELECT COUNT(*) FROM task_attachments", [], |row| {
+                row.get(0)
+            })
+            .unwrap();
+        assert_eq!(stored, 0);
+    }
+
+    #[test]
+    fn an_empty_batch_creates_the_task_with_no_images() {
+        let (conn, project_id) = seeded_db("tasks-create-empty");
+        let created = add_task(&conn, project_id, "todo", "Mow", "Lawn", &[]).unwrap();
+        assert!(crate::attachments::list_for_task(&conn, created.id)
+            .unwrap()
+            .is_empty());
+    }
+
     #[test]
     fn empty_titles_are_rejected_on_add_and_update() {
         let (conn, project_id) = seeded_db("titles");
-        assert!(add_task(&conn, project_id, "todo", "   ", "Notes").is_err());
-        let task = add_task(&conn, project_id, "todo", "Keep me", "Notes").unwrap();
+        assert!(add_task(&conn, project_id, "todo", "   ", "Notes", &[]).is_err());
+        let task = add_task(&conn, project_id, "todo", "Keep me", "Notes", &[]).unwrap();
         assert!(update_task(&conn, task.id, "  ", "Notes").is_err());
         let board = get_board(&conn, project_id).unwrap();
         assert_eq!(column_tasks(&board, "todo")[0].title, "Keep me");
@@ -390,8 +505,8 @@ mod tests {
     #[test]
     fn blank_descriptions_are_rejected_on_add_and_update() {
         let (conn, project_id) = seeded_db("descriptions");
-        assert!(add_task(&conn, project_id, "todo", "Title", "   ").is_err());
-        let task = add_task(&conn, project_id, "todo", "Title", "Notes").unwrap();
+        assert!(add_task(&conn, project_id, "todo", "Title", "   ", &[]).is_err());
+        let task = add_task(&conn, project_id, "todo", "Title", "Notes", &[]).unwrap();
         assert_eq!(task.description.as_deref(), Some("Notes"));
         assert!(update_task(&conn, task.id, "Title", " \n ").is_err());
         let board = get_board(&conn, project_id).unwrap();
@@ -431,13 +546,13 @@ mod tests {
     #[test]
     fn new_card_lands_last_in_its_column() {
         let (conn, project_id) = seeded_db("tasks-append");
-        add_task(&conn, project_id, "backlog", "First", "D").unwrap();
-        add_task(&conn, project_id, "backlog", "Second", "D").unwrap();
-        let third = add_task(&conn, project_id, "backlog", "Third", "D").unwrap();
+        add_task(&conn, project_id, "backlog", "First", "D", &[]).unwrap();
+        add_task(&conn, project_id, "backlog", "Second", "D", &[]).unwrap();
+        let third = add_task(&conn, project_id, "backlog", "Third", "D", &[]).unwrap();
         assert_eq!(third.position, 2);
         // An unrelated column does not shift the append position.
-        add_task(&conn, project_id, "done", "Old", "D").unwrap();
-        let fourth = add_task(&conn, project_id, "backlog", "Fourth", "D").unwrap();
+        add_task(&conn, project_id, "done", "Old", "D", &[]).unwrap();
+        let fourth = add_task(&conn, project_id, "backlog", "Fourth", "D", &[]).unwrap();
         assert_eq!(fourth.position, 3);
         let board = get_board(&conn, project_id).unwrap();
         let titles: Vec<&str> = column_tasks(&board, "backlog")
@@ -450,8 +565,8 @@ mod tests {
     #[test]
     fn moves_between_columns_land_in_the_right_column() {
         let (conn, project_id) = seeded_db("tasks-move");
-        let task = add_task(&conn, project_id, "todo", "Task A", "D").unwrap();
-        add_task(&conn, project_id, "in_progress", "Task B", "D").unwrap();
+        let task = add_task(&conn, project_id, "todo", "Task A", "D", &[]).unwrap();
+        add_task(&conn, project_id, "in_progress", "Task B", "D", &[]).unwrap();
 
         let moved = move_task(&conn, task.id, "in_progress", 0).unwrap();
         assert_eq!(moved.status, "in_progress");
@@ -471,9 +586,9 @@ mod tests {
     #[test]
     fn same_column_drop_reorders_within_the_column() {
         let (conn, project_id) = seeded_db("tasks-reorder");
-        let a = add_task(&conn, project_id, "backlog", "A", "D").unwrap();
-        add_task(&conn, project_id, "backlog", "B", "D").unwrap();
-        add_task(&conn, project_id, "backlog", "C", "D").unwrap();
+        let a = add_task(&conn, project_id, "backlog", "A", "D", &[]).unwrap();
+        add_task(&conn, project_id, "backlog", "B", "D", &[]).unwrap();
+        add_task(&conn, project_id, "backlog", "C", "D", &[]).unwrap();
 
         move_task(&conn, a.id, "backlog", 2).unwrap();
         let board = get_board(&conn, project_id).unwrap();
@@ -492,8 +607,8 @@ mod tests {
     #[test]
     fn column_order_survives_a_simulated_restart() {
         let (conn, project_id) = seeded_db("tasks-persist");
-        let a = add_task(&conn, project_id, "todo", "A", "D").unwrap();
-        add_task(&conn, project_id, "todo", "B", "D").unwrap();
+        let a = add_task(&conn, project_id, "todo", "A", "D", &[]).unwrap();
+        add_task(&conn, project_id, "todo", "B", "D", &[]).unwrap();
         move_task(&conn, a.id, "todo", 1).unwrap();
         let db_path = conn.path().unwrap().to_string();
         drop(conn);
@@ -512,9 +627,9 @@ mod tests {
         let (conn, project_id) = seeded_db("tasks-invalid");
         // The table lookup keeps the friendly message in front of the write;
         // the foreign key is only the backstop.
-        let error = add_task(&conn, project_id, "planned", "X", "D").unwrap_err();
+        let error = add_task(&conn, project_id, "planned", "X", "D", &[]).unwrap_err();
         assert_eq!(error, "unknown status \"planned\"");
-        let task = add_task(&conn, project_id, "todo", "X", "D").unwrap();
+        let task = add_task(&conn, project_id, "todo", "X", "D", &[]).unwrap();
         let error = move_task(&conn, task.id, "someday", 0).unwrap_err();
         assert_eq!(error, "unknown status \"someday\"");
         assert!(move_task(&conn, 9999, "todo", 0).is_err());
@@ -523,7 +638,7 @@ mod tests {
     #[test]
     fn the_dispatch_target_resolves_the_projects_working_directory() {
         let (conn, project_id) = seeded_db("tasks-dispatch-target");
-        let task = add_task(&conn, project_id, "todo", "Water plants", "Morning routine").unwrap();
+        let task = add_task(&conn, project_id, "todo", "Water plants", "Morning routine", &[]).unwrap();
 
         // The project has no working directory yet: no directory.
         assert_eq!(dispatch_target(&conn, task.id).unwrap(), None);
@@ -566,7 +681,7 @@ mod tests {
         let added = add_status(&conn, "review", 4, "column.review").unwrap();
         assert_eq!(added.key, "review");
         assert_eq!(added.position, 4);
-        add_task(&conn, project_id, "review", "Needs eyes", "D").unwrap();
+        add_task(&conn, project_id, "review", "Needs eyes", "D", &[]).unwrap();
 
         let board = get_board(&conn, project_id).unwrap();
         let keys: Vec<&str> = board
@@ -615,9 +730,9 @@ mod tests {
     #[test]
     fn board_columns_expose_every_status_in_order_with_positions() {
         let (conn, project_id) = seeded_db("tasks-board-columns");
-        add_task(&conn, project_id, "done", "First", "D").unwrap();
-        add_task(&conn, project_id, "done", "Second", "D").unwrap();
-        add_task(&conn, project_id, "todo", "Todo task", "D").unwrap();
+        add_task(&conn, project_id, "done", "First", "D", &[]).unwrap();
+        add_task(&conn, project_id, "done", "Second", "D", &[]).unwrap();
+        add_task(&conn, project_id, "todo", "Todo task", "D", &[]).unwrap();
 
         let columns = board_columns(&conn, project_id).unwrap();
         let keys: Vec<&str> = columns.iter().map(|(status, _)| status.as_str()).collect();

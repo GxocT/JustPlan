@@ -21,8 +21,8 @@ use tauri::{AppHandle, Emitter, Manager, State};
 
 use justplan_core::{db, projects};
 use justplan_protocol::{
-    AgentConnectionDto, AgentIntegrationDto, AgentStatusDto, BoardDto, DatabaseInfoDto,
-    McpStatusDto, ProjectDto, ServerStatusDto, StatusDto, TaskDto, WeekViewDto,
+    AgentConnectionDto, AgentIntegrationDto, AgentStatusDto, AttachmentDto, BoardDto,
+    DatabaseInfoDto, McpStatusDto, ProjectDto, ServerStatusDto, StatusDto, TaskDto, WeekViewDto,
 };
 use crate::opencode::events::EventHandle;
 use crate::server_client::{ConnectionState, Mode, ServerClient};
@@ -134,6 +134,7 @@ impl AppState {
         status: String,
         title: String,
         description: String,
+        images: Option<Vec<String>>,
     ) -> Result<TaskDto, String> {
         api_call!(
             self.server,
@@ -143,8 +144,54 @@ impl AppState {
                 "status": status,
                 "title": title,
                 "description": description,
+                "images": images.unwrap_or_default(),
             }),
             TaskDto
+        )
+    }
+
+    /// The task's image metadata, in stored order — never the bytes.
+    fn task_attachment_list(&self, task_id: i64) -> Result<Vec<AttachmentDto>, String> {
+        api_call!(
+            self.server,
+            "task_attachment_list",
+            json!({ "task_id": task_id }),
+            Vec<AttachmentDto>
+        )
+    }
+
+    /// One image's content as its stored data URL; the read names both the
+    /// task and the image.
+    fn task_attachment_get(&self, task_id: i64, attachment_id: i64) -> Result<String, String> {
+        api_call!(
+            self.server,
+            "task_attachment_get",
+            json!({ "task_id": task_id, "attachment_id": attachment_id }),
+            String
+        )
+    }
+
+    /// Adds a batch of prepared image data URLs; the server validates every
+    /// element and the call is all-or-nothing.
+    fn task_attachment_add(
+        &self,
+        task_id: i64,
+        images: Vec<String>,
+    ) -> Result<Vec<AttachmentDto>, String> {
+        api_call!(
+            self.server,
+            "task_attachment_add",
+            json!({ "task_id": task_id, "images": images }),
+            Vec<AttachmentDto>
+        )
+    }
+
+    fn task_attachment_delete(&self, task_id: i64, attachment_id: i64) -> Result<(), String> {
+        api_call!(
+            self.server,
+            "task_attachment_delete",
+            json!({ "task_id": task_id, "attachment_id": attachment_id }),
+            ()
         )
     }
 
@@ -302,8 +349,44 @@ fn add_task(
     status: String,
     title: String,
     description: String,
+    images: Option<Vec<String>>,
 ) -> Result<TaskDto, String> {
-    state.add_task(project_id, status, title, description)
+    state.add_task(project_id, status, title, description, images)
+}
+
+/// The task's image metadata, in stored order; no image content travels.
+#[tauri::command]
+fn task_attachment_list(state: State<AppState>, task_id: i64) -> Result<Vec<AttachmentDto>, String> {
+    state.task_attachment_list(task_id)
+}
+
+/// One image's content as its stored data URL.
+#[tauri::command]
+fn task_attachment_get(
+    state: State<AppState>,
+    task_id: i64,
+    attachment_id: i64,
+) -> Result<String, String> {
+    state.task_attachment_get(task_id, attachment_id)
+}
+
+/// Adds a batch of prepared image data URLs to an existing task.
+#[tauri::command]
+fn task_attachment_add(
+    state: State<AppState>,
+    task_id: i64,
+    images: Vec<String>,
+) -> Result<Vec<AttachmentDto>, String> {
+    state.task_attachment_add(task_id, images)
+}
+
+#[tauri::command]
+fn task_attachment_delete(
+    state: State<AppState>,
+    task_id: i64,
+    attachment_id: i64,
+) -> Result<(), String> {
+    state.task_attachment_delete(task_id, attachment_id)
 }
 
 #[tauri::command]
@@ -666,6 +749,10 @@ pub fn run() {
             read_project_image,
             delete_project,
             add_task,
+            task_attachment_list,
+            task_attachment_get,
+            task_attachment_add,
+            task_attachment_delete,
             update_task,
             delete_task,
             get_board,
@@ -702,8 +789,11 @@ mod tests {
     use std::time::{Duration, Instant};
 
     use crate::revision_poll::{poll_once, Round};
-    use crate::server_client::{mode_cell, Mode};
+    use crate::server_client::{mode_cell, Mode, Resolve};
     use crate::server_test_harness::{client_folder, resolver_for, shutdown, TestServer};
+    use crate::server_test_stub::{Behavior, Stub, response};
+    use justplan_core::server_config::ServerConfig;
+    use std::path::PathBuf;
 
     #[test]
     fn status_create_surfaces_the_database_rejection_through_the_api() {
@@ -806,6 +896,7 @@ mod tests {
                 "todo".to_string(),
                 "Water".to_string(),
                 "The roses".to_string(),
+                None,
             )
             .unwrap();
         let board = app_state.get_board(project.id).unwrap();
@@ -874,16 +965,174 @@ mod tests {
         // reject identically, before any project lookup.
         let dir = temp_dir("domain-failure-local");
         let conn = open_database(&dir, &dir).unwrap().conn;
-        let expected = tasks::add_task(&conn, project.id, "todo", "  ", "D").unwrap_err();
+        let expected = tasks::add_task(&conn, project.id, "todo", "  ", "D", &[]).unwrap_err();
         let error = app_state
             .add_task(
                 project.id,
                 "todo".to_string(),
                 "  ".to_string(),
                 "D".to_string(),
+                None,
             )
             .unwrap_err();
         assert_eq!(error, expected);
+    }
+
+    // ---- attachment commands against a recording stub (task 4.2) ----
+
+    /// A client wired to a stub, so a test can see the exact JSON every
+    /// command posts and answer with the shapes the server produces. The
+    /// probe interval is long: only the startup probe fires, and it is a
+    /// GET the assertions filter out.
+    fn stubbed_app_state(stub: &Stub) -> AppState {
+        let port = stub.port();
+        let resolve: Resolve = Arc::new(move || -> Result<ServerConfig, String> {
+            Ok(ServerConfig {
+                token: "test-token".to_string(),
+                database_path: PathBuf::from("planner.db"),
+                port,
+            })
+        });
+        let client = ServerClient::spawn_in(
+            mode_cell(Mode::Portable),
+            resolve,
+            Duration::from_secs(3600),
+            None,
+        );
+        app_state_with(Arc::new(client))
+    }
+
+    /// The POST requests the stub received, in order.
+    fn posts(stub: &Stub) -> Vec<String> {
+        stub.requests()
+            .into_iter()
+            .filter(|request| request.starts_with("POST"))
+            .collect()
+    }
+
+    /// A minimal PNG data URL: the 8-byte PNG signature.
+    const PNG_URL: &str = "data:image/png;base64,iVBORw0KGgo=";
+
+    #[test]
+    fn every_attachment_command_posts_its_operation_and_arguments() {
+        let stub = Stub::start(Behavior::Respond(response(200, "[]")));
+        let app_state = stubbed_app_state(&stub);
+
+        app_state.task_attachment_list(3).unwrap();
+        app_state
+            .task_attachment_add(3, vec![PNG_URL.to_string()])
+            .unwrap();
+        let requests = posts(&stub);
+        assert_eq!(requests.len(), 2);
+        assert!(
+            requests[0].starts_with("POST /api/task_attachment_list HTTP/1.1"),
+            "{}",
+            requests[0]
+        );
+        assert!(requests[0].contains(r#""task_id":3"#), "{}", requests[0]);
+        assert!(
+            requests[1].starts_with("POST /api/task_attachment_add HTTP/1.1"),
+            "{}",
+            requests[1]
+        );
+        assert!(requests[1].contains(r#""task_id":3"#), "{}", requests[1]);
+        assert!(
+            requests[1].contains(&format!(r#""images":["{PNG_URL}"]"#)),
+            "{}",
+            requests[1]
+        );
+
+        // The get answers with the stored data URL, the delete with null.
+        stub.set_behavior(Behavior::Respond(response(
+            200,
+            r#""data:image/png;base64,iVBORw0KGgo=""#,
+        )));
+        let url = app_state.task_attachment_get(3, 7).unwrap();
+        assert_eq!(url, PNG_URL);
+        stub.set_behavior(Behavior::Respond(response(200, "null")));
+        app_state.task_attachment_delete(3, 7).unwrap();
+        let requests = posts(&stub);
+        assert_eq!(requests.len(), 4);
+        assert!(
+            requests[2].starts_with("POST /api/task_attachment_get HTTP/1.1"),
+            "{}",
+            requests[2]
+        );
+        assert!(requests[2].contains(r#""attachment_id":7"#), "{}", requests[2]);
+        assert!(requests[2].contains(r#""task_id":3"#), "{}", requests[2]);
+        assert!(
+            requests[3].starts_with("POST /api/task_attachment_delete HTTP/1.1"),
+            "{}",
+            requests[3]
+        );
+        assert!(requests[3].contains(r#""attachment_id":7"#), "{}", requests[3]);
+        assert!(requests[3].contains(r#""task_id":3"#), "{}", requests[3]);
+
+        drop(app_state);
+        stub.stop();
+    }
+
+    #[test]
+    fn add_task_posts_the_image_batch_with_the_task() {
+        let stub = Stub::start(Behavior::Respond(response(
+            200,
+            r#"{"id":1,"projectId":2,"title":"Water","description":null,"status":"todo","position":0}"#,
+        )));
+        let app_state = stubbed_app_state(&stub);
+
+        app_state
+            .add_task(
+                2,
+                "todo".to_string(),
+                "Water".to_string(),
+                "Can".to_string(),
+                Some(vec![PNG_URL.to_string()]),
+            )
+            .unwrap();
+        let requests = posts(&stub);
+        assert_eq!(requests.len(), 1);
+        assert!(requests[0].starts_with("POST /api/task_add HTTP/1.1"));
+        assert!(requests[0].contains(r#""project_id":2"#), "{}", requests[0]);
+        assert!(
+            requests[0].contains(&format!(r#""images":["{PNG_URL}"]"#)),
+            "{}",
+            requests[0]
+        );
+
+        // Without images the batch travels empty: today's callers keep
+        // working unchanged.
+        app_state
+            .add_task(
+                2,
+                "todo".to_string(),
+                "Mow".to_string(),
+                "Lawn".to_string(),
+                None,
+            )
+            .unwrap();
+        let requests = posts(&stub);
+        assert_eq!(requests.len(), 2);
+        assert!(requests[1].contains(r#""images":[]"#), "{}", requests[1]);
+
+        drop(app_state);
+        stub.stop();
+    }
+
+    #[test]
+    fn an_attachment_rejection_reaches_the_caller_unchanged() {
+        let stub = Stub::start(Behavior::Respond(response(
+            400,
+            r#"{"error":"image 3 is larger than 1 MiB"}"#,
+        )));
+        let app_state = stubbed_app_state(&stub);
+
+        let error = app_state
+            .task_attachment_add(3, vec![PNG_URL.to_string(); 3])
+            .unwrap_err();
+        assert_eq!(error, "image 3 is larger than 1 MiB");
+
+        drop(app_state);
+        stub.stop();
     }
 
     #[test]

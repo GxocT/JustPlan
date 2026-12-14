@@ -699,23 +699,28 @@ export default function App() {
     setScrollToTaskId(null);
   }, [scrollToTaskId, board]);
 
+  // Resolves with null on success; otherwise the rejection's message, which
+  // the detail view renders below its image strip. A creation refused for a
+  // rejected image keeps the view open with its fields and pending images.
   async function createTask(
     title: string,
     description: string,
     status: string,
-  ): Promise<boolean> {
-    if (activeProjectId === null) return false;
+    images: string[],
+  ): Promise<string | null> {
+    if (activeProjectId === null) return "task creation rejected";
     try {
-      // New work enters through the column the "+" or the context menu named.
-      const created = await api.addTask(activeProjectId, status, title, description);
+      // New work enters through the column the "+" or the context menu named;
+      // the create mode's image batch commits together with the task.
+      const created = await api.addTask(activeProjectId, status, title, description, images);
       refreshBoard();
       refreshWeek();
       // The effect above waits for the board commit that renders the new card.
       setScrollToTaskId(created.id);
-      return true;
+      return null;
     } catch (error) {
       console.error("task creation rejected", error);
-      return false;
+      return error instanceof Error ? error.message : String(error);
     }
   }
 
@@ -747,23 +752,26 @@ export default function App() {
     if (task) setDetail({ mode: "edit", task });
   }
 
-  // A successful save closes the card; a rejected one leaves it open.
-  async function saveDetail(title: string, description: string): Promise<boolean> {
-    if (!detail) return false;
+  // A successful save closes the card; a rejected one stays open and its
+  // message travels to the view to render below the image strip.
+  async function saveDetail(
+    title: string,
+    description: string,
+    images: string[],
+  ): Promise<string | null> {
+    if (!detail) return null;
     if (detail.mode === "create") {
-      const ok = await createTask(title, description, detail.targetStatus);
-      if (ok) setDetail(null);
-      return ok;
+      return createTask(title, description, detail.targetStatus, images);
     }
     try {
       await api.updateTask(detail.task.id, title, description);
       refreshBoard();
       refreshWeek();
       setDetail(null);
-      return true;
+      return null;
     } catch (error) {
       console.error("task save rejected", error);
-      return false;
+      return error instanceof Error ? error.message : String(error);
     }
   }
 

@@ -19,6 +19,21 @@ export interface TaskDto {
   position: number;
 }
 
+// One stored task attachment as its metadata travels: identity, the sniffed
+// content type, the stored size and the order. Image content never rides
+// along — the bytes travel solely through the on-demand read.
+export interface AttachmentDto {
+  id: number;
+  taskId: number;
+  mime: string;
+  byteSize: number;
+  // The position in the task's image order, 0-based and gap-free.
+  position: number;
+  // NULL until a later change decodes images and fills them in.
+  width: number | null;
+  height: number | null;
+}
+
 // One row of the `statuses` table: the board order, the stored key and the
 // language-catalog entry the column header resolves.
 export interface StatusDto {

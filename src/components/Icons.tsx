@@ -85,8 +85,14 @@ export function MoonIcon({ className }: IconProps) {
 }
 
 // The base path points right; the week strip toggle needs the vertical pair,
-// because the strip opens downward and closes upward.
-const CHEVRON_ROTATION = { down: "90deg", up: "270deg" } as const;
+// because the strip opens downward and closes upward, and the lightbox
+// navigation the horizontal pair.
+const CHEVRON_ROTATION = {
+  down: "90deg",
+  up: "270deg",
+  left: "180deg",
+  right: "0deg",
+} as const;
 
 export function ChevronIcon({
   className,

@@ -6,6 +6,7 @@
 //! live in `justplan-protocol` and are re-exported as [`dto`].
 
 pub mod agent_mappings;
+pub mod attachments;
 pub mod config;
 pub mod db;
 pub mod mcp;

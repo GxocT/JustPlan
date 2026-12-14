@@ -633,7 +633,9 @@ fn task_create(
     let status = arg_str(args, "status")?;
     let title = arg_str(args, "title")?;
     let description = arg_str(args, "description")?;
-    let created = tasks::add_task(conn, project_id, status, title, description)?;
+    // MCP task creation carries no images: the agent path has no access to
+    // task attachments (out of scope for this change).
+    let created = tasks::add_task(conn, project_id, status, title, description, &[])?;
     Ok((
         task_json(&created),
         Some(Change {
