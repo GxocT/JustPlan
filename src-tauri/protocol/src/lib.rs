@@ -211,14 +211,14 @@ mod tests {
     fn the_board_wire_shape_is_camel_case_columns_with_nested_tasks() {
         let board = BoardDto {
             columns: vec![BoardColumnDto {
-                status: "todo".to_string(),
-                label_key: "column.todo".to_string(),
+                status: "propose".to_string(),
+                label_key: "column.propose".to_string(),
                 tasks: vec![TaskDto {
                     id: 1,
                     project_id: 2,
                     title: "Write".to_string(),
                     description: None,
-                    status: "todo".to_string(),
+                    status: "propose".to_string(),
                     position: 0,
                 }],
             }],
@@ -229,15 +229,15 @@ mod tests {
             serde_json::json!({
                 "columns": [
                     {
-                        "status": "todo",
-                        "labelKey": "column.todo",
+                        "status": "propose",
+                        "labelKey": "column.propose",
                         "tasks": [
                             {
                                 "id": 1,
                                 "projectId": 2,
                                 "title": "Write",
                                 "description": null,
-                                "status": "todo",
+                                "status": "propose",
                                 "position": 0,
                             }
                         ],
@@ -252,17 +252,17 @@ mod tests {
     #[test]
     fn status_rows_travel_as_camel_case_and_round_trip() {
         let status = StatusDto {
-            key: "in_progress".to_string(),
-            position: 2,
-            label_key: "column.inProgress".to_string(),
+            key: "apply".to_string(),
+            position: 3,
+            label_key: "column.apply".to_string(),
         };
         let value = serde_json::to_value(&status).unwrap();
         assert_eq!(
             value,
             serde_json::json!({
-                "key": "in_progress",
-                "position": 2,
-                "labelKey": "column.inProgress",
+                "key": "apply",
+                "position": 3,
+                "labelKey": "column.apply",
             })
         );
         let back: StatusDto = serde_json::from_value(value).unwrap();

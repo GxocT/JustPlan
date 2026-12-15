@@ -10,7 +10,7 @@ mod tests {
         crate::db::migrate(&conn).unwrap();
 
         let version = current_version(&conn).unwrap();
-        assert_eq!(version, 6);
+        assert_eq!(version, 7);
 
         let names: Vec<String> = conn
             .prepare("SELECT name FROM sqlite_master WHERE type='table' ORDER BY name")
@@ -59,7 +59,7 @@ mod tests {
 
         migrate(&conn).unwrap();
 
-        assert_eq!(current_version(&conn).unwrap(), 6);
+        assert_eq!(current_version(&conn).unwrap(), 7);
         let columns: Vec<String> = conn
             .prepare("SELECT name FROM pragma_table_info('projects') ORDER BY cid")
             .unwrap()
@@ -76,7 +76,7 @@ mod tests {
         let conn = Connection::open(dir.join("planner.db")).unwrap();
         migrate(&conn).unwrap();
         migrate(&conn).unwrap();
-        assert_eq!(current_version(&conn).unwrap(), 6);
+        assert_eq!(current_version(&conn).unwrap(), 7);
     }
 
     /// A database at version 5 with a seeded board, exactly what the previous
@@ -137,11 +137,11 @@ mod tests {
 
         migrate(&conn).unwrap();
 
-        assert_eq!(current_version(&conn).unwrap(), 6);
+        assert_eq!(current_version(&conn).unwrap(), 7);
         // The board survived untouched: same rows, same order, same counts.
         assert_eq!(task_titles(&conn), before);
         assert_eq!(count(&conn, "projects"), 1);
-        assert_eq!(count(&conn, "statuses"), 4);
+        assert_eq!(count(&conn, "statuses"), 7);
         assert_eq!(count(&conn, "tasks"), 2);
         // The new table exists and starts empty.
         assert_eq!(count(&conn, "task_attachments"), 0);

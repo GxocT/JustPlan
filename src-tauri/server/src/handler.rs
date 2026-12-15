@@ -198,7 +198,7 @@ mod tests {
             "tools/call",
             Some((
                 "task_create",
-                json!({ "project_id": project_id, "status": "todo", "title": "Served task", "description": "End to end" }),
+                json!({ "project_id": project_id, "status": "propose", "title": "Served task", "description": "End to end" }),
             )),
         );
         assert!(status.starts_with("HTTP/1.1 200"), "{status}");
@@ -216,7 +216,7 @@ mod tests {
         let columns = body["result"]["structuredContent"]["columns"]
             .as_array()
             .unwrap();
-        assert_eq!(columns[1]["tasks"].as_array().unwrap().len(), 1);
+        assert_eq!(columns[2]["tasks"].as_array().unwrap().len(), 1);
         assert_eq!(
             db.with(revision::current).unwrap(),
             before + 2,
@@ -227,7 +227,7 @@ mod tests {
         let (status, body) = mcp_round_trip(
             handle.addr(),
             "tools/call",
-            Some(("task_create", json!({ "project_id": project_id, "status": "todo", "title": "  ", "description": "ignored" }))),
+            Some(("task_create", json!({ "project_id": project_id, "status": "propose", "title": "  ", "description": "ignored" }))),
         );
         assert!(status.starts_with("HTTP/1.1 200"), "{status}");
         assert_eq!(body["result"]["isError"], json!(true));

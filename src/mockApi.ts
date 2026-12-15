@@ -1,8 +1,8 @@
 // Browser stand-in for the Rust command layer (test harness only; never active
 // under Tauri - see api.ts). Mirrors src-tauri/src/{projects,tasks}.rs
 // rules: name/title/description validation, chip_label, append-at-end,
-// move-with-renumbering and the status rows seeded like the V3 migration.
-// State persists in
+// move-with-renumbering and the status rows seeded like the V7 flow
+// migration. State persists in
 // localStorage["tp.mock.v1"] so a reload restores the same projects, tasks,
 // status rows, column order and settings; `?mockreset` on the URL or
 // window.__tpMock.reset() drops it back to the fresh-install empty state, and
@@ -61,15 +61,18 @@ interface AttachmentRow {
   payload: string;
 }
 
-// The status rows seeded like the V3 migration: the four starter columns and
-// their language-catalog entries. The harness never defines a set of its own;
-// window.__tpMock.addStatus()/removeStatus() edit these rows.
+// The status rows seeded like the V7 flow migration: the seven starter
+// columns and their language-catalog entries. The harness never defines a set
+// of its own; window.__tpMock.addStatus()/removeStatus() edit these rows.
 function seedStatuses(): StatusDto[] {
   return [
     { key: "backlog", position: 0, labelKey: "column.backlog" },
-    { key: "todo", position: 1, labelKey: "column.todo" },
-    { key: "in_progress", position: 2, labelKey: "column.inProgress" },
-    { key: "done", position: 3, labelKey: "column.done" },
+    { key: "explore", position: 1, labelKey: "column.explore" },
+    { key: "propose", position: 2, labelKey: "column.propose" },
+    { key: "apply", position: 3, labelKey: "column.apply" },
+    { key: "verify", position: 4, labelKey: "column.verify" },
+    { key: "archive", position: 5, labelKey: "column.archive" },
+    { key: "done", position: 6, labelKey: "column.done" },
   ];
 }
 

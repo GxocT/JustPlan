@@ -966,6 +966,9 @@ mod tests {
     #[test]
     fn a_seeded_extra_status_row_extends_every_status_enum() {
         let conn = empty_db("tools-catalog-extra-status");
+        // The seeded set sits at the cap: free an unreferenced row first.
+        conn.execute("DELETE FROM statuses WHERE key = 'archive'", [])
+            .unwrap();
         tasks::add_status(&conn, "review", 4, "column.review").unwrap();
         let rows = tasks::list_statuses(&conn).unwrap();
         let tools = catalog(&rows);
@@ -1140,7 +1143,7 @@ mod tests {
         call(
             &conn,
             "task_create",
-            json!({ "project_id": id, "status": "todo", "title": "Water", "description": "D" }),
+            json!({ "project_id": id, "status": "propose", "title": "Water", "description": "D" }),
         )
         .unwrap();
 
@@ -1235,13 +1238,13 @@ mod tests {
         let first = call(
             &conn,
             "task_create",
-            json!({ "project_id": id, "status": "todo", "title": "One", "description": "D1" }),
+            json!({ "project_id": id, "status": "propose", "title": "One", "description": "D1" }),
         )
         .unwrap();
         let second = call(
             &conn,
             "task_create",
-            json!({ "project_id": id, "status": "todo", "title": "Two", "description": "D2" }),
+            json!({ "project_id": id, "status": "propose", "title": "Two", "description": "D2" }),
         )
         .unwrap();
         assert_eq!(first.0["position"], json!(0));
@@ -1260,11 +1263,14 @@ mod tests {
             .iter()
             .map(|column| column["status"].as_str().unwrap())
             .collect();
-        assert_eq!(keys, ["backlog", "todo", "in_progress", "done"]);
-        assert_eq!(tasks_of(&value, "todo").len(), 2);
-        assert!(tasks_of(&value, "in_progress").is_empty());
-        assert_eq!(tasks_of(&value, "todo")[0]["project_id"], json!(id));
-        assert_eq!(tasks_of(&value, "todo")[0]["title"], json!("One"));
+        assert_eq!(
+            keys,
+            ["backlog", "explore", "propose", "apply", "verify", "archive", "done"]
+        );
+        assert_eq!(tasks_of(&value, "propose").len(), 2);
+        assert!(tasks_of(&value, "apply").is_empty());
+        assert_eq!(tasks_of(&value, "propose")[0]["project_id"], json!(id));
+        assert_eq!(tasks_of(&value, "propose")[0]["title"], json!("One"));
     }
 
     #[test]
@@ -1273,7 +1279,7 @@ mod tests {
         let (created, _) = call(
             &conn,
             "task_create",
-            json!({ "project_id": project_id, "status": "todo", "title": "Old", "description": "Old desc" }),
+            json!({ "project_id": project_id, "status": "propose", "title": "Old", "description": "Old desc" }),
         )
         .unwrap();
         let task_id = created["id"].as_i64().unwrap();
@@ -1288,7 +1294,7 @@ mod tests {
         .unwrap();
         assert_eq!(value["title"], json!("New"));
         assert_eq!(value["description"], json!("Old desc"));
-        assert_eq!(value["status"], json!("todo"));
+        assert_eq!(value["status"], json!("propose"));
         assert_eq!(value["position"], created["position"]);
         assert_eq!(
             change,
@@ -1327,7 +1333,7 @@ mod tests {
         let (created, _) = call(
             &conn,
             "task_create",
-            json!({ "project_id": project_id, "status": "todo", "title": "Keep", "description": "Kept" }),
+            json!({ "project_id": project_id, "status": "propose", "title": "Keep", "description": "Kept" }),
         )
         .unwrap();
         let task_id = created["id"].as_i64().unwrap();
@@ -1406,13 +1412,13 @@ mod tests {
             let (_, change) = call(
                 &conn,
                 "task_create",
-                json!({ "project_id": id, "status": "todo", "title": title, "description": "D" }),
+                json!({ "project_id": id, "status": "propose", "title": title, "description": "D" }),
             )
             .unwrap();
             assert_eq!(change.unwrap().kind, ChangeKind::Task);
             let (board, _) = call(&conn, "task_list", json!({ "project_id": id })).unwrap();
             ids.push(
-                tasks_of(&board, "todo").last().unwrap()["id"]
+                tasks_of(&board, "propose").last().unwrap()["id"]
                     .as_i64()
                     .unwrap(),
             );
@@ -1422,32 +1428,32 @@ mod tests {
         let (moved, change) = call(
             &conn,
             "task_move",
-            json!({ "task_id": ids[2], "status": "todo", "index": 0 }),
+            json!({ "task_id": ids[2], "status": "propose", "index": 0 }),
         )
         .unwrap();
         assert_eq!(moved["position"], json!(0));
         assert_eq!(change.unwrap().kind, ChangeKind::TaskMove);
         let (board, _) = call(&conn, "task_list", json!({ "project_id": id })).unwrap();
-        let titles: Vec<&str> = tasks_of(&board, "todo")
+        let titles: Vec<&str> = tasks_of(&board, "propose")
             .iter()
             .map(|t| t["title"].as_str().unwrap())
             .collect();
         assert_eq!(titles, ["C", "A", "B"]);
 
-        // Across columns: A to in_progress (the only card there).
+        // Across columns: A to apply (the only card there).
         call(
             &conn,
             "task_move",
-            json!({ "task_id": ids[0], "status": "in_progress", "index": 1 }),
+            json!({ "task_id": ids[0], "status": "apply", "index": 1 }),
         )
         .unwrap();
         let (board, _) = call(&conn, "task_list", json!({ "project_id": id })).unwrap();
-        let todo_titles: Vec<&str> = tasks_of(&board, "todo")
+        let propose_titles: Vec<&str> = tasks_of(&board, "propose")
             .iter()
             .map(|t| t["title"].as_str().unwrap())
             .collect();
-        assert_eq!(todo_titles, ["C", "B"]);
-        assert_eq!(tasks_of(&board, "in_progress")[0]["title"], json!("A"));
+        assert_eq!(propose_titles, ["C", "B"]);
+        assert_eq!(tasks_of(&board, "apply")[0]["title"], json!("A"));
     }
 
     #[test]
@@ -1492,7 +1498,10 @@ mod tests {
     #[test]
     fn the_status_table_drives_the_board_and_the_task_mutations() {
         let (conn, id) = seeded_db("tools-task-list-table");
-        tasks::add_status(&conn, "review", 4, "column.review").unwrap();
+        // The seeded set sits at the cap: free an unreferenced row first.
+        conn.execute("DELETE FROM statuses WHERE key = 'archive'", [])
+            .unwrap();
+        tasks::add_status(&conn, "review", 7, "column.review").unwrap();
 
         // task_create accepts the extra status and appends to its column.
         let created = call(
@@ -1511,7 +1520,10 @@ mod tests {
             .iter()
             .map(|column| column["status"].as_str().unwrap())
             .collect();
-        assert_eq!(keys, ["backlog", "todo", "in_progress", "done", "review"]);
+        assert_eq!(
+            keys,
+            ["backlog", "explore", "propose", "apply", "verify", "done", "review"]
+        );
         assert_eq!(tasks_of(&board, "review")[0]["title"], json!("Review"));
 
         // task_move accepts it too.
@@ -1559,7 +1571,7 @@ mod tests {
         let (_, change) = call(
             &conn,
             "task_create",
-            json!({ "project_id": id, "status": "todo", "title": "T", "description": "D" }),
+            json!({ "project_id": id, "status": "propose", "title": "T", "description": "D" }),
         )
         .unwrap();
         assert_eq!(change.unwrap().kind, ChangeKind::Task);
@@ -1580,7 +1592,7 @@ mod tests {
             call(
                 &conn,
                 "task_move",
-                json!({ "task_id": 1, "status": "todo", "index": "x" })
+                json!({ "task_id": 1, "status": "propose", "index": "x" })
             )
             .is_err()
         );
@@ -1704,7 +1716,7 @@ mod tests {
             "task_create",
             json!({
                 "project_id": project_id,
-                "status": "todo",
+                "status": "propose",
                 "title": "Water",
                 "description": "Every morning",
             }),

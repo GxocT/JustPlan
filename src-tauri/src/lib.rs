@@ -787,31 +787,31 @@ mod tests {
 
     #[test]
     fn status_create_surfaces_the_database_rejection_through_the_api() {
-        // The capacity trigger is the only authority: insert until it
-        // rejects, and the rejection is the database message, unchanged
-        // through the API (design D4).
+        // The capacity trigger is the only authority: the seeded set sits at
+        // the cap, so free an unreferenced row first; the next insert past
+        // the cap is then rejected, and the rejection is the database
+        // message, unchanged through the API (design D4).
         let server = TestServer::start("status-create");
         let app_state = app_state_with(Arc::clone(&server.client));
 
+        let db_path = server.dir.join("data").join(justplan_core::db::DB_FILE_NAME);
+        {
+            let conn = rusqlite::Connection::open(&db_path).unwrap();
+            conn.execute("DELETE FROM statuses WHERE key = 'archive'", [])
+                .unwrap();
+        }
+
         let created = app_state
-            .status_create("review".to_string(), 4, "column.review".to_string())
+            .status_create("review".to_string(), 7, "column.review".to_string())
             .unwrap();
         assert_eq!(created.key, "review");
-        assert_eq!(created.position, 4);
+        assert_eq!(created.position, 7);
         assert_eq!(created.label_key, "column.review");
 
-        let mut rejection = None;
-        for index in 0..64 {
-            if let Err(error) = app_state.status_create(
-                format!("extra-{index}"),
-                index,
-                "column.extra".to_string(),
-            ) {
-                rejection = Some(error);
-                break;
-            }
-        }
-        let error = rejection.expect("the capacity trigger must reject an insert past the limit");
+        // The table is at the cap again: the next insert is rejected.
+        let error = app_state
+            .status_create("extra".to_string(), 100, "column.extra".to_string())
+            .unwrap_err();
         assert!(
             error.contains("status limit reached"),
             "unexpected error: {error}"
@@ -883,7 +883,7 @@ mod tests {
         let task = app_state
             .add_task(
                 project.id,
-                "todo".to_string(),
+                "propose".to_string(),
                 "Water".to_string(),
                 "The roses".to_string(),
                 None,
@@ -951,11 +951,11 @@ mod tests {
         // reject identically, before any project lookup.
         let dir = temp_dir("domain-failure-local");
         let conn = open_database(&dir, &dir).unwrap().conn;
-        let expected = tasks::add_task(&conn, project.id, "todo", "  ", "D", &[]).unwrap_err();
+        let expected = tasks::add_task(&conn, project.id, "propose", "  ", "D", &[]).unwrap_err();
         let error = app_state
             .add_task(
                 project.id,
-                "todo".to_string(),
+                "propose".to_string(),
                 "  ".to_string(),
                 "D".to_string(),
                 None,
@@ -1062,14 +1062,14 @@ mod tests {
     fn add_task_posts_the_image_batch_with_the_task() {
         let stub = Stub::start(Behavior::Respond(response(
             200,
-            r#"{"id":1,"projectId":2,"title":"Water","description":null,"status":"todo","position":0}"#,
+            r#"{"id":1,"projectId":2,"title":"Water","description":null,"status":"propose","position":0}"#,
         )));
         let app_state = stubbed_app_state(&stub);
 
         app_state
             .add_task(
                 2,
-                "todo".to_string(),
+                "propose".to_string(),
                 "Water".to_string(),
                 "Can".to_string(),
                 Some(vec![PNG_URL.to_string()]),
@@ -1090,7 +1090,7 @@ mod tests {
         app_state
             .add_task(
                 2,
-                "todo".to_string(),
+                "propose".to_string(),
                 "Mow".to_string(),
                 "Lawn".to_string(),
                 None,

@@ -640,13 +640,19 @@ export default function App() {
     }
   }
 
-  // A created card is scrolled fully into view once the board commit renders
-  // it; `block: "nearest"` is a no-op when the card is already visible.
+  // A created card scrolls only its own column's container, by hand: the
+  // board viewport never moves on its own (spec), and `scrollIntoView` would
+  // resolve the inline axis too, dragging an off-screen column's viewport
+  // along. A card already fully visible causes no scroll movement.
   useEffect(() => {
     if (scrollToTaskId === null) return;
     const el = document.getElementById(`task-card-${scrollToTaskId}`);
-    if (!el) return;
-    el.scrollIntoView({ block: "nearest" });
+    const scroller = el?.closest<HTMLElement>("[data-column-scroll]");
+    if (!el || !scroller) return;
+    const card = el.getBoundingClientRect();
+    const box = scroller.getBoundingClientRect();
+    if (card.bottom > box.bottom) scroller.scrollTop += card.bottom - box.bottom;
+    else if (card.top < box.top) scroller.scrollTop -= box.top - card.top;
     setScrollToTaskId(null);
   }, [scrollToTaskId, board]);
 
