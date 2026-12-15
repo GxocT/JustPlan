@@ -226,6 +226,8 @@ export function TaskView({ task, onClose, onDelete, onDataChanged }: TaskViewPro
           editing={editing === "title"}
           onEdit={() => startEdit("title")}
           editLabel={t("detail.block.edit")}
+          onDone={flushAndLeave}
+          doneLabel={t("detail.block.done")}
           read={<h2 className="text-lg font-semibold break-words">{title}</h2>}
           edit={
             <input
@@ -305,6 +307,8 @@ export function TaskView({ task, onClose, onDelete, onDataChanged }: TaskViewPro
               editing={editing === "description"}
               onEdit={() => startEdit("description")}
               editLabel={t("detail.block.edit")}
+              onDone={flushAndLeave}
+              doneLabel={t("detail.block.done")}
               read={<Markdown blocks={blocks} />}
               edit={
                 <textarea

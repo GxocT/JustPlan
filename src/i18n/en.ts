@@ -68,6 +68,7 @@ const catalog = {
   "detail.tab.agent": "Agent",
   "detail.close": "Close",
   "detail.block.edit": "Edit",
+  "detail.block.done": "Done",
   "detail.block.save": "Save",
   "detail.block.cancel": "Cancel",
   "detail.saveError": "The change could not be saved. Try again.",

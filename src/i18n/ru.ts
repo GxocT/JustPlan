@@ -73,6 +73,7 @@ export const ru: Catalog = {
   "detail.tab.agent": "Агент",
   "detail.close": "Закрыть",
   "detail.block.edit": "Редактировать",
+  "detail.block.done": "Готово",
   "detail.block.save": "Сохранить",
   "detail.block.cancel": "Отмена",
   "detail.saveError": "Не удалось сохранить изменение. Повторите попытку.",
