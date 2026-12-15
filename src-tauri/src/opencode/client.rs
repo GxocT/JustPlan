@@ -404,11 +404,16 @@ pub(crate) fn list_session_messages(
     let mut messages = Vec::new();
     let mut cursor: Option<String> = None;
     for _ in 0..HISTORY_MAX_PAGES {
-        let mut path =
-            format!("/api/session/{session_id}/message?limit={HISTORY_PAGE_LIMIT}&order=asc");
+        let mut path = format!("/api/session/{session_id}/message?limit={HISTORY_PAGE_LIMIT}");
         if let Some(next) = cursor.as_deref() {
+            // The cursor encodes the order itself, and the service rejects a
+            // cursor combined with `order` (InvalidCursorError: "Cursor
+            // cannot be combined with order"), so only the first page names
+            // the order — every later page carries the cursor alone.
             path.push_str("&cursor=");
             path.push_str(&encode_query_value(next));
+        } else {
+            path.push_str("&order=asc");
         }
         let reply = send(registration_path, "GET", &path, None)?;
         if reply.status != 200 {
@@ -1237,9 +1242,16 @@ mod tests {
             wire[0].path,
             "/api/session/ses_d85e4b9d1ffeMHZ1r2Vy1gxk9M/message?limit=200&order=asc"
         );
+        // The cursor encodes the order and the live service rejects a cursor
+        // combined with `order` (InvalidCursorError), so later pages carry
+        // the cursor alone.
         assert_eq!(
             wire[1].path,
-            "/api/session/ses_d85e4b9d1ffeMHZ1r2Vy1gxk9M/message?limit=200&order=asc&cursor=eyJpZCI6Im1zZ18yN2ExYjQ2YmMwMDE4V1JGd0pBRzR0QzRKNSIsIm9yZGVyIjoiYXNjIiwiZGlyZWN0aW9uIjoibmV4dCJ9"
+            "/api/session/ses_d85e4b9d1ffeMHZ1r2Vy1gxk9M/message?limit=200&cursor=eyJpZCI6Im1zZ18yN2ExYjQ2YmMwMDE4V1JGd0pBRzR0QzRKNSIsIm9yZGVyIjoiYXNjIiwiZGlyZWN0aW9uIjoibmV4dCJ9"
+        );
+        assert_eq!(
+            wire[2].path,
+            "/api/session/ses_d85e4b9d1ffeMHZ1r2Vy1gxk9M/message?limit=200&cursor=eyJpZCI6Im1zZ18yN2ExYjUxNWEwMDFMcWhUSjJGM3FwcmZCMSIsIm9yZGVyIjoiYXNjIiwiZGlyZWN0aW9uIjoibmV4dCJ9"
         );
         stub.stop();
     }
