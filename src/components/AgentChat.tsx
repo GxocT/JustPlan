@@ -140,9 +140,10 @@ export function AgentChat({ taskId, agentStatus, onPermissionsChanged }: AgentCh
             className={
               message.role === "user"
                 ? "rounded-lg border-l-2 border-accent bg-raised px-3 py-2 text-sm"
-                : // The agent's edge mirrors the user's border treatment, in
-                  // the board's blue slot: same marker language, own hue.
-                  "rounded-lg border-l-2 border-col-5 bg-raised px-3 py-2 text-sm"
+                : // The agent's edge mirrors the user's left border on the
+                  // right, in the board's blue slot: same marker language,
+                  // own hue.
+                  "rounded-lg border-r-2 border-col-5 bg-raised px-3 py-2 text-sm"
             }
           >
             <div className="flex items-baseline justify-between gap-2">
