@@ -39,6 +39,12 @@ function mapSaveError(error: unknown, t: ReturnType<typeof useT>): string {
   return t("detail.saveError");
 }
 
+// The footer's action buttons share one box — equal width and height for
+// Cancel, Save and Close — so the edit controls appearing and disappearing
+// never shifts the row.
+const footerButton =
+  "detail-focus w-24 rounded-lg border px-2 py-1.5 text-center text-sm font-medium";
+
 // Only the selected tab carries the underline — drawn on a pseudo-element's
 // border (forced-colors keeps borders, drops backgrounds), plus the colour
 // shift — never the colour alone. Dimensions stay identical between the two
@@ -69,8 +75,12 @@ export function TaskView({ task, onClose, onDelete, onDataChanged }: TaskViewPro
   const [title, setTitle] = useState(task.title);
   const [description, setDescription] = useState(task.description ?? "");
   // Which block is editable, if any: entering one discards the other's
-  // draft, and switching tabs unmounts the content with it.
+  // draft, and switching tabs cancels the edit with it.
   const [editing, setEditing] = useState<"title" | "description" | null>(null);
+  // The draft of the block being edited and the last refused save's message:
+  // the commit controls live in the card's footer, so both live here too.
+  const [draft, setDraft] = useState("");
+  const [saveError, setSaveError] = useState<string | null>(null);
   // Description is the default on every open: the component mounts fresh per
   // task (App keys it), so the state starts here every time.
   const [tab, setTab] = useState<Tab>("description");
@@ -120,7 +130,15 @@ export function TaskView({ task, onClose, onDelete, onDataChanged }: TaskViewPro
   }
 
   // Selection follows focus: the arrow moves focus and selects in one step,
-  // Home/End jump to the ends.
+  // Home/End jump to the ends. Switching tabs cancels the edit: the block
+  // unmounts and its draft goes with it.
+  function selectTab(next: Tab) {
+    if (next === tab) return;
+    setTab(next);
+    setEditing(null);
+    setSaveError(null);
+  }
+
   function onTabKeyDown(e: React.KeyboardEvent, current: Tab) {
     let next: Tab;
     if (e.key === "ArrowRight") next = current === "description" ? "agent" : "description";
@@ -129,8 +147,27 @@ export function TaskView({ task, onClose, onDelete, onDataChanged }: TaskViewPro
     else if (e.key === "End") next = "agent";
     else return;
     e.preventDefault();
-    setTab(next);
+    selectTab(next);
     (next === "description" ? descriptionTabRef : agentTabRef).current?.focus();
+  }
+
+  // Entering a block seeds its draft from the stored value and clears a
+  // previous refusal: the block always opens on what is stored.
+  function startEdit(block: "title" | "description") {
+    setDraft(block === "title" ? title : description);
+    setSaveError(null);
+    setEditing(block);
+  }
+
+  // The footer's Save: the same gate the blank title used to own — an empty
+  // title cannot be committed — and a refused save keeps the block open with
+  // its draft and the reason shown under the footer.
+  async function commitEdit() {
+    if (editing === null) return;
+    if (editing === "title" && draft.trim() === "") return;
+    const failure =
+      editing === "title" ? await commitTitle(draft) : await commitDescription(draft);
+    setSaveError(failure);
   }
 
   return (
@@ -144,8 +181,8 @@ export function TaskView({ task, onClose, onDelete, onDataChanged }: TaskViewPro
         if (stripRef.current?.previewOpen()) e.preventDefault();
       }}
       // Light dismiss: backdrop clicks close the dialog natively. The edit
-      // drafts live inside the unmounting blocks, so every dismissal
-      // discards them without any interception.
+      // draft lives in this component's state, so every dismissal (which
+      // unmounts the card) discards it without any interception.
       {...({ closedby: "any" } as object)}
       aria-labelledby="task-view-title-block"
       onPaste={(e) => stripRef.current?.paste(e)}
@@ -158,25 +195,26 @@ export function TaskView({ task, onClose, onDelete, onDataChanged }: TaskViewPro
           nowhere else. */}
       <div id="task-view-title-block">
         <EditBlock
-          value={title}
           editing={editing === "title"}
-          onEdit={() => setEditing("title")}
-          onCancel={() => setEditing(null)}
-          onCommit={commitTitle}
-          canCommit={(value) => value.trim() !== ""}
-          enterCommits
+          onEdit={() => startEdit("title")}
           editLabel={t("detail.block.edit")}
-          saveLabel={t("detail.block.save")}
-          cancelLabel={t("detail.block.cancel")}
           read={<h2 className="text-lg font-semibold break-words">{title}</h2>}
-          editor={({ value, onChange }) => (
+          edit={
             <input
               autoFocus
-              value={value}
-              onChange={(e) => onChange(e.target.value)}
+              value={draft}
+              onChange={(e) => setDraft(e.target.value)}
+              // Enter commits like the footer's Save; the blank-title gate
+              // keeps it inert on an empty draft.
+              onKeyDown={(e) => {
+                if (e.key === "Enter") {
+                  e.preventDefault();
+                  void commitEdit();
+                }
+              }}
               className="detail-focus w-full rounded-lg border border-line bg-raised px-3 py-2 text-sm text-ink"
             />
-          )}
+          }
         />
       </div>
 
@@ -193,7 +231,7 @@ export function TaskView({ task, onClose, onDelete, onDataChanged }: TaskViewPro
           aria-controls="task-view-panel-description"
           tabIndex={tab === "description" ? 0 : -1}
           ref={descriptionTabRef}
-          onClick={() => setTab("description")}
+          onClick={() => selectTab("description")}
           onKeyDown={(e) => onTabKeyDown(e, "description")}
           className={tabClass(tab === "description")}
         >
@@ -207,7 +245,7 @@ export function TaskView({ task, onClose, onDelete, onDataChanged }: TaskViewPro
           aria-controls="task-view-panel-agent"
           tabIndex={tab === "agent" ? 0 : -1}
           ref={agentTabRef}
-          onClick={() => setTab("agent")}
+          onClick={() => selectTab("agent")}
           onKeyDown={(e) => onTabKeyDown(e, "agent")}
           className={tabClass(tab === "agent")}
         >
@@ -234,24 +272,18 @@ export function TaskView({ task, onClose, onDelete, onDataChanged }: TaskViewPro
               not. The strip sits below it, pinned to the bottom. */}
           <div className="mt-2 min-h-0 flex-1 overflow-y-auto rounded-lg bg-sunken py-0.5 pr-0.5">
             <EditBlock
-              value={description}
               editing={editing === "description"}
-              onEdit={() => setEditing("description")}
-              onCancel={() => setEditing(null)}
-              onCommit={commitDescription}
-              canCommit={() => true}
+              onEdit={() => startEdit("description")}
               editLabel={t("detail.block.edit")}
-              saveLabel={t("detail.block.save")}
-              cancelLabel={t("detail.block.cancel")}
               read={<Markdown blocks={blocks} />}
-              editor={({ value, onChange }) => (
+              edit={
                 <textarea
                   autoFocus
-                  value={value}
-                  onChange={(e) => onChange(e.target.value)}
+                  value={draft}
+                  onChange={(e) => setDraft(e.target.value)}
                   className="detail-focus block min-h-30 w-full resize-none rounded-lg border border-line bg-raised px-3 py-2 text-sm text-ink field-sizing-content"
                 />
-              )}
+              }
             />
           </div>
           <div className="shrink-0">
@@ -285,14 +317,45 @@ export function TaskView({ task, onClose, onDelete, onDataChanged }: TaskViewPro
         >
           <TrashIcon className="size-5" />
         </button>
-        <button
-          type="button"
-          onClick={() => dialogRef.current?.close()}
-          className="detail-focus rounded-lg border border-line px-3 py-1.5 text-sm font-medium hover:bg-raised"
-        >
-          {t("detail.close")}
-        </button>
+        <div className="flex items-center gap-2">
+          {/* The edit controls appear only while a block edits, beside
+              Close; all three buttons share the same box. */}
+          {editing !== null && (
+            <>
+              <button
+                type="button"
+                onClick={() => {
+                  setEditing(null);
+                  setSaveError(null);
+                }}
+                className={`${footerButton} border-line hover:bg-raised`}
+              >
+                {t("detail.block.cancel")}
+              </button>
+              <button
+                type="button"
+                onClick={() => void commitEdit()}
+                disabled={editing === "title" && draft.trim() === ""}
+                className={`${footerButton} border-accent bg-accent text-on-accent hover:bg-accent disabled:cursor-not-allowed disabled:opacity-50`}
+              >
+                {t("detail.block.save")}
+              </button>
+            </>
+          )}
+          <button
+            type="button"
+            onClick={() => dialogRef.current?.close()}
+            className={`${footerButton} border-line hover:bg-raised`}
+          >
+            {t("detail.close")}
+          </button>
+        </div>
       </div>
+      {saveError && (
+        <p role="alert" className="mt-2 text-right text-xs text-danger">
+          {saveError}
+        </p>
+      )}
 
       <dialog
         ref={confirmRef}
