@@ -189,6 +189,19 @@ export function TaskView({ task, onClose, onDelete, onDataChanged }: TaskViewPro
     setEditing(block);
   }
 
+  // The title's bare Enter hands off: flush the title draft, then open the
+  // description with the caret at its end. Ctrl+Enter (and the checkmark,
+  // the outside click, the blur) still leave edit mode outright.
+  const caretToEndRef = useRef(false);
+  function handoffToDescription() {
+    const trimmed = draft.trim();
+    if (trimmed !== "" && draft !== title) void saveBlock("title", trimmed);
+    caretToEndRef.current = true;
+    setDraft(description);
+    setSaveError(null);
+    setEditing("description");
+  }
+
   return (
     <dialog
       ref={dialogRef}
@@ -235,12 +248,13 @@ export function TaskView({ task, onClose, onDelete, onDataChanged }: TaskViewPro
               data-autosave-field
               value={draft}
               onChange={(e) => setDraft(e.target.value)}
-              // Enter leaves the block; the debounce/flush path saves.
+              // Ctrl+Enter leaves edit mode; a bare Enter hands the draft
+              // over to the description, caret at its end.
               onKeyDown={(e) => {
-                if (e.key === "Enter") {
-                  e.preventDefault();
-                  flushAndLeave();
-                }
+                if (e.key !== "Enter") return;
+                e.preventDefault();
+                if (e.ctrlKey) flushAndLeave();
+                else handoffToDescription();
               }}
               // Blur flushes the tail before the block leaves edit mode.
               onBlur={() => flushAndLeave()}
@@ -314,6 +328,14 @@ export function TaskView({ task, onClose, onDelete, onDataChanged }: TaskViewPro
                 <textarea
                   autoFocus
                   data-autosave-field
+                  ref={(el) => {
+                    // A handoff from the title asks for the caret at the end.
+                    if (el && caretToEndRef.current) {
+                      caretToEndRef.current = false;
+                      el.focus();
+                      el.setSelectionRange(el.value.length, el.value.length);
+                    }
+                  }}
                   value={draft}
                   onChange={(e) => setDraft(e.target.value)}
                   onBlur={() => flushAndLeave()}
