@@ -39,9 +39,8 @@ function mapSaveError(error: unknown, t: ReturnType<typeof useT>): string {
   return t("detail.saveError");
 }
 
-// The footer's action buttons share one box — equal width and height for
-// Cancel, Save and Close — so the edit controls appearing and disappearing
-// never shifts the row.
+// The footer's Close button keeps the shared button box so future footer
+// actions stay equal-sized.
 const footerButton =
   "detail-focus w-24 rounded-lg border px-2 py-1.5 text-center text-sm font-medium";
 
@@ -58,12 +57,13 @@ function tabClass(selected: boolean): string {
   ].join(" ");
 }
 
-// The view card: reading the default. No form and no card-level save — the
-// title and the description commit through their own blocks, the footer
-// carries Delete and Close, and the tabs hold the description and the agent
-// placeholder. The card seeds its own title/description state from the task
-// once; the snapshot in App stays a seed, because tab content unmounts on
-// switch and the board refreshes from the commit, not from the card.
+// The view card: reading the default, and typing saves itself — a debounce
+// collapses a burst of keystrokes into one updateTask call, blur/Enter flushes
+// the tail. No Save/Cancel controls: the footer carries Delete and Close, and
+// the tabs hold the description and the agent placeholder. The card seeds its
+// own title/description state from the task once; the snapshot in App stays a
+// seed, because tab content unmounts on switch and the board refreshes from
+// the save, not from the card.
 export function TaskView({ task, onClose, onDelete, onDataChanged }: TaskViewProps) {
   const t = useT();
   const dialogRef = useRef<HTMLDialogElement>(null);
@@ -78,7 +78,8 @@ export function TaskView({ task, onClose, onDelete, onDataChanged }: TaskViewPro
   // draft, and switching tabs cancels the edit with it.
   const [editing, setEditing] = useState<"title" | "description" | null>(null);
   // The draft of the block being edited and the last refused save's message:
-  // the commit controls live in the card's footer, so both live here too.
+  // auto-save owns the commit, the refusal reason stays visible under the
+  // footer until the next successful save or a re-entry into the block.
   const [draft, setDraft] = useState("");
   const [saveError, setSaveError] = useState<string | null>(null);
   // Description is the default on every open: the component mounts fresh per
@@ -94,39 +95,63 @@ export function TaskView({ task, onClose, onDelete, onDataChanged }: TaskViewPro
     dialogRef.current?.showModal();
   }, []);
 
-  // A committed block sends its new value plus the other field's current
-  // value: every updateTask call is a full overwrite, and the stored task
-  // never loses data.
-  async function commitTitle(next: string): Promise<string | null> {
-    const trimmed = next.trim();
-    if (trimmed === "") return t("detail.saveError.emptyTitle");
-    try {
-      await api.updateTask(task.id, trimmed, description);
-      setTitle(trimmed);
-      setEditing(null);
-      onDataChanged();
-      return null;
-    } catch (error) {
-      console.error("task title save rejected", error);
-      return mapSaveError(error, t);
+  // Typed changes save themselves: a short debounce turns a burst of typing
+  // into one updateTask call, and the field's blur flushes the tail before
+  // the block leaves edit mode. A blank title never saves; a blank
+  // description falls back to the title, as the merged form did.
+  async function saveBlock(block: "title" | "description", value: string) {
+    const trimmed = value.trim();
+    if (block === "title") {
+      if (trimmed === "") return;
+      try {
+        await api.updateTask(task.id, trimmed, description);
+        setTitle(trimmed);
+        setSaveError(null);
+        onDataChanged();
+      } catch (error) {
+        console.error("task title auto-save rejected", error);
+        setSaveError(mapSaveError(error, t));
+      }
+      return;
     }
-  }
-
-  async function commitDescription(next: string): Promise<string | null> {
-    const trimmed = next.trim();
-    // A blank description falls back to the title, as the merged form did:
-    // the stored description stays non-empty.
     const final = trimmed !== "" ? trimmed : title.trim();
     try {
       await api.updateTask(task.id, title, final);
       setDescription(final);
-      setEditing(null);
+      setSaveError(null);
       onDataChanged();
-      return null;
     } catch (error) {
-      console.error("task description save rejected", error);
-      return mapSaveError(error, t);
+      console.error("task description auto-save rejected", error);
+      setSaveError(mapSaveError(error, t));
     }
+  }
+
+  // The debounce: while a block edits, every keystroke restarts the timer
+  // and the last one fires the save. A draft equal to the stored value — or
+  // a blank title — has nothing to save. A refused save leaves the stored
+  // value untouched and the reason under the footer.
+  useEffect(() => {
+    if (editing === null) return;
+    const block = editing;
+    const current = block === "title" ? title : description;
+    if (draft === current) return;
+    if (block === "title" && draft.trim() === "") return;
+    const timer = window.setTimeout(() => void saveBlock(block, draft), 400);
+    return () => window.clearTimeout(timer);
+    // eslint-disable-next-line react-hooks/exhaustive-deps
+  }, [draft, editing, title, description]);
+
+  // Leaving a block (blur, Enter): flush any un-debounced keystroke, then
+  // return to the read view.
+  function flushAndLeave() {
+    if (editing !== null) {
+      const block = editing;
+      const current = block === "title" ? title : description;
+      if (draft !== current && !(block === "title" && draft.trim() === "")) {
+        void saveBlock(block, draft);
+      }
+    }
+    setEditing(null);
   }
 
   // Selection follows focus: the arrow moves focus and selects in one step,
@@ -157,17 +182,6 @@ export function TaskView({ task, onClose, onDelete, onDataChanged }: TaskViewPro
     setDraft(block === "title" ? title : description);
     setSaveError(null);
     setEditing(block);
-  }
-
-  // The footer's Save: the same gate the blank title used to own — an empty
-  // title cannot be committed — and a refused save keeps the block open with
-  // its draft and the reason shown under the footer.
-  async function commitEdit() {
-    if (editing === null) return;
-    if (editing === "title" && draft.trim() === "") return;
-    const failure =
-      editing === "title" ? await commitTitle(draft) : await commitDescription(draft);
-    setSaveError(failure);
   }
 
   return (
@@ -204,14 +218,15 @@ export function TaskView({ task, onClose, onDelete, onDataChanged }: TaskViewPro
               autoFocus
               value={draft}
               onChange={(e) => setDraft(e.target.value)}
-              // Enter commits like the footer's Save; the blank-title gate
-              // keeps it inert on an empty draft.
+              // Enter leaves the block; the debounce/flush path saves.
               onKeyDown={(e) => {
                 if (e.key === "Enter") {
                   e.preventDefault();
-                  void commitEdit();
+                  flushAndLeave();
                 }
               }}
+              // Blur flushes the tail before the block leaves edit mode.
+              onBlur={() => flushAndLeave()}
               className="detail-focus w-full rounded-lg border border-line bg-raised px-3 py-2 text-sm text-ink"
             />
           }
@@ -281,6 +296,7 @@ export function TaskView({ task, onClose, onDelete, onDataChanged }: TaskViewPro
                   autoFocus
                   value={draft}
                   onChange={(e) => setDraft(e.target.value)}
+                  onBlur={() => flushAndLeave()}
                   className="detail-focus block min-h-30 w-full resize-none rounded-lg border border-line bg-raised px-3 py-2 text-sm text-ink field-sizing-content"
                 />
               }
@@ -317,39 +333,15 @@ export function TaskView({ task, onClose, onDelete, onDataChanged }: TaskViewPro
         >
           <TrashIcon className="size-5" />
         </button>
-        <div className="flex items-center gap-2">
-          {/* The edit controls appear only while a block edits, beside
-              Close; all three buttons share the same box. */}
-          {editing !== null && (
-            <>
-              <button
-                type="button"
-                onClick={() => {
-                  setEditing(null);
-                  setSaveError(null);
-                }}
-                className={`${footerButton} border-line hover:bg-raised`}
-              >
-                {t("detail.block.cancel")}
-              </button>
-              <button
-                type="button"
-                onClick={() => void commitEdit()}
-                disabled={editing === "title" && draft.trim() === ""}
-                className={`${footerButton} border-accent bg-accent text-on-accent hover:bg-accent disabled:cursor-not-allowed disabled:opacity-50`}
-              >
-                {t("detail.block.save")}
-              </button>
-            </>
-          )}
-          <button
-            type="button"
-            onClick={() => dialogRef.current?.close()}
-            className={`${footerButton} border-line hover:bg-raised`}
-          >
-            {t("detail.close")}
-          </button>
-        </div>
+        {/* No Save/Cancel: typed changes save themselves (debounced, flushed
+            on blur/Enter), so the footer carries only Close. */}
+        <button
+          type="button"
+          onClick={() => dialogRef.current?.close()}
+          className={`${footerButton} border-line hover:bg-raised`}
+        >
+          {t("detail.close")}
+        </button>
       </div>
       {saveError && (
         <p role="alert" className="mt-2 text-right text-xs text-danger">
