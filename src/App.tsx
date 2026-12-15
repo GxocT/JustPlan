@@ -14,7 +14,8 @@ import { NameDialog } from "./components/Dialogs";
 import { ProjectSettingsDialog } from "./components/ProjectSettingsDialog";
 import { Rail } from "./components/Rail";
 import { SettingsScreen } from "./components/SettingsScreen";
-import { TaskDetail, type DetailState } from "./components/TaskDetail";
+import { TaskCreate } from "./components/TaskCreate";
+import { TaskView } from "./components/TaskView";
 import { WeekStrip } from "./components/WeekStrip";
 import { setLanguage, useI18n, useT, type Language } from "./i18n";
 import type {
@@ -24,6 +25,7 @@ import type {
   AgentStatusDto,
   BoardDto,
   DatabaseInfoDto,
+  DetailState,
   ProjectDto,
   ServerStatusDto,
   TaskDto,
@@ -716,44 +718,40 @@ export default function App() {
   function openTaskFromBoard(taskId: number) {
     if (!board) return;
     const task = allTasks(board).find((x) => x.id === taskId);
-    if (task) setDetail({ mode: "edit", task });
+    if (task) setDetail({ mode: "view", task });
   }
 
   async function openTaskFromStrip(taskId: number, projectId: number) {
     const boardOfTask = await api.getBoard(projectId);
     const task = allTasks(boardOfTask).find((x) => x.id === taskId);
-    if (task) setDetail({ mode: "edit", task });
+    if (task) setDetail({ mode: "view", task });
   }
 
-  // A successful save closes the card; a rejected one stays open and its
-  // message travels to the view to render below the image strip.
+  // A successful creation closes the card; a rejected one stays open and its
+  // message travels to the view to render below the image strip. The view
+  // card's blocks commit through the api themselves.
   async function saveDetail(
     title: string,
     description: string,
     images: string[],
   ): Promise<string | null> {
-    if (!detail) return null;
-    if (detail.mode === "create") {
-      // A successful creation closes the overlay like an edit save does; a
-      // refused one keeps the view open with its fields and pending images.
-      const failure = await createTask(title, description, detail.targetStatus, images);
-      if (failure === null) setDetail(null);
-      return failure;
-    }
-    try {
-      await api.updateTask(detail.task.id, title, description);
-      refreshBoard();
-      refreshWeek();
-      setDetail(null);
-      return null;
-    } catch (error) {
-      console.error("task save rejected", error);
-      return error instanceof Error ? error.message : String(error);
-    }
+    if (!detail || detail.mode !== "create") return null;
+    // A successful creation closes the overlay; a refused one keeps the view
+    // open with its fields and pending images.
+    const failure = await createTask(title, description, detail.targetStatus, images);
+    if (failure === null) setDetail(null);
+    return failure;
   }
 
+  // The view card's committed blocks refresh the board and the week strip, so
+  // the card and the strip entry show the new value immediately.
+  const onDataChanged = useCallback(() => {
+    refreshBoard();
+    refreshWeek();
+  }, [refreshBoard, refreshWeek]);
+
   function deleteDetailTask() {
-    if (detail?.mode !== "edit") return;
+    if (detail?.mode !== "view") return;
     void api.deleteTask(detail.task.id);
     setDetail(null);
     refreshBoard();
@@ -874,15 +872,21 @@ export default function App() {
           }}
         />
       )}
-      {detail && (
-        <TaskDetail
-          key={detail.mode === "edit" ? detail.task.id : "create"}
-          detail={detail}
+      {detail && (detail.mode === "create" ? (
+        <TaskCreate
+          key="create"
           onClose={() => setDetail(null)}
           onSave={saveDetail}
-          onDelete={deleteDetailTask}
         />
-      )}
+      ) : (
+        <TaskView
+          key={detail.task.id}
+          task={detail.task}
+          onClose={() => setDetail(null)}
+          onDelete={deleteDetailTask}
+          onDataChanged={onDataChanged}
+        />
+      ))}
       {/* Off omits the approval control: no session is tracked, so no request
           can be presented. */}
       {integration.enabled && approvalStatus && (

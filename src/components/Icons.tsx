@@ -205,3 +205,26 @@ export function CheckIcon({ className }: IconProps) {
     </svg>
   );
 }
+
+// The click-to-edit block's pencil: a slanted body with the tip split off by
+// two short strokes, legible at the block corner's small size.
+export function PencilIcon({ className }: IconProps) {
+  return (
+    <svg viewBox="0 0 16 16" className={className} aria-hidden="true">
+      <path
+        d="M10.9 2.6a1.84 1.84 0 0 1 2.6 2.6L5.9 12.8l-3.4.8.8-3.4 7.6-7.6Z"
+        fill="none"
+        stroke="currentColor"
+        strokeWidth="1.4"
+        strokeLinejoin="round"
+      />
+      <path
+        d="M9.6 3.9l2.6 2.6"
+        fill="none"
+        stroke="currentColor"
+        strokeWidth="1.4"
+        strokeLinecap="round"
+      />
+    </svg>
+  );
+}
