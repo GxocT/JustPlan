@@ -676,6 +676,28 @@ export default function App() {
     refreshBoard();
   }
 
+  async function moveProject(projectId: number, targetIndex: number) {
+    // Optimistic reorder of the rail: the drop frame shows the new chip order,
+    // so the local list is updated synchronously first and the API call lands
+    // in the background. The refetch below replaces the optimistic state with
+    // server truth; a rejected command is therefore rolled back by the same
+    // path as moveTask.
+    setProjects((prev) => {
+      const current = prev.findIndex((p) => p.id === projectId);
+      if (current === -1) return prev;
+      const next = [...prev];
+      const [moved] = next.splice(current, 1);
+      next.splice(Math.max(0, Math.min(targetIndex, next.length)), 0, moved);
+      return next;
+    });
+    try {
+      await api.moveProject(projectId, targetIndex);
+    } catch (error) {
+      console.error("project move rejected", error);
+    }
+    void api.listProjects().then(setProjects);
+  }
+
   function openTaskFromBoard(taskId: number) {
     if (!board) return;
     const task = allTasks(board).find((x) => x.id === taskId);
@@ -745,6 +767,7 @@ export default function App() {
         onOpenProjectSettings={setSettingsProjectId}
         onOpenSettings={() => setView("settings")}
         onToggleTheme={toggleTheme}
+        onMoveProject={moveProject}
       />
 
       <main className="flex min-w-0 flex-1 flex-col">

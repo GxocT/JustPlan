@@ -41,6 +41,8 @@ interface ProjectRow {
   colorIndex: number;
   iconImage: string | null;
   workdir: string | null;
+  // The rail order: the listing sorts by it, the move renumbers it (design D6).
+  position: number;
 }
 
 interface TaskRow {
@@ -225,6 +227,14 @@ function hydrate(): MockState {
       // empty, like a task that was never dispatched.
       if (!Array.isArray(parsed.agent.messages)) {
         parsed.agent.messages = [];
+      }
+      // Harness state written before the project position existed: backfill
+      // it from the array index — the stored order is the insertion order —
+      // like the migration backfills the id order.
+      if (Array.isArray(parsed.projects)) {
+        parsed.projects.forEach((p, i) => {
+          if (!Number.isInteger(p.position)) p.position = i;
+        });
       }
       return parsed;
     } catch {
@@ -496,8 +506,11 @@ function renumber(column: TaskRow[]): void {
   });
 }
 
+// Mirrors projects.rs::list_projects: position, then id.
 export function listProjects(): ProjectDto[] {
-  return state.projects.map(projectRow);
+  return [...state.projects]
+    .toSorted((a, b) => a.position - b.position || a.id - b.id)
+    .map(projectRow);
 }
 
 export function addProject(name: string): ProjectDto {
@@ -505,7 +518,8 @@ export function addProject(name: string): ProjectDto {
   // Divergence from the backend's random palette pick: the harness assigns
   // colors round-robin from the persisted cursor so screenshots stay
   // reproducible across reloads.
-  const project = { id: state.nextProjectId++, name: trimmed, colorIndex: state.colorCursor++ % PALETTE_LEN, iconImage: null, workdir: null };
+  const position = state.projects.reduce((max, p) => Math.max(max, p.position), -1) + 1;
+  const project = { id: state.nextProjectId++, name: trimmed, colorIndex: state.colorCursor++ % PALETTE_LEN, iconImage: null, workdir: null, position };
   state.projects.push(project);
   persist();
   return projectRow(project);
@@ -546,6 +560,23 @@ export function deleteProject(id: number): void {
   state.attachments = state.attachments.filter((a) => !taskIds.includes(a.taskId));
   state.agent.runs = state.agent.runs.filter((r) => !taskIds.includes(r.taskId));
   persist();
+}
+
+// Port of projects.rs::move_project: drop the project from the ordering,
+// re-insert it at the clamped index excluding itself, renumber 0..n.
+export function moveProject(projectId: number, targetIndex: number): ProjectDto {
+  const project = state.projects.find((p) => p.id === projectId);
+  if (!project) throw new Error(`project ${projectId} not found`);
+  const ordered = state.projects
+    .filter((p) => p.id !== projectId)
+    .toSorted((a, b) => a.position - b.position || a.id - b.id);
+  const index = Math.max(0, Math.min(targetIndex, ordered.length));
+  ordered.splice(index, 0, project);
+  ordered.forEach((p, i) => {
+    p.position = i;
+  });
+  persist();
+  return projectRow(project);
 }
 
 // The browser harness reads no local files; the picker uses a file input and

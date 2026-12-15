@@ -10,7 +10,7 @@ mod tests {
         crate::db::migrate(&conn).unwrap();
 
         let version = current_version(&conn).unwrap();
-        assert_eq!(version, 10);
+        assert_eq!(version, 11);
 
         let names: Vec<String> = conn
             .prepare("SELECT name FROM sqlite_master WHERE type='table' ORDER BY name")
@@ -60,7 +60,7 @@ mod tests {
 
         migrate(&conn).unwrap();
 
-        assert_eq!(current_version(&conn).unwrap(), 10);
+        assert_eq!(current_version(&conn).unwrap(), 11);
         let columns: Vec<String> = conn
             .prepare("SELECT name FROM pragma_table_info('projects') ORDER BY cid")
             .unwrap()
@@ -77,7 +77,7 @@ mod tests {
         let conn = Connection::open(dir.join("planner.db")).unwrap();
         migrate(&conn).unwrap();
         migrate(&conn).unwrap();
-        assert_eq!(current_version(&conn).unwrap(), 10);
+        assert_eq!(current_version(&conn).unwrap(), 11);
     }
 
     /// A database at version 5 with a seeded board, exactly what the previous
@@ -138,7 +138,7 @@ mod tests {
 
         migrate(&conn).unwrap();
 
-        assert_eq!(current_version(&conn).unwrap(), 10);
+        assert_eq!(current_version(&conn).unwrap(), 11);
         // The board survived untouched: same rows, same order, same counts.
         assert_eq!(task_titles(&conn), before);
         assert_eq!(count(&conn, "projects"), 1);
@@ -179,7 +179,7 @@ mod tests {
 
         migrate(&conn).unwrap();
 
-        assert_eq!(current_version(&conn).unwrap(), 10);
+        assert_eq!(current_version(&conn).unwrap(), 11);
         // The board survived the additive step untouched.
         assert_eq!(task_titles(&conn), before);
         assert_eq!(count(&conn, "task_messages"), 0);
@@ -220,7 +220,7 @@ mod tests {
 
         migrate(&conn).unwrap();
 
-        assert_eq!(current_version(&conn).unwrap(), 10);
+        assert_eq!(current_version(&conn).unwrap(), 11);
         // The board survived the rebuild untouched.
         assert_eq!(task_titles(&conn), before);
         // The thread rows survived with their identity and kinds; the
@@ -258,6 +258,86 @@ mod tests {
             )
             .unwrap();
         assert_eq!(indexes, 2);
+    }
+
+    /// A database at version 10, exactly what the previous build left: every
+    /// step up to the append-only run log applied, with three projects seeded
+    /// in an insertion order that differs from their id order.
+    fn write_v10_database_with_projects(conn: &Connection) {
+        conn.execute_batch(crate::db::SCHEMA_V1).unwrap();
+        conn.execute_batch("CREATE TABLE schema_version (version INTEGER NOT NULL);")
+            .unwrap();
+        conn.execute("INSERT INTO schema_version (version) VALUES (1)", [])
+            .unwrap();
+        conn.execute_batch("ALTER TABLE projects ADD COLUMN icon_image TEXT NULL;")
+            .unwrap();
+        conn.execute("INSERT INTO schema_version (version) VALUES (2)", [])
+            .unwrap();
+        conn.execute_batch(crate::db::SCHEMA_V2_TO_V3).unwrap();
+        conn.execute("INSERT INTO schema_version (version) VALUES (3)", [])
+            .unwrap();
+        conn.execute_batch(crate::db::SCHEMA_V3_TO_V4).unwrap();
+        conn.execute("INSERT INTO schema_version (version) VALUES (4)", [])
+            .unwrap();
+        conn.execute_batch(crate::db::SCHEMA_V4_TO_V5).unwrap();
+        conn.execute("INSERT INTO schema_version (version) VALUES (5)", [])
+            .unwrap();
+        conn.execute_batch(crate::db::SCHEMA_V5_TO_V6).unwrap();
+        conn.execute("INSERT INTO schema_version (version) VALUES (6)", [])
+            .unwrap();
+        // The flow step renames parent keys tasks reference: enforcement off.
+        conn.pragma_update(None, "foreign_keys", "OFF").unwrap();
+        conn.execute_batch(crate::db::SCHEMA_V6_TO_V7).unwrap();
+        conn.pragma_update(None, "foreign_keys", "ON").unwrap();
+        conn.execute("INSERT INTO schema_version (version) VALUES (7)", [])
+            .unwrap();
+        conn.execute_batch(crate::db::SCHEMA_V7_TO_V8).unwrap();
+        conn.execute("INSERT INTO schema_version (version) VALUES (8)", [])
+            .unwrap();
+        conn.execute_batch(crate::db::SCHEMA_V8_TO_V9).unwrap();
+        conn.execute("INSERT INTO schema_version (version) VALUES (9)", [])
+            .unwrap();
+        // The rebuild step (dropping the task_id uniqueness): enforcement off.
+        conn.pragma_update(None, "foreign_keys", "OFF").unwrap();
+        conn.execute_batch(crate::db::SCHEMA_V9_TO_V10).unwrap();
+        conn.pragma_update(None, "foreign_keys", "ON").unwrap();
+        conn.execute("INSERT INTO schema_version (version) VALUES (10)", [])
+            .unwrap();
+        conn.execute_batch(
+            "INSERT INTO projects (id, name, color_index, created_at) VALUES
+                (3, 'Third', 0, '2026-01-01T00:00:00+00:00'),
+                (1, 'First', 0, '2026-01-02T00:00:00+00:00'),
+                (2, 'Second', 0, '2026-01-03T00:00:00+00:00');",
+        )
+        .unwrap();
+    }
+
+    #[test]
+    fn a_version_ten_database_backfills_project_positions_in_id_order() {
+        let dir = temp_dir("migrations-v10-to-v11");
+        let conn = Connection::open(dir.join("planner.db")).unwrap();
+        write_v10_database_with_projects(&conn);
+
+        migrate(&conn).unwrap();
+
+        assert_eq!(current_version(&conn).unwrap(), 11);
+        // The backfill follows the id order, gap-free from 0 — not the
+        // insertion order the projects were written in.
+        let rows: Vec<(i64, i64)> = conn
+            .prepare("SELECT id, position FROM projects ORDER BY position, id")
+            .unwrap()
+            .query_map([], |row| Ok((row.get(0)?, row.get(1)?)))
+            .unwrap()
+            .collect::<Result<Vec<_>, _>>()
+            .unwrap();
+        assert_eq!(rows, vec![(1, 0), (2, 1), (3, 2)]);
+        // The listing keeps the id order the column carries.
+        let listed: Vec<i64> = crate::projects::list_projects(&conn)
+            .unwrap()
+            .into_iter()
+            .map(|p| p.id)
+            .collect();
+        assert_eq!(listed, vec![1, 2, 3]);
     }
 
     /// Seeds one project and task on a fully migrated database and enables

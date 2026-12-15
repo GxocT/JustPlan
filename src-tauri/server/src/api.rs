@@ -83,6 +83,13 @@ fn call(state: &ServerState, operation: &str, args: &Map<String, Value>) -> Resu
             // the server only owns the cascade (design D12).
             mutate(db, |conn| json(projects::delete_project(conn, id)?))
         }
+        "project_move" => {
+            let project_id = arg_id(args, "project_id")?;
+            let target_index = arg_id(args, "target_index")?;
+            mutate(db, |conn| {
+                json(projects::move_project(conn, project_id, target_index)?)
+            })
+        }
         "task_add" => {
             let project_id = arg_id(args, "project_id")?;
             let status = arg_str(args, "status")?;
@@ -462,6 +469,29 @@ mod tests {
         assert_eq!(updated["name"], json!("Yard"));
         assert_eq!(updated["colorIndex"], json!(2));
 
+        // The rail reorder: a second project joins, then moves to the front;
+        // the listing answers in the stored order and the move advances the
+        // revision like every planner mutation.
+        let (status, second) = post(addr, "project_add", json!({ "name": "Depot" }));
+        assert!(status.starts_with("HTTP/1.1 200"), "{status}: {second}");
+        let second_id = second["id"].as_i64().unwrap();
+        let (status, moved_project) = post(
+            addr,
+            "project_move",
+            json!({ "project_id": second_id, "target_index": 0 }),
+        );
+        assert!(status.starts_with("HTTP/1.1 200"), "{status}: {moved_project}");
+        assert_eq!(moved_project["id"], json!(second_id));
+        let (status, listed) = post(addr, "project_list", json!({}));
+        assert!(status.starts_with("HTTP/1.1 200"), "{status}: {listed}");
+        let order: Vec<i64> = listed
+            .as_array()
+            .unwrap()
+            .iter()
+            .map(|p| p["id"].as_i64().unwrap())
+            .collect();
+        assert_eq!(order, vec![second_id, project_id]);
+
         // Tasks and the board.
         let (status, task) = post(
             addr,
@@ -553,7 +583,7 @@ mod tests {
         // Every planner mutation advanced the revision; the reads and the
         // mapping writes did not.
         let revision_after = state.db.with(revision::current).unwrap();
-        assert_eq!(revision_after, revision_start + 6);
+        assert_eq!(revision_after, revision_start + 8);
 
         // Deletes: the task takes its run records with it.
         let (status, _) = post(addr, "task_delete", json!({ "id": task_id }));
