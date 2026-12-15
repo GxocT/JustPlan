@@ -39,14 +39,16 @@ function mapSaveError(error: unknown, t: ReturnType<typeof useT>): string {
   return t("detail.saveError");
 }
 
-// The selected tab carries the underline drawn on a pseudo-element's border
-// (forced-colors keeps borders, drops backgrounds), plus the colour shift —
-// never the colour alone. Dimensions stay identical between the two states.
+// Only the selected tab carries the underline — drawn on a pseudo-element's
+// border (forced-colors keeps borders, drops backgrounds), plus the colour
+// shift — never the colour alone. Dimensions stay identical between the two
+// states.
 function tabClass(selected: boolean): string {
   return [
     "relative px-3 py-2 text-sm font-medium",
-    "after:absolute after:inset-x-0 after:bottom-0 after:h-0 after:border-b-2 after:border-accent after:content-['']",
-    selected ? "text-ink" : "text-muted hover:text-ink",
+    selected
+      ? "text-ink after:absolute after:inset-x-0 after:bottom-0 after:h-0 after:border-b-2 after:border-accent after:content-['']"
+      : "text-muted hover:text-ink",
   ].join(" ");
 }
 
@@ -147,7 +149,10 @@ export function TaskView({ task, onClose, onDelete, onDataChanged }: TaskViewPro
       {...({ closedby: "any" } as object)}
       aria-labelledby="task-view-title-block"
       onPaste={(e) => stripRef.current?.paste(e)}
-      className="m-auto w-[39rem] max-w-[90vw] rounded-2xl border border-line bg-sunken p-4 text-ink shadow-xl backdrop:bg-black/40"
+      // The minimum height matches the card's width (a square card), so short
+      // tasks do not collapse into a short strip; the footer pins to the
+      // bottom via mt-auto in the column flow.
+      className="m-auto flex min-h-[39rem] w-[39rem] max-w-[90vw] flex-col rounded-2xl border border-line bg-sunken p-4 text-ink shadow-xl backdrop:bg-black/40"
     >
       {/* The title is the card's heading, editable in place and labelled
           nowhere else. */}
@@ -266,7 +271,7 @@ export function TaskView({ task, onClose, onDelete, onDataChanged }: TaskViewPro
         </div>
       )}
 
-      <div className="mt-4 flex items-center justify-between">
+      <div className="mt-auto flex items-center justify-between pt-4">
         <button
           type="button"
           onClick={() => confirmRef.current?.showModal()}
