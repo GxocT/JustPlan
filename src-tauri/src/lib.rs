@@ -784,6 +784,7 @@ pub fn run() {
             task_attachment_get,
             task_attachment_add,
             task_attachment_delete,
+            task_message_list,
             update_task,
             delete_task,
             get_board,
@@ -1280,35 +1281,35 @@ mod tests {
         assert_eq!(again, last);
     }
 
-    // ---- agent integration wiring (tasks 1.2, 3.1) ----
+    // ---- command wiring (tasks 1.2, 3.1; widened after task-agent-chat) ----
 
     #[test]
-    fn every_agent_command_is_registered_in_the_invoke_handler() {
+    fn every_command_is_registered_in_the_invoke_handler() {
         // The handler list is the only wiring that makes a command reachable
         // from the frontend: a defined-but-unregistered command is invisible
         // to the app (a runtime "unknown command"). The check stays
         // structural on purpose — the compiler cannot check registration —
         // but both sets derive from the source, so no hardcoded list can
-        // drift (design D4).
+        // drift (design D4). It covers every command, not just the agent
+        // ones: an unregistered `task_message_list` once shipped an Agent
+        // tab whose thread fetch rejected silently.
         let source = include_str!("lib.rs");
         let lines: Vec<&str> = source.lines().collect();
-        // Every `#[tauri::command]` function named `agent_*`: the attribute
-        // line is immediately followed by the signature in this file.
+        // Every `#[tauri::command]` function: the attribute line is
+        // immediately followed by the signature in this file.
         let defined: Vec<String> = lines
             .iter()
             .enumerate()
             .filter(|(_, line)| line.trim() == "#[tauri::command]")
-            .filter_map(|(index, _)| lines.get(index + 1)?.trim_start().strip_prefix("fn agent_"))
+            .filter_map(|(index, _)| lines.get(index + 1)?.trim_start().strip_prefix("fn "))
             .map(|rest| {
-                let name: String = rest
-                    .chars()
+                rest.chars()
                     .take_while(|c| c.is_ascii_alphanumeric() || *c == '_')
-                    .collect();
-                format!("agent_{name}")
+                    .collect()
             })
             .collect();
-        assert!(!defined.is_empty(), "no agent commands found in the source");
-        // Every `agent_*` entry of the handler list.
+        assert!(!defined.is_empty(), "no commands found in the source");
+        // Every entry of the handler list.
         let start = source
             .find("tauri::generate_handler![")
             .expect("the invoke handler");
@@ -1318,9 +1319,10 @@ mod tests {
             .expect("the handler list");
         let registered: Vec<String> = source[start..end]
             .lines()
+            .skip(1)
             .map(str::trim)
             .map(|line| line.trim_end_matches(','))
-            .filter(|entry| entry.starts_with("agent_"))
+            .filter(|entry| !entry.is_empty())
             .map(str::to_string)
             .collect();
         for name in &defined {

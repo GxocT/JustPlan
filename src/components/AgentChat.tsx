@@ -31,25 +31,41 @@ export function AgentChat({ taskId, agentStatus, onPermissionsChanged }: AgentCh
   const formRef = useRef<HTMLFormElement>(null);
 
   const refresh = () =>
-    api.listTaskMessages(taskId).then((list) => {
-      setMessages(list);
-    });
+    api
+      .listTaskMessages(taskId)
+      .then((list) => {
+        setMessages(list);
+      })
+      .catch((error) => {
+        // The thread keeps what it has; the failure is logged, never silent.
+        console.error("thread load failed", error);
+      });
 
   // The thread loads on open and refreshes on every agent event of this
   // task: a reply lands through the backfill the execution-end frame
   // triggers, and the event is the only signal the view gets.
   useEffect(() => {
     let cancelled = false;
-    void api.listTaskMessages(taskId).then((list) => {
-      if (!cancelled) setMessages(list);
-    });
+    void api
+      .listTaskMessages(taskId)
+      .then((list) => {
+        if (!cancelled) setMessages(list);
+      })
+      .catch((error) => {
+        console.error("thread load failed", error);
+      });
     const unsubscribe = onAgentEvent((payload) => {
       // Status pushes carry no new thread rows; the event frames do — a
       // reply lands through the backfill an execution-end frame triggers.
       if (payload.kind !== "event" || payload.taskId !== taskId) return;
-      void api.listTaskMessages(taskId).then((list) => {
-        if (!cancelled) setMessages(list);
-      });
+      void api
+        .listTaskMessages(taskId)
+        .then((list) => {
+          if (!cancelled) setMessages(list);
+        })
+        .catch((error) => {
+          console.error("thread load failed", error);
+        });
     });
     return () => {
       cancelled = true;
