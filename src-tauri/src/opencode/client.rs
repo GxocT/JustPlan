@@ -1,6 +1,7 @@
 //! Typed OpenCode v2 API calls and the `/api/event` stream handle.
 //!
-//! Session create/get, prompt send, interrupt and permission list/reply over
+//! Session create/get, prompt send, interrupt, message-history walk and
+//! permission list/reply over
 //! [`crate::opencode::http`], plus the event handle that owns the SSE
 //! connection, re-resolves the service from the registration file on every
 //! reconnect and yields raw parsed events plus connection-gap signals.
@@ -277,6 +278,165 @@ pub(crate) fn interrupt_session(
         return Err(ClientError::Http(reply.status));
     }
     Ok(())
+}
+
+// ---- session message history ----
+
+/// The history page size: the service caps the limit at 200 — verified
+/// live against v2.5.0, where larger limits answer 400.
+const HISTORY_PAGE_LIMIT: usize = 200;
+
+/// Upper bound on the pagination walk: a service that never ends its
+/// cursor cannot hang the backfill; the walk stops at the cap with the
+/// messages it collected.
+const HISTORY_MAX_PAGES: usize = 100;
+
+/// The side of the conversation a stored message came from. The history
+/// bookkeeping types (idle, synthetic, compaction, ...) carry nothing the
+/// thread shows and never reach this type.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) enum SessionMessageRole {
+    User,
+    Agent,
+}
+
+impl SessionMessageRole {
+    /// The stored role of the message — the thread's role vocabulary, the
+    /// same strings the `task_messages` rows carry.
+    pub(crate) fn as_str(self) -> &'static str {
+        match self {
+            SessionMessageRole::User => "user",
+            SessionMessageRole::Agent => "agent",
+        }
+    }
+}
+
+/// One message of a session's history, filtered down to what the thread
+/// stores: the message id — the backfill's upsert key — the role, the
+/// text — for an assistant message the text parts only, reasoning and
+/// tool parts are dropped — and the service's creation time in
+/// milliseconds.
+#[derive(Debug, PartialEq)]
+pub(crate) struct SessionMessage {
+    pub id: String,
+    pub role: SessionMessageRole,
+    pub text: String,
+    pub created_at: i64,
+}
+
+/// Percent-encodes a query value: the pagination cursor is base64 and can
+/// carry `+`, `/` and `=`, which would not survive the query unencoded.
+fn encode_query_value(value: &str) -> String {
+    let mut out = String::with_capacity(value.len());
+    for byte in value.as_bytes() {
+        match byte {
+            b'A'..=b'Z' | b'a'..=b'z' | b'0'..=b'9' | b'-' | b'_' | b'.' | b'~' => {
+                out.push(*byte as char)
+            }
+            _ => out.push_str(&format!("%{byte:02X}")),
+        }
+    }
+    out
+}
+
+/// Filters one history item down to a stored message. `None` for the
+/// bookkeeping types and for kept types without text; kept items without
+/// an id or a creation time are skipped too — the idempotency key and the
+/// thread order both need them, and one odd item must not fail the whole
+/// backfill. Structural failures (status, envelope) stay errors at the
+/// caller.
+fn parse_session_message(item: &Value) -> Option<SessionMessage> {
+    let message_type = item.get("type").and_then(Value::as_str)?;
+    let (role, text) = match message_type {
+        "user" => (
+            SessionMessageRole::User,
+            item.get("text")
+                .and_then(Value::as_str)
+                .unwrap_or("")
+                .to_string(),
+        ),
+        "assistant" => {
+            let mut texts = Vec::new();
+            if let Some(parts) = item.get("content").and_then(Value::as_array) {
+                for part in parts {
+                    if part.get("type").and_then(Value::as_str) == Some("text") {
+                        if let Some(text) = part.get("text").and_then(Value::as_str) {
+                            if !text.is_empty() {
+                                texts.push(text);
+                            }
+                        }
+                    }
+                }
+            }
+            (SessionMessageRole::Agent, texts.join("\n"))
+        }
+        _ => return None,
+    };
+    if text.is_empty() {
+        return None;
+    }
+    let id = item
+        .get("id")
+        .and_then(Value::as_str)
+        .filter(|id| !id.is_empty())?;
+    let created_at = item
+        .get("time")
+        .and_then(|time| time.get("created"))
+        .and_then(Value::as_i64)?;
+    Some(SessionMessage {
+        id: id.to_string(),
+        role,
+        text: text.to_string(),
+        created_at,
+    })
+}
+
+/// Fetches the session's message history (`GET /api/session/{id}/message`)
+/// in ascending order, following the pagination cursor to the end, and
+/// filters every item down to what the thread stores (see
+/// [`parse_session_message`]). This is the backfill's authoritative source:
+/// the event stream is live-only, so everything the thread shows beyond
+/// the live delta comes from here.
+pub(crate) fn list_session_messages(
+    registration_path: &Path,
+    session_id: &str,
+) -> Result<Vec<SessionMessage>, ClientError> {
+    let mut messages = Vec::new();
+    let mut cursor: Option<String> = None;
+    for _ in 0..HISTORY_MAX_PAGES {
+        let mut path =
+            format!("/api/session/{session_id}/message?limit={HISTORY_PAGE_LIMIT}&order=asc");
+        if let Some(next) = cursor.as_deref() {
+            path.push_str("&cursor=");
+            path.push_str(&encode_query_value(next));
+        }
+        let reply = send(registration_path, "GET", &path, None)?;
+        if reply.status != 200 {
+            return Err(ClientError::Http(reply.status));
+        }
+        let body = reply.json().map_err(|_| ClientError::Malformed)?;
+        let items = body
+            .get("data")
+            .and_then(Value::as_array)
+            .ok_or(ClientError::Malformed)?;
+        for item in items {
+            if let Some(message) = parse_session_message(item) {
+                messages.push(message);
+            }
+        }
+        // The cursor ends only when the service stops offering one; a page
+        // that is short of the limit still carries the next anchor.
+        cursor = body
+            .get("cursor")
+            .and_then(|cursor| cursor.get("next"))
+            .and_then(Value::as_str)
+            .filter(|next| !next.is_empty())
+            .map(str::to_string);
+        if cursor.is_none() {
+            return Ok(messages);
+        }
+    }
+    Ok(messages)
 }
 
 // ---- permissions ----
@@ -1010,6 +1170,164 @@ mod tests {
             assert_eq!(
                 reply_permission(&temp.path, "ses_x", "perm_x", PermissionDecision::Reject).unwrap_err(),
                 ClientError::Http(status)
+            );
+            stub.stop();
+        }
+    }
+
+    // ---- the typed API: session message history ----
+
+    /// The first page of a recorded v2.5.0 history walk (`limit=2`,
+    /// ascending): a user message, an assistant message carrying a
+    /// reasoning part, a text part and the `data`/`cursor` envelope.
+    const HISTORY_PAGE_1: &str = r#"{"data":[{"id":"msg_27a1b462d00143i4GGNxm06HAY","metadata":{"displayText":"тест","comments":[],"attachments":[],"agent":"build","model":{"modelID":"qwen4-35b-a3b-custom-qwen4-swift-q4-xl","providerID":"strata","variant":"xhigh"}},"time":{"created":1797344937652},"text":"тест","files":[],"agents":[],"type":"user"},{"id":"msg_27a1b46bc0018WRFwJAG4tC4J5","time":{"created":1797344937663,"firstToken":1797344939900,"streamed":1797344940375,"completed":1797344940375},"type":"assistant","agent":"build","model":{"id":"qwen4-35b-a3b-custom-qwen4-swift-q4-xl","providerID":"strata","variant":"xhigh"},"content":[{"type":"reasoning","text":"The user just wrote \"тест\" (which means \"test\" in Russian). This is just a simple test message. I should reply briefly and ask how I can help. I'll respond in Russian to match their language.","native":{"reasoningField":"reasoning_content"},"time":{"created":1797344939901,"completed":1797344940373}},{"type":"text","text":"Привет! Всё работает — я на связи. 👋\n\nЧем могу помочь?"}],"finish":"stop","rawFinish":"stop","cost":0,"tokens":{"input":8618,"output":20,"reasoning":47,"cache":{"read":0,"write":0}}}],"cursor":{"previous":"eyJpZCI6Im1zZ18yN2ExYjQ2MmQwMDE0M2k0R0dOeG0wNkhBWSIsIm9yZGVyIjoiYXNjIiwiZGlyZWN0aW9uIjoicHJldmlvdXMifQ","next":"eyJpZCI6Im1zZ18yN2ExYjQ2YmMwMDE4V1JGd0pBRzR0QzRKNSIsIm9yZGVyIjoiYXNjIiwiZGlyZWN0aW9uIjoibmV4dCJ9"}}"#;
+
+    /// The recorded second page: an `idle` bookkeeping item the filter
+    /// drops, with the next cursor still set — the walk ends only when the
+    /// service stops offering one.
+    const HISTORY_PAGE_2: &str = r#"{"data":[{"id":"msg_27a1b515a001LqhTJ2F3qprfB1","time":{"created":1797344940378},"type":"idle","outcome":"succeeded"}],"cursor":{"previous":"eyJpZCI6Im1zZ18yN2ExYjUxNWEwMDFMcWhUSjJGM3FwcmZCMSIsIm9yZGVyIjoiYXNjIiwiZGlyZWN0aW9uIjoicHJldmlvdXMifQ","next":"eyJpZCI6Im1zZ18yN2ExYjUxNWEwMDFMcWhUSjJGM3FwcmZCMSIsIm9yZGVyIjoiYXNjIiwiZGlyZWN0aW9uIjoibmV4dCJ9"}}"#;
+
+    /// The recorded walk's end: an empty page without a next cursor.
+    const HISTORY_END: &str = r#"{"data":[]}"#;
+
+    #[test]
+    fn list_session_messages_walks_the_pages_and_filters_to_text() {
+        let stub = Stub::start(vec![
+            status_response(200, HISTORY_PAGE_1),
+            status_response(200, HISTORY_PAGE_2),
+            status_response(200, HISTORY_END),
+        ]);
+        let temp = TempRegistration::new(
+            "history-walk",
+            &registration_json(&stub.url, "pw1"),
+        );
+        let messages =
+            list_session_messages(&temp.path, "ses_d85e4b9d1ffeMHZ1r2Vy1gxk9M").unwrap();
+        // The user text and the assistant text part survive; the reasoning
+        // part and the idle item do not.
+        assert_eq!(
+            messages,
+            vec![
+                SessionMessage {
+                    id: "msg_27a1b462d00143i4GGNxm06HAY".to_string(),
+                    role: SessionMessageRole::User,
+                    text: "тест".to_string(),
+                    created_at: 1797344937652,
+                },
+                SessionMessage {
+                    id: "msg_27a1b46bc0018WRFwJAG4tC4J5".to_string(),
+                    role: SessionMessageRole::Agent,
+                    text: "Привет! Всё работает — я на связи. 👋\n\nЧем могу помочь?"
+                        .to_string(),
+                    created_at: 1797344937663,
+                },
+            ]
+        );
+        let wire = stub.requests();
+        assert_eq!(wire.len(), 3);
+        for request in &wire {
+            assert_eq!(request.method, "GET");
+            assert!(request.body.is_empty());
+            assert_eq!(
+                request.header("Authorization"),
+                Some(format!("Basic {}", basic_auth("pw1")).as_str())
+            );
+        }
+        assert_eq!(
+            wire[0].path,
+            "/api/session/ses_d85e4b9d1ffeMHZ1r2Vy1gxk9M/message?limit=200&order=asc"
+        );
+        assert_eq!(
+            wire[1].path,
+            "/api/session/ses_d85e4b9d1ffeMHZ1r2Vy1gxk9M/message?limit=200&order=asc&cursor=eyJpZCI6Im1zZ18yN2ExYjQ2YmMwMDE4V1JGd0pBRzR0QzRKNSIsIm9yZGVyIjoiYXNjIiwiZGlyZWN0aW9uIjoibmV4dCJ9"
+        );
+        stub.stop();
+    }
+
+    #[test]
+    fn several_text_parts_of_one_message_join_with_newlines() {
+        let stub = Stub::start(vec![status_response(
+            200,
+            r#"{"data":[{"id":"msg_multi","type":"assistant","time":{"created":1},"content":[{"type":"text","text":"first"},{"type":"reasoning","text":"ignored"},{"type":"text","text":"second"}]}]}"#,
+        )]);
+        let temp = TempRegistration::new("history-parts", &registration_json(&stub.url, "pw"));
+        let messages = list_session_messages(&temp.path, "ses_x").unwrap();
+        assert_eq!(messages.len(), 1);
+        assert_eq!(messages[0].text, "first\nsecond");
+        stub.stop();
+    }
+
+    #[test]
+    fn textless_and_unidentified_items_are_skipped() {
+        // An assistant message with only reasoning and tool parts carries
+        // no thread text; a kept item without an id cannot be upserted;
+        // both are skipped and the rest of the page survives.
+        let stub = Stub::start(vec![status_response(
+            200,
+            r#"{"data":[
+                {"id":"msg_tool","type":"assistant","time":{"created":1},"content":[{"type":"reasoning","text":"thinking"},{"type":"tool","name":"shell"}]},
+                {"type":"assistant","time":{"created":2},"content":[{"type":"text","text":"orphan"}]},
+                {"id":"msg_ok","type":"user","time":{"created":3},"text":"hello"}
+            ]}"#,
+        )]);
+        let temp = TempRegistration::new("history-skip", &registration_json(&stub.url, "pw"));
+        let messages = list_session_messages(&temp.path, "ses_x").unwrap();
+        assert_eq!(messages.len(), 1);
+        assert_eq!(messages[0].id, "msg_ok");
+        stub.stop();
+    }
+
+    #[test]
+    fn a_cursor_with_special_characters_is_percent_encoded() {
+        // Base64 cursors can carry `+`, `/` and `=`; the wire must not
+        // lose them to query parsing.
+        let stub = Stub::start(vec![
+            status_response(200, r#"{"data":[],"cursor":{"next":"a+b/c=d"}}"#),
+            status_response(200, HISTORY_END),
+        ]);
+        let temp = TempRegistration::new("history-cursor", &registration_json(&stub.url, "pw"));
+        let messages = list_session_messages(&temp.path, "ses_x").unwrap();
+        assert!(messages.is_empty());
+        let wire = stub.requests();
+        assert_eq!(wire.len(), 2);
+        assert!(
+            wire[1].path.ends_with("&cursor=a%2Bb%2Fc%3Dd"),
+            "unexpected path: {}",
+            wire[1].path
+        );
+        stub.stop();
+    }
+
+    #[test]
+    fn the_query_encoder_keeps_the_unreserved_characters() {
+        assert_eq!(encode_query_value("aZ09-_.~"), "aZ09-_.~");
+        assert_eq!(encode_query_value("a+b/c=d e"), "a%2Bb%2Fc%3Dd%20e");
+    }
+
+    #[test]
+    fn history_structural_failures_are_errors() {
+        for status in [400u16, 404, 500] {
+            let stub = Stub::start(vec![status_response(status, "")]);
+            let temp = TempRegistration::new(
+                &format!("history-http-{status}"),
+                &registration_json(&stub.url, "pw"),
+            );
+            assert_eq!(
+                list_session_messages(&temp.path, "ses_x").unwrap_err(),
+                ClientError::Http(status)
+            );
+            stub.stop();
+        }
+        for body in ["not json", "{}", r#"{"data":"nope"}"#] {
+            let stub = Stub::start(vec![status_response(200, body)]);
+            let temp = TempRegistration::new(
+                &format!("history-malformed-{}", body.len()),
+                &registration_json(&stub.url, "pw"),
+            );
+            assert_eq!(
+                list_session_messages(&temp.path, "ses_x").unwrap_err(),
+                ClientError::Malformed,
+                "accepted {body}"
             );
             stub.stop();
         }

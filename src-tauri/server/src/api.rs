@@ -11,9 +11,9 @@
 
 use justplan_core::agent_mappings;
 use justplan_core::{
-    attachments, projects, revision, settings, tasks,
+    attachments, projects, revision, settings, task_messages, tasks,
 };
-use justplan_protocol::{ApiErrorDto, DatabaseInfoDto};
+use justplan_protocol::{ApiErrorDto, DatabaseInfoDto, TaskMessageHistoryDto};
 use rusqlite::Connection;
 use serde::Serialize;
 use serde_json::{Map, Value};
@@ -209,6 +209,41 @@ fn call(state: &ServerState, operation: &str, args: &Map<String, Value>) -> Resu
             let task_id = arg_id(args, "task_id")?;
             db.with(|conn| json(tasks::dispatch_target(conn, task_id)?))
         }
+        // The task chat thread: a listing and the backfill's reconcile.
+        // Chat rows are not planner changes — like the agent mappings they
+        // leave the revision alone; the frontend learns of new messages
+        // through the thread fetch and the agent events, not the poll.
+        "task_message_list" => {
+            let task_id = arg_id(args, "task_id")?;
+            db.with(|conn| json(task_messages::list(conn, task_id)?))
+        }
+        "task_message_backfill" => {
+            let task_id = arg_id(args, "task_id")?;
+            let session_id = arg_str(args, "session_id")?;
+            let messages = arg_history(args, "messages")?;
+            db.with(|conn| {
+                json(task_messages::backfill(conn, task_id, &session_id, &messages)?)
+            })
+        }
+        "task_message_append" => {
+            let task_id = arg_id(args, "task_id")?;
+            let session_id = arg_opt_str(args, "session_id")?;
+            let role = arg_str(args, "role")?;
+            let kind = arg_opt_str(args, "kind")?;
+            let text = arg_str(args, "text")?;
+            let oc_message_id = arg_opt_str(args, "oc_message_id")?;
+            db.with(|conn| {
+                json(task_messages::append(
+                    conn,
+                    task_id,
+                    session_id.as_deref(),
+                    &role,
+                    kind.as_deref(),
+                    &text,
+                    oc_message_id.as_deref(),
+                )?)
+            })
+        }
         other => Err(format!("unknown operation {other}")),
     }
 }
@@ -281,6 +316,25 @@ fn arg_str_array(args: &Map<String, Value>, key: &str) -> Result<Vec<String>, St
             Ok(values)
         }
         Some(_) => Err(format!("argument {key} must be an array of strings")),
+    }
+}
+
+/// The backfill's message batch: an array of history objects, each with the
+/// message id, the role, the text and the creation time. Absent reads as an
+/// empty batch, so a session without messages reconciles to nothing.
+fn arg_history(args: &Map<String, Value>, key: &str) -> Result<Vec<TaskMessageHistoryDto>, String> {
+    match args.get(key) {
+        None | Some(Value::Null) => Ok(Vec::new()),
+        Some(Value::Array(items)) => {
+            let mut values = Vec::with_capacity(items.len());
+            for item in items {
+                values.push(serde_json::from_value(item.clone()).map_err(|error| {
+                    format!("argument {key} must be an array of history messages: {error}")
+                })?);
+            }
+            Ok(values)
+        }
+        Some(_) => Err(format!("argument {key} must be an array of history messages")),
     }
 }
 
@@ -793,6 +847,109 @@ mod tests {
 
         // The resolution is a read: the revision stays where the setup left it.
         assert_eq!(state.db.with(revision::current).unwrap(), revision);
+
+        handle.stop();
+    }
+
+    #[test]
+    fn the_thread_operations_reconcile_history_idempotently() {
+        let (handle, state) = serve("api-thread-messages");
+        let addr = handle.addr();
+        let (_, project) = post(addr, "project_add", json!({ "name": "Garden" }));
+        let project_id = project["id"].as_i64().unwrap();
+        let (_, task) = post(
+            addr,
+            "task_add",
+            json!({ "project_id": project_id, "status": "propose", "title": "Water", "description": "Can" }),
+        );
+        let task_id = task["id"].as_i64().unwrap();
+        let revision_before = state.db.with(revision::current).unwrap();
+
+        // The backfill stores the batch...
+        let messages = json!([
+            { "id": "msg_1", "role": "user", "text": "go", "createdAt": 100 },
+            { "id": "msg_2", "role": "agent", "text": "done", "createdAt": 200 },
+        ]);
+        let (status, _) = post(
+            addr,
+            "task_message_backfill",
+            json!({ "task_id": task_id, "session_id": "ses_1", "messages": messages }),
+        );
+        assert!(status.starts_with("HTTP/1.1 200"), "{status}");
+        // ...and repeating it changes nothing: the message ids are the
+        // idempotency key.
+        let (status, _) = post(
+            addr,
+            "task_message_backfill",
+            json!({ "task_id": task_id, "session_id": "ses_1", "messages": messages }),
+        );
+        assert!(status.starts_with("HTTP/1.1 200"), "{status}");
+
+        let (status, listed) =
+            post(addr, "task_message_list", json!({ "task_id": task_id }));
+        assert!(status.starts_with("HTTP/1.1 200"), "{status}: {listed}");
+        let listed = listed.as_array().unwrap();
+        assert_eq!(listed.len(), 2);
+        assert_eq!(listed[0]["id"], json!("msg_1"));
+        assert_eq!(listed[0]["kind"], json!("prompt"));
+        assert_eq!(listed[0]["sessionId"], json!("ses_1"));
+        assert_eq!(listed[0]["createdAt"], json!(100));
+        assert_eq!(listed[1]["id"], json!("msg_2"));
+        assert_eq!(listed[1]["kind"], json!("reply"));
+        assert_eq!(listed[1]["createdAt"], json!(200));
+
+        // The rows are chat, not planner changes: the revision stays where
+        // the setup left it.
+        assert_eq!(state.db.with(revision::current).unwrap(), revision_before);
+
+        // A role outside the thread's vocabulary is refused with the
+        // domain message.
+        let (status, body) = post(
+            addr,
+            "task_message_backfill",
+            json!({
+                "task_id": task_id,
+                "session_id": "ses_1",
+                "messages": [{ "id": "msg_3", "role": "system", "text": "noise", "createdAt": 300 }],
+            }),
+        );
+        assert!(status.starts_with("HTTP/1.1 400"), "{status}: {body}");
+        assert_eq!(body["error"], json!("unsupported backfill role system"));
+
+        // The append side: a message enters under its message id, and a
+        // repeat of the same id stores nothing new.
+        let (status, appended) = post(
+            addr,
+            "task_message_append",
+            json!({
+                "task_id": task_id,
+                "session_id": "ses_2",
+                "role": "user",
+                "kind": "prompt",
+                "text": "follow-up",
+                "oc_message_id": "msg_follow",
+            }),
+        );
+        assert!(status.starts_with("HTTP/1.1 200"), "{status}: {appended}");
+        assert_eq!(appended["id"], json!("msg_follow"));
+        let (status, again) = post(
+            addr,
+            "task_message_append",
+            json!({
+                "task_id": task_id,
+                "session_id": "ses_2",
+                "role": "user",
+                "kind": "prompt",
+                "text": "follow-up",
+                "oc_message_id": "msg_follow",
+            }),
+        );
+        assert!(status.starts_with("HTTP/1.1 200"), "{status}: {again}");
+        let (status, listed) =
+            post(addr, "task_message_list", json!({ "task_id": task_id }));
+        assert_eq!(listed.as_array().unwrap().len(), 3);
+        // The append is chat too: the revision never moved.
+        assert_eq!(state.db.with(revision::current).unwrap(), revision_before);
 
         handle.stop();
     }

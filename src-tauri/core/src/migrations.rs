@@ -1,7 +1,7 @@
 #[cfg(test)]
 mod tests {
     use crate::db::{current_version, migrate, temp_dir};
-    use rusqlite::Connection;
+    use rusqlite::{params, Connection};
 
     #[test]
     fn first_open_creates_all_tables_at_the_current_version() {
@@ -10,7 +10,7 @@ mod tests {
         crate::db::migrate(&conn).unwrap();
 
         let version = current_version(&conn).unwrap();
-        assert_eq!(version, 7);
+        assert_eq!(version, 8);
 
         let names: Vec<String> = conn
             .prepare("SELECT name FROM sqlite_master WHERE type='table' ORDER BY name")
@@ -31,6 +31,7 @@ mod tests {
                 "sqlite_sequence",
                 "statuses",
                 "task_attachments",
+                "task_messages",
                 "tasks"
             ]
         );
@@ -59,7 +60,7 @@ mod tests {
 
         migrate(&conn).unwrap();
 
-        assert_eq!(current_version(&conn).unwrap(), 7);
+        assert_eq!(current_version(&conn).unwrap(), 8);
         let columns: Vec<String> = conn
             .prepare("SELECT name FROM pragma_table_info('projects') ORDER BY cid")
             .unwrap()
@@ -76,7 +77,7 @@ mod tests {
         let conn = Connection::open(dir.join("planner.db")).unwrap();
         migrate(&conn).unwrap();
         migrate(&conn).unwrap();
-        assert_eq!(current_version(&conn).unwrap(), 7);
+        assert_eq!(current_version(&conn).unwrap(), 8);
     }
 
     /// A database at version 5 with a seeded board, exactly what the previous
@@ -137,7 +138,7 @@ mod tests {
 
         migrate(&conn).unwrap();
 
-        assert_eq!(current_version(&conn).unwrap(), 7);
+        assert_eq!(current_version(&conn).unwrap(), 8);
         // The board survived untouched: same rows, same order, same counts.
         assert_eq!(task_titles(&conn), before);
         assert_eq!(count(&conn, "projects"), 1);
@@ -153,5 +154,117 @@ mod tests {
             )
             .unwrap();
         assert_eq!(index_exists, 1);
+    }
+
+    /// A database at version 7 with a seeded board: the v5 board plus the
+    /// flow step, exactly what the previous build left behind.
+    fn write_v7_database_with_board(conn: &Connection) {
+        write_v5_database_with_board(conn);
+        // The flow step renames parent keys that `tasks.status` rows
+        // reference, so the helper mirrors `migrate`: enforcement off
+        // around the step.
+        conn.pragma_update(None, "foreign_keys", "OFF").unwrap();
+        conn.execute_batch(crate::db::SCHEMA_V6_TO_V7).unwrap();
+        conn.pragma_update(None, "foreign_keys", "ON").unwrap();
+        conn.execute("INSERT INTO schema_version (version) VALUES (7)", [])
+            .unwrap();
+    }
+
+    #[test]
+    fn a_version_seven_database_gains_the_thread_table_in_place() {
+        let dir = temp_dir("migrations-v7-to-v8");
+        let conn = Connection::open(dir.join("planner.db")).unwrap();
+        write_v7_database_with_board(&conn);
+        let before = task_titles(&conn);
+
+        migrate(&conn).unwrap();
+
+        assert_eq!(current_version(&conn).unwrap(), 8);
+        // The board survived the additive step untouched.
+        assert_eq!(task_titles(&conn), before);
+        assert_eq!(count(&conn, "task_messages"), 0);
+        let indexes: i64 = conn
+            .query_row(
+                "SELECT COUNT(*) FROM sqlite_master WHERE type = 'index'
+                 AND name IN ('idx_task_messages_task_id', 'idx_task_messages_oc_message_id')",
+                [],
+                |row| row.get(0),
+            )
+            .unwrap();
+        assert_eq!(indexes, 2);
+    }
+
+    /// Seeds one project and task on a fully migrated database and enables
+    /// foreign keys, so the cascade behaves like the server.
+    fn seeded_for_thread_messages(tag: &str) -> Connection {
+        let dir = temp_dir(tag);
+        let conn = Connection::open(dir.join("planner.db")).unwrap();
+        migrate(&conn).unwrap();
+        conn.pragma_update(None, "foreign_keys", "ON").unwrap();
+        conn.execute_batch(
+            "INSERT INTO projects (id, name, color_index, created_at)
+             VALUES (1, 'Work', 0, '2026-01-01T00:00:00+00:00');
+             INSERT INTO tasks (id, project_id, title, status, position, created_at)
+             VALUES (10, 1, 'Task', 'backlog', 0, '2026-01-02T00:00:00+00:00');",
+        )
+        .unwrap();
+        conn
+    }
+
+    fn insert_thread_message(
+        conn: &Connection,
+        id: &str,
+        session_id: Option<&str>,
+        oc_message_id: Option<&str>,
+    ) {
+        conn.execute(
+            "INSERT INTO task_messages (id, task_id, session_id, role, text, oc_message_id, created_at)
+             VALUES (?1, '10', ?2, 'agent', 'text', ?3, 1)",
+            params![id, session_id, oc_message_id],
+        )
+        .unwrap();
+    }
+
+    #[test]
+    fn upserts_by_oc_message_id_are_idempotent_and_local_rows_stay_free() {
+        let conn = seeded_for_thread_messages("thread-messages-idempotent");
+
+        insert_thread_message(&conn, "m1", Some("ses_a"), Some("msg_1"));
+        // The same server message stored again — e.g. relay and backfill
+        // both write it: the partial unique index turns the repeat into a
+        // no-op instead of a second row.
+        conn.execute(
+            "INSERT OR IGNORE INTO task_messages
+                (id, task_id, session_id, role, text, oc_message_id, created_at)
+             VALUES ('m2', '10', 'ses_a', 'agent', 'edited', 'msg_1', 2)",
+            [],
+        )
+        .unwrap();
+        assert_eq!(count(&conn, "task_messages"), 1);
+        // A repeat without the conflict clause is a hard error, proving the
+        // index — not the insert — is what guards the key.
+        let duplicate = conn.execute(
+            "INSERT INTO task_messages
+                (id, task_id, session_id, role, text, oc_message_id, created_at)
+             VALUES ('m3', '10', 'ses_a', 'agent', 'x', 'msg_1', 3)",
+            [],
+        );
+        assert!(duplicate.is_err());
+        // Local-only rows keep oc_message_id NULL and never collide.
+        insert_thread_message(&conn, "l1", None, None);
+        insert_thread_message(&conn, "l2", None, None);
+        assert_eq!(count(&conn, "task_messages"), 3);
+    }
+
+    #[test]
+    fn deleting_a_task_cascades_its_thread_messages() {
+        let conn = seeded_for_thread_messages("thread-messages-cascade");
+        insert_thread_message(&conn, "m1", Some("ses_a"), Some("msg_1"));
+        insert_thread_message(&conn, "l1", None, None);
+        assert_eq!(count(&conn, "task_messages"), 2);
+
+        conn.execute("DELETE FROM tasks WHERE id = 10", []).unwrap();
+
+        assert_eq!(count(&conn, "task_messages"), 0);
     }
 }

@@ -16,6 +16,7 @@ pub mod projects;
 pub mod revision;
 pub mod server_config;
 pub mod settings;
+pub mod task_messages;
 pub mod tasks;
 
 #[cfg(test)]

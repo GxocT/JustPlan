@@ -23,6 +23,7 @@ use justplan_core::{db, projects};
 use justplan_protocol::{
     AgentConnectionDto, AgentIntegrationDto, AgentStatusDto, AttachmentDto, BoardDto,
     DatabaseInfoDto, McpStatusDto, ProjectDto, ServerStatusDto, StatusDto, TaskDto,
+    TaskMessageDto,
 };
 use crate::opencode::events::EventHandle;
 use crate::server_client::{ConnectionState, Mode, ServerClient};
@@ -192,6 +193,18 @@ impl AppState {
             "task_attachment_delete",
             json!({ "task_id": task_id, "attachment_id": attachment_id }),
             ()
+        )
+    }
+
+    /// The task's agent-chat thread in order: role, kind, text and time per
+    /// message. The frontend refreshes it on agent events; chat rows never
+    /// move the planner revision (server API), so this is a plain read.
+    fn task_message_list(&self, task_id: i64) -> Result<Vec<TaskMessageDto>, String> {
+        api_call!(
+            self.server,
+            "task_message_list",
+            json!({ "task_id": task_id }),
+            Vec<TaskMessageDto>
         )
     }
 
@@ -383,6 +396,13 @@ fn task_attachment_delete(
     attachment_id: i64,
 ) -> Result<(), String> {
     state.task_attachment_delete(task_id, attachment_id)
+}
+
+/// The task's agent-chat thread: role, kind, text and time per message, in
+/// order. Empty for a task that was never dispatched.
+#[tauri::command]
+fn task_message_list(state: State<AppState>, task_id: i64) -> Result<Vec<TaskMessageDto>, String> {
+    state.task_message_list(task_id)
 }
 
 #[tauri::command]
@@ -603,6 +623,26 @@ fn agent_dispatch(
     )
 }
 
+/// Sends a follow-up into the task's latest session and persists it in the
+/// thread: send first, persist second, with a fresh idempotency id — an
+/// undeliverable send enters nothing. A 404 (the session is gone) creates a
+/// fresh unseeded session in the project's working directory and sends there
+/// (spec). Same integration gate as the dispatch (design D3).
+#[tauri::command]
+fn agent_send_follow_up(
+    state: State<AppState>,
+    task_id: i64,
+    text: String,
+) -> Result<(), String> {
+    agent_dispatch::gated_call(
+        &state.server,
+        || crate::opencode::service::registration_path().map_err(|error| error.to_string()),
+        |registration| {
+            agent_dispatch::send_follow_up(&state.server, registration, task_id, &text)
+        },
+    )
+}
+
 /// Interrupts the running session of a task; the task stays in its column.
 /// Refused while the integration is off or the provider is unimplemented
 /// (design D3).
@@ -759,6 +799,7 @@ pub fn run() {
             uninstall_service,
             update_server,
             agent_dispatch,
+            agent_send_follow_up,
             agent_interrupt,
             agent_reply_permission,
             agent_statuses,
@@ -1299,7 +1340,7 @@ mod tests {
     #[test]
     fn every_agent_command_routes_through_its_gate_seam() {
         // `State` cannot be built outside the Tauri runtime, so the wiring
-        // stays structural: each of the four service commands routes through
+        // stays structural: each of the five service commands routes through
         // the shared `gated_call` seam and the connection test through the
         // provider seam. The seams' behavior is covered by the agent_dispatch
         // tests; this check is a one-line containment per command, not body
@@ -1322,6 +1363,7 @@ mod tests {
         };
         for command in [
             "fn agent_dispatch(",
+            "fn agent_send_follow_up(",
             "fn agent_interrupt(",
             "fn agent_reply_permission(",
             "fn agent_statuses(",

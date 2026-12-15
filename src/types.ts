@@ -144,3 +144,17 @@ export interface AgentConnectionDto {
 export type AgentEventPayload =
   | { kind: "event"; taskId: number; event: string; data: Record<string, unknown> }
   | { kind: "status"; status: AgentStatusDto };
+
+// One row of a task's agent-chat thread, as the server stores and the Agents
+// tab renders it: the role and the optional kind, the text and the creation
+// time. `sessionId` names the session a message came from; local-only rows
+// carry none.
+export interface TaskMessageDto {
+  id: string;
+  taskId: number;
+  sessionId: string | null;
+  role: "user" | "agent" | "system";
+  kind: "prompt" | "reply" | "question" | "error" | null;
+  text: string;
+  createdAt: number;
+}

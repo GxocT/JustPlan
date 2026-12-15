@@ -16,6 +16,7 @@ import type {
   ServerStatusDto,
   StatusDto,
   TaskDto,
+  TaskMessageDto,
 } from "./types";
 
 export const SETTINGS_KEYS = {
@@ -267,6 +268,17 @@ export const api = {
       : mock(m => {
           m.agentReplyPermission(requestId, allow ? "once" : "reject");
         }),
+  // The task chat thread: the listing carries role, kind, text and time per
+  // message; the composer sends a follow-up — send first, persist second,
+  // the refusal travels back unchanged for the view to show.
+  listTaskMessages: (taskId: number) =>
+    hasTauriIpc
+      ? invoke<TaskMessageDto[]>("task_message_list", { taskId })
+      : (mock(m => m.taskMessageList(taskId)) as Promise<TaskMessageDto[]>),
+  agentSendFollowUp: (taskId: number, text: string) =>
+    hasTauriIpc
+      ? invoke<void>("agent_send_follow_up", { taskId, text })
+      : (mock(m => m.agentSendFollowUp(taskId, text)) as Promise<void>),
   // The integration settings: the stored preference pair behind the Agent
   // Integration group, and the one-shot connection test whose failure
   // travels as a machine code the UI maps to its catalog.
