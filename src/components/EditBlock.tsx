@@ -31,7 +31,7 @@ export function EditBlock({ editing, onEdit, editLabel, read, edit }: EditBlockP
           onClick={onEdit}
           aria-label={editLabel}
           title={editLabel}
-          className="absolute top-1 right-1 grid size-6 place-items-center rounded-md text-muted hover:bg-sunken hover:text-ink"
+          className="absolute top-1 right-1 grid size-6 place-items-center rounded-lg text-muted hover:bg-sunken hover:text-ink"
         >
           <PencilIcon className="size-3.5" />
         </button>

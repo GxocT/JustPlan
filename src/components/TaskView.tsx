@@ -313,7 +313,7 @@ export function TaskView({ task, onClose, onDelete, onDataChanged }: TaskViewPro
           onClick={() => confirmRef.current?.showModal()}
           aria-label={t("detail.delete")}
           title={t("detail.delete")}
-          className="grid size-10 place-items-center rounded-xl border border-line text-danger hover:bg-sunken"
+          className="grid size-10 place-items-center rounded-lg border border-line text-danger hover:bg-sunken"
         >
           <TrashIcon className="size-5" />
         </button>
