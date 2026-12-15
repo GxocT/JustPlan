@@ -203,8 +203,9 @@ export function AttachmentStrip({ taskId, onError, ref }: AttachmentStripProps) 
   return (
     <>
       {/* The attachment strip: present in both cards, empty tasks included;
-          the add tile closes the row and is inert at the cap. */}
-      <div className="flex flex-wrap gap-2 p-2">
+          the add tile closes the row and is inert at the cap. No horizontal
+          padding: the tiles align flush with the card's other left edges. */}
+      <div className="flex flex-wrap gap-2 py-2">
         {stored.map((attachment, index) => (
           <div key={attachment.id} className="relative">
             <button
