@@ -142,9 +142,6 @@ export const ru: Catalog = {
   "settings.mcp.promptLabel": "Шаблон промпта для агента",
   "settings.mcp.promptHint":
     "Доступные плейсхолдеры: [task_id], [project_id], [title], [description], [status], [project_name].",
-  "settings.mcp.dispatchPromptLabel": "Шаблон промпта для запуска задачи",
-  "settings.mcp.dispatchPromptHint":
-    "Отправляется агенту при запуске задачи с карточки. Доступные плейсхолдеры: [task_id], [project_id], [title], [description], [status], [project_name].",
   "settings.integration.title": "Интеграция с агентом",
   "settings.integration.enable": "Включить интеграцию с агентом",
   "settings.integration.provider": "Провайдер",
