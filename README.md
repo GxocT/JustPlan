@@ -1,7 +1,7 @@
 # JustPlan
 
-A personal, fully offline planner: a kanban board per project plus a week strip that
-surfaces every To-Do task. Single-user, no accounts, no outgoing connections. The planner
+A personal, fully offline planner: a kanban board per project. Single-user, no accounts,
+no outgoing connections. The planner
 is a client (`justplan.exe`) plus a server (`justplan-server.exe`): the server owns the
 database and serves the MCP endpoint on loopback only, behind a bearer token.
 
@@ -15,7 +15,6 @@ database and serves the MCP endpoint on loopback only, behind a bearer token.
   boot; switch them in Settings → Server
 - ⚙️ Project settings on right-click — rename, recolor, set an image or delete
 - 🖱️ Drag & drop tasks
-- 📅 Week strip — the next 7 days of To-Do tasks across all projects
 - 🌗 Light and dark themes; the first run follows the OS
 - 🌍 English and Russian, applied immediately from Settings
 
@@ -92,8 +91,8 @@ MCP client at the endpoint and it gets eight tools:
 Tools advertise titles, result schemas and behavior hints, so an agent reads results
 without guessing the payload shape.
 
-Every mutation the agent makes shows up in the open app immediately — the rail, board
-and week strip refresh without a restart.
+Every mutation the agent makes shows up in the open app immediately — the rail and
+board refresh without a restart.
 
 ## 🔧 Building
 

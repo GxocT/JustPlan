@@ -33,9 +33,6 @@ export const ru: Catalog = {
   "agent.approval.reject": "Отклонить",
   "empty.title": "Пока нет проектов",
   "empty.hint": "Добавьте первый проект кнопкой «+» в верхней части панели.",
-  "week.collapse": "Свернуть неделю",
-  "week.expand": "Развернуть неделю",
-  "week.summary.toDoCount": (n: string) => `To-Do: ${n}`,
   "dialog.addProject.title": "Новый проект",
   "dialog.name.placeholder": "Название проекта",
   "dialog.action.save": "Сохранить",
@@ -46,8 +43,7 @@ export const ru: Catalog = {
     "Проект, его доска и все задачи будут удалены безвозвратно.",
   "dialog.deleteProject.confirm": "Удалить проект",
   "dialog.deleteTask.title": "Удалить задачу?",
-  "dialog.deleteTask.body":
-    "Задача будет удалена с доски и из недели безвозвратно.",
+  "dialog.deleteTask.body": "Задача будет удалена с доски безвозвратно.",
   "dialog.deleteTask.confirm": "Удалить задачу",
   "dialog.installService.title": "Установить как службу Windows?",
   "dialog.installService.body":

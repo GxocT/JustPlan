@@ -1,8 +1,8 @@
 // Browser stand-in for the Rust command layer (test harness only; never active
-// under Tauri - see api.ts). Mirrors src-tauri/src/{projects,tasks,week}.rs
+// under Tauri - see api.ts). Mirrors src-tauri/src/{projects,tasks}.rs
 // rules: name/title/description validation, chip_label, append-at-end,
-// move-with-renumbering, the status rows seeded like the V3 migration and the
-// week view that attaches every `todo` task to today. State persists in
+// move-with-renumbering and the status rows seeded like the V3 migration.
+// State persists in
 // localStorage["tp.mock.v1"] so a reload restores the same projects, tasks,
 // status rows, column order and settings; `?mockreset` on the URL or
 // window.__tpMock.reset() drops it back to the fresh-install empty state, and
@@ -25,7 +25,6 @@ import type {
   ServerStatusDto,
   StatusDto,
   TaskDto,
-  WeekViewDto,
 } from "./types";
 import { chipLabel, graphemeCount } from "./utils";
 
@@ -773,31 +772,6 @@ export function moveTask(taskId: number, targetStatus: string, targetIndex: numb
   });
   persist();
   return taskRowCopy(task);
-}
-
-function localDate(d: Date): string {
-  const m = String(d.getMonth() + 1).padStart(2, "0");
-  const day = String(d.getDate()).padStart(2, "0");
-  return `${d.getFullYear()}-${m}-${day}`;
-}
-
-// Port of week.rs::get_week_view: seven local days from today; every `todo`
-// task attaches to today, ordered by project id, position, id.
-export function getWeekView(): WeekViewDto {
-  const now = new Date();
-  const days = Array.from({ length: 7 }, (_, offset) => ({
-    date: localDate(new Date(now.getFullYear(), now.getMonth(), now.getDate() + offset)),
-    tasks: [] as { id: number; projectId: number; title: string }[],
-  }));
-  const todoTasks = state.tasks
-    .filter((t) => t.status === "todo")
-    .toSorted(
-      (a, b) =>
-        a.projectId - b.projectId || a.position - b.position || a.id - b.id,
-    )
-    .map((t) => ({ id: t.id, projectId: t.projectId, title: t.title }));
-  days[0].tasks = todoTasks;
-  return { days };
 }
 
 export function getSetting(key: string): string | null {

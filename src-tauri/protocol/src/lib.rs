@@ -60,21 +60,6 @@ pub struct BoardDto {
     pub columns: Vec<BoardColumnDto>,
 }
 
-#[derive(Serialize, Deserialize, Clone, Debug, PartialEq)]
-#[serde(rename_all = "camelCase")]
-pub struct WeekTaskDto {
-    pub id: i64,
-    pub project_id: i64,
-    pub title: String,
-}
-
-#[derive(Serialize, Deserialize, Clone, Debug, PartialEq)]
-pub struct DayColumnDto {
-    /// ISO date (yyyy-mm-dd) of this day column.
-    pub date: String,
-    pub tasks: Vec<WeekTaskDto>,
-}
-
 /// One stored task attachment as its metadata travels: the identity, the
 /// sniffed content type, the stored size and the order, plus the dimensions
 /// a later change fills in. Image content never rides along — a listing
@@ -102,12 +87,6 @@ pub struct DatabaseInfoDto {
     pub directory: String,
     /// Full path of the active database file.
     pub path: String,
-}
-
-#[derive(Serialize, Deserialize, Clone, Debug, PartialEq)]
-#[serde(rename_all = "camelCase")]
-pub struct WeekViewDto {
-    pub days: Vec<DayColumnDto>,
 }
 
 /// The MCP server status as the settings screen sees it, composed on the

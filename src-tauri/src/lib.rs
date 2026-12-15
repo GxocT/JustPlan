@@ -22,7 +22,7 @@ use tauri::{AppHandle, Emitter, Manager, State};
 use justplan_core::{db, projects};
 use justplan_protocol::{
     AgentConnectionDto, AgentIntegrationDto, AgentStatusDto, AttachmentDto, BoardDto,
-    DatabaseInfoDto, McpStatusDto, ProjectDto, ServerStatusDto, StatusDto, TaskDto, WeekViewDto,
+    DatabaseInfoDto, McpStatusDto, ProjectDto, ServerStatusDto, StatusDto, TaskDto,
 };
 use crate::opencode::events::EventHandle;
 use crate::server_client::{ConnectionState, Mode, ServerClient};
@@ -262,10 +262,6 @@ impl AppState {
         )
     }
 
-    fn get_week_view(&self) -> Result<WeekViewDto, String> {
-        api_call!(self.server, "week_view_get", json!({}), WeekViewDto)
-    }
-
     fn get_setting(&self, key: String) -> Result<Option<String>, String> {
         api_call!(self.server, "setting_get", json!({ "key": key }), Option<String>)
     }
@@ -427,11 +423,6 @@ fn status_create(
     label_key: String,
 ) -> Result<StatusDto, String> {
     state.status_create(key, position, label_key)
-}
-
-#[tauri::command]
-fn get_week_view(state: State<AppState>) -> Result<WeekViewDto, String> {
-    state.get_week_view()
 }
 
 #[tauri::command]
@@ -758,7 +749,6 @@ pub fn run() {
             get_board,
             move_task,
             status_create,
-            get_week_view,
             get_setting,
             set_setting,
             get_database_info,
@@ -923,7 +913,7 @@ mod tests {
     }
 
     #[test]
-    fn settings_week_view_and_database_info_come_from_the_server() {
+    fn settings_and_database_info_come_from_the_server() {
         let server = TestServer::start("command-settings");
         let app_state = app_state_with(Arc::clone(&server.client));
 
@@ -935,10 +925,6 @@ mod tests {
             app_state.get_setting("theme".to_string()).unwrap().as_deref(),
             Some("dark")
         );
-
-        // The week view arrives in the shape the frontend expects.
-        let week = app_state.get_week_view().unwrap();
-        assert!(serde_json::to_value(&week).is_ok());
 
         // The database info names the server's file, not the client's
         // transitional local one.

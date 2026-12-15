@@ -15,8 +15,8 @@ interface TaskViewProps {
   task: TaskDto;
   onClose(): void;
   onDelete(): void;
-  // Refreshes the board and the week strip after a committed block, so the
-  // board card and the strip entry show the new value immediately.
+  // Refreshes the board after a committed block, so the board card shows the
+  // new value immediately.
   onDataChanged(): void;
 }
 
