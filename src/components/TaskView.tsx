@@ -226,11 +226,13 @@ export function TaskView({ task, onClose, onDelete, onDataChanged }: TaskViewPro
           role="tabpanel"
           id="task-view-panel-description"
           aria-labelledby="task-view-tab-description"
+          // The panel fills the space between the tabs and the footer: the
+          // scroll view takes the stretch, the strip keeps its natural height.
+          className="flex min-h-0 flex-1 flex-col"
         >
-          {/* The same bounded scroll view the create card's text zone uses,
-              flush on the left: a long rendered description and the strip
-              scroll together, the card itself does not. */}
-          <div className="mt-2 max-h-72 overflow-y-auto rounded-lg bg-sunken py-0.5 pr-0.5">
+          {/* The description scrolls inside this view; the card itself does
+              not. The strip sits below it, pinned to the bottom. */}
+          <div className="mt-2 min-h-0 flex-1 overflow-y-auto rounded-lg bg-sunken py-0.5 pr-0.5">
             <EditBlock
               value={description}
               editing={editing === "description"}
@@ -251,6 +253,8 @@ export function TaskView({ task, onClose, onDelete, onDataChanged }: TaskViewPro
                 />
               )}
             />
+          </div>
+          <div className="shrink-0">
             <AttachmentStrip taskId={task.id} onError={setImageError} ref={stripRef} />
           </div>
           {imageError && (
