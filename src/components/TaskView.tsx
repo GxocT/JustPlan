@@ -317,6 +317,14 @@ export function TaskView({ task, onClose, onDelete, onDataChanged }: TaskViewPro
                   value={draft}
                   onChange={(e) => setDraft(e.target.value)}
                   onBlur={() => flushAndLeave()}
+                  // Ctrl+Enter leaves the block like the checkmark and the
+                  // card background do; a bare Enter stays a newline.
+                  onKeyDown={(e) => {
+                    if (e.key === "Enter" && e.ctrlKey) {
+                      e.preventDefault();
+                      flushAndLeave();
+                    }
+                  }}
                   className="detail-focus block min-h-30 w-full resize-none rounded-lg border border-line bg-raised px-3 py-2 text-sm text-ink field-sizing-content"
                 />
               }

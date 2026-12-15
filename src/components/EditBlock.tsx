@@ -52,7 +52,7 @@ export function EditBlock({ editing, onEdit, editLabel, onDone, doneLabel, read,
         onClick={onDone}
         aria-label={doneLabel}
         title={doneLabel}
-        className="absolute top-1 right-1 grid size-6 place-items-center rounded-lg text-accent hover:bg-sunken"
+        className="absolute top-1 right-1 grid size-6 place-items-center rounded-lg text-muted hover:bg-sunken hover:text-ink"
       >
         <CheckIcon className="size-3.5" />
       </button>
