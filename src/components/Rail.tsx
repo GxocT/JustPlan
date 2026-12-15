@@ -1,3 +1,12 @@
+import {
+  DndContext,
+  PointerSensor,
+  useSensor,
+  useSensors,
+  type DragEndEvent,
+} from "@dnd-kit/core";
+import { SortableContext, useSortable, verticalListSortingStrategy } from "@dnd-kit/sortable";
+import { CSS } from "@dnd-kit/utilities";
 import { useId, useRef } from "react";
 import { useT } from "../i18n";
 import type { ProjectDto } from "../types";
@@ -15,6 +24,7 @@ interface RailProps {
   onOpenProjectSettings(id: number): void;
   onOpenSettings(): void;
   onToggleTheme(): void;
+  onMoveProject(id: number, targetIndex: number): void;
 }
 
 export function Rail({
@@ -27,8 +37,44 @@ export function Rail({
   onOpenProjectSettings,
   onOpenSettings,
   onToggleTheme,
+  onMoveProject,
 }: RailProps) {
   const t = useT();
+  const sensors = useSensors(
+    useSensor(PointerSensor, { activationConstraint: { distance: 6 } }),
+  );
+  // A finished drag must not also register as a chip click that selects the
+  // project — the drag already moved it. The PointerSensor activates on the
+  // primary button only, so a right-click always reaches the context menu.
+  const suppressClick = useRef(false);
+
+  function handleDragStart() {
+    suppressClick.current = true;
+  }
+
+  function handleDragEnd(e: DragEndEvent) {
+    // A drag that ends under the pointer may still produce one click on the
+    // chip; let that click pass through the guard, then restore normal clicks.
+    setTimeout(() => {
+      suppressClick.current = false;
+    }, 0);
+    const { active, over } = e;
+    if (!over || over.id === active.id) return;
+    const activeId = Number(active.id);
+    const overId = Number(over.id);
+    const activeIndex = projects.findIndex((p) => p.id === activeId);
+    const overIndex = projects.findIndex((p) => p.id === overId);
+    if (activeIndex === -1 || overIndex === -1) return;
+    // Drop below the active chip → the index in the full list; otherwise the
+    // index excluding self — the board's handleDragEnd arithmetic.
+    const targetIndex =
+      activeIndex < overIndex
+        ? overIndex
+        : projects.filter((p) => p.id !== activeId).findIndex((p) => p.id === overId);
+    if (targetIndex === activeIndex) return;
+    onMoveProject(activeId, targetIndex);
+  }
+
   return (
     <aside className="flex w-16 shrink-0 flex-col items-center gap-3 border-r border-line bg-surface py-3">
       <button
@@ -40,17 +86,39 @@ export function Rail({
         <PlusIcon className="size-4" />
       </button>
 
-      <ul className="chip-list flex w-full flex-1 flex-col items-center gap-2 overflow-y-auto">
-        {projects.map((project) => (
-          <ProjectChip
-            key={project.id}
-            project={project}
-            active={project.id === activeProjectId}
-            onSelect={() => onSelectProject(project.id)}
-            onOpenSettings={() => onOpenProjectSettings(project.id)}
-          />
-        ))}
-      </ul>
+      <DndContext
+        sensors={sensors}
+        onDragStart={handleDragStart}
+        onDragEnd={handleDragEnd}
+        onDragCancel={() => {
+          suppressClick.current = false;
+        }}
+      >
+        <ul className="chip-list flex w-full flex-1 flex-col items-center gap-2 overflow-y-auto">
+          <SortableContext
+            items={projects.map((project) => project.id)}
+            strategy={verticalListSortingStrategy}
+          >
+            {projects.map((project) => (
+              <ProjectChip
+                key={project.id}
+                project={project}
+                active={project.id === activeProjectId}
+                onSelect={() => {
+                  // The click a finished drag leaves behind is consumed here;
+                  // a plain click still selects the project.
+                  if (suppressClick.current) {
+                    suppressClick.current = false;
+                    return;
+                  }
+                  onSelectProject(project.id);
+                }}
+                onOpenSettings={() => onOpenProjectSettings(project.id)}
+              />
+            ))}
+          </SortableContext>
+        </ul>
+      </DndContext>
 
       <div className="flex flex-col items-center gap-2">
         <button
@@ -90,6 +158,9 @@ function ProjectChip({ project, active, onSelect, onOpenSettings }: ChipProps) {
   const anchorRef = useRef<HTMLSpanElement>(null);
   const popoverRef = useRef<HTMLDivElement>(null);
   const settingsRef = useRef<HTMLButtonElement>(null);
+  const { attributes, listeners, setNodeRef, transform, transition, isDragging } = useSortable({
+    id: project.id,
+  });
 
   function openMenu(e: React.MouseEvent) {
     const anchor = anchorRef.current!;
@@ -106,18 +177,29 @@ function ProjectChip({ project, active, onSelect, onOpenSettings }: ChipProps) {
   }
 
   return (
-    <li className="relative">
+    <li
+      ref={setNodeRef}
+      style={{ transform: CSS.Transform.toString(transform), transition }}
+      className="relative"
+    >
       <span className="chip-anchor" ref={anchorRef} />
       <button
         type="button"
         title={project.name}
         aria-label={project.name}
+        {...attributes}
+        {...listeners}
         onClick={onSelect}
         onContextMenu={(e) => {
           e.preventDefault();
           openMenu(e);
         }}
-        className="cursor-pointer rounded-full"
+        className={cn(
+          // The whole chip is the drag source, like the board's card: grab
+          // cursors, and no touch scrolling trapped over the 44px chip.
+          "cursor-grab touch-none rounded-full active:cursor-grabbing",
+          isDragging && "opacity-40",
+        )}
       >
         <ProjectAvatar
           project={project}

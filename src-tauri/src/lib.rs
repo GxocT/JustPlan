@@ -129,6 +129,15 @@ impl AppState {
         api_call!(self.server, "project_delete", json!({ "id": id }), ())
     }
 
+    fn move_project(&self, project_id: i64, target_index: i64) -> Result<ProjectDto, String> {
+        api_call!(
+            self.server,
+            "project_move",
+            json!({ "project_id": project_id, "target_index": target_index }),
+            ProjectDto
+        )
+    }
+
     fn add_task(
         &self,
         project_id: i64,
@@ -349,6 +358,15 @@ fn read_project_image(path: String) -> Result<String, String> {
 #[tauri::command]
 fn delete_project(state: State<AppState>, id: i64) -> Result<(), String> {
     state.delete_project(id)
+}
+
+#[tauri::command]
+fn move_project(
+    state: State<AppState>,
+    project_id: i64,
+    target_index: i64,
+) -> Result<ProjectDto, String> {
+    state.move_project(project_id, target_index)
 }
 
 #[tauri::command]
@@ -798,6 +816,7 @@ pub fn run() {
             update_project,
             read_project_image,
             delete_project,
+            move_project,
             add_task,
             task_attachment_list,
             task_attachment_get,
@@ -942,6 +961,17 @@ mod tests {
         assert_eq!(updated.name, "Yard");
         assert_eq!(updated.color_index, 2);
 
+        // The rail reorder: a second project joins, then moves to the front;
+        // the listing answers in the stored order.
+        let second = app_state.add_project("Depot".to_string()).unwrap();
+        let moved = app_state.move_project(second.id, 0).unwrap();
+        assert_eq!(moved.id, second.id);
+        let listed = app_state.list_projects().unwrap();
+        assert_eq!(
+            listed.iter().map(|p| p.id).collect::<Vec<_>>(),
+            vec![second.id, project.id]
+        );
+
         let task = app_state
             .add_task(
                 project.id,
@@ -971,6 +1001,7 @@ mod tests {
 
         app_state.delete_task(task.id).unwrap();
         app_state.delete_project(project.id).unwrap();
+        app_state.delete_project(second.id).unwrap();
         assert!(app_state.list_projects().unwrap().is_empty());
     }
 

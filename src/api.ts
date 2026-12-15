@@ -176,6 +176,10 @@ export const api = {
     hasTauriIpc
       ? invoke<TaskDto>("move_task", { taskId, targetStatus, targetIndex })
       : (mock(m => m.moveTask(taskId, targetStatus, targetIndex)) as Promise<TaskDto>),
+  moveProject: (projectId: number, targetIndex: number) =>
+    hasTauriIpc
+      ? invoke<ProjectDto>("move_project", { projectId, targetIndex })
+      : (mock(m => m.moveProject(projectId, targetIndex)) as Promise<ProjectDto>),
   // Status creation goes straight to the backend: the capacity limit lives
   // only in the database trigger and the rejection travels back unchanged.
   // No screen calls it yet; the browser harness exercises statuses through

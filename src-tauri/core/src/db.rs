@@ -9,7 +9,7 @@ pub const LOG_FILE_NAME: &str = "planner.log";
 
 /// Highest schema version this build understands. Databases above it are
 /// rejected instead of being opened by an older build.
-pub const CURRENT_SCHEMA_VERSION: i64 = 10;
+pub const CURRENT_SCHEMA_VERSION: i64 = 11;
 
 #[derive(Debug)]
 pub struct DbHandle {
@@ -392,6 +392,17 @@ ALTER TABLE agent_runs_rebuild RENAME TO agent_runs;
 CREATE INDEX idx_agent_runs_task_id ON agent_runs (task_id);
 ";
 
+/// V10 → V11: the project rail order. `projects` gains the `position` column
+/// the listing orders by (position, then id — the tie-break the tasks already
+/// use). Additive only: no table rebuild, and the backfill assigns the current
+/// id order in the same batch, so an existing database keeps exactly the order
+/// it shows today. `add_project` appends explicitly (MAX(position) + 1), so
+/// the DEFAULT 0 never collides in practice.
+pub(crate) const SCHEMA_V10_TO_V11: &str = "
+ALTER TABLE projects ADD COLUMN position INTEGER NOT NULL DEFAULT 0;
+UPDATE projects SET position = (SELECT COUNT(*) FROM projects p2 WHERE p2.id < projects.id);
+";
+
 pub fn current_version(conn: &Connection) -> rusqlite::Result<i64> {
     conn.execute_batch("CREATE TABLE IF NOT EXISTS schema_version (version INTEGER NOT NULL);")?;
     let mut stmt = conn.prepare("SELECT version FROM schema_version")?;
@@ -517,6 +528,14 @@ pub fn migrate(conn: &Connection) -> Result<(), String> {
             }
         }
         conn.pragma_update(None, "foreign_keys", "ON")
+            .map_err(|e| e.to_string())?;
+    }
+    if version < 11 {
+        // Additive step: the project rail order. The column and the id-order
+        // backfill run in one batch, so ordering can never degrade to an
+        // all-zeros column.
+        conn.execute_batch(SCHEMA_V10_TO_V11).map_err(|e| e.to_string())?;
+        conn.execute("INSERT INTO schema_version (version) VALUES (11)", [])
             .map_err(|e| e.to_string())?;
     }
     Ok(())
