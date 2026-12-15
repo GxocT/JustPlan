@@ -19,6 +19,14 @@ export interface TaskDto {
   position: number;
 }
 
+// App state driving the task detail overlay: view an existing task (the view
+// card, read-oriented) or create a new one in the column the "+" or the board
+// context menu named (the create card, the old form). The two modes route to
+// separate components — there is no shared editing form.
+export type DetailState =
+  | { mode: "view"; task: TaskDto }
+  | { mode: "create"; targetStatus: string };
+
 // One stored task attachment as its metadata travels: identity, the sniffed
 // content type, the stored size and the order. Image content never rides
 // along — the bytes travel solely through the on-demand read.

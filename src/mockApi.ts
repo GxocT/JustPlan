@@ -223,6 +223,8 @@ function reset(): void {
   localStorage.removeItem(STORAGE_KEY);
   state = emptyState();
   serviceActionLog = [];
+  openedUrlLog = [];
+  failNextUpdateFlag = false;
 }
 
 declare global {
@@ -242,6 +244,11 @@ declare global {
       // The recorded service actions (install/uninstall/update) — the
       // confirmation-flow assertions; cleared by reset().
       serviceActions(): string[];
+      // The recorded opener handoffs (the Markdown renderer's link
+      // activations) — cleared by reset().
+      openedUrls(): string[];
+      // Scripts the next updateTask rejection (the refused-save path).
+      failNextUpdate(): void;
       agent: {
         // The registration presence: false makes the agent commands report
         // "OpenCode is not running", like the backend without a registration.
@@ -277,6 +284,8 @@ window.__tpMock = {
   setServerMode,
   setServerVersion,
   serviceActions,
+  openedUrls,
+  failNextUpdate,
   agent: {
     setServiceRunning,
     setServiceFailure,
@@ -694,7 +703,20 @@ export function deleteTaskAttachment(taskId: number, attachmentId: number): void
   persist();
 }
 
+// Scripts a one-shot updateTask rejection so the view card's refused-save
+// path (block stays open, text intact, reason shown) is exercisable; the
+// flag is consumed by the next call. Cleared by reset().
+let failNextUpdateFlag = false;
+
+export function failNextUpdate(): void {
+  failNextUpdateFlag = true;
+}
+
 export function updateTask(id: number, title: string, description: string): TaskDto {
+  if (failNextUpdateFlag) {
+    failNextUpdateFlag = false;
+    throw new Error("scripted update rejection");
+  }
   const trimmed = validateTitle(title);
   const desc = validateDescription(description);
   const task = state.tasks.find((t) => t.id === id);
@@ -902,6 +924,20 @@ export function updateServer(): void {
 
 export function serviceActions(): string[] {
   return [...serviceActionLog];
+}
+
+// The opener handoffs: the Markdown renderer's links reach the opener plugin
+// under Tauri; in the browser harness there is no plugin, so every URL the
+// renderer would hand over is recorded instead — the link-activation
+// assertions read it. Cleared by reset().
+let openedUrlLog: string[] = [];
+
+export function recordOpenedUrl(url: string): void {
+  openedUrlLog.push(url);
+}
+
+export function openedUrls(): string[] {
+  return [...openedUrlLog];
 }
 
 // Agent integration settings mirror (ports the backend's settings rules):
