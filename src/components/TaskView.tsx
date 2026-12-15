@@ -141,9 +141,13 @@ export function TaskView({ task, onClose, onDelete, onDataChanged }: TaskViewPro
     // eslint-disable-next-line react-hooks/exhaustive-deps
   }, [draft, editing, title, description]);
 
-  // Leaving a block (blur, Enter): flush any un-debounced keystroke, then
-  // return to the read view.
+  // Leaving a block (click outside the field, blur, Enter): flush any
+  // un-debounced keystroke, then return to the read view. The guard keeps a
+  // single gesture — pointerdown plus the field's blur — from flushing twice.
+  const leavingRef = useRef(false);
   function flushAndLeave() {
+    if (leavingRef.current) return;
+    leavingRef.current = true;
     if (editing !== null) {
       const block = editing;
       const current = block === "title" ? title : description;
@@ -179,6 +183,7 @@ export function TaskView({ task, onClose, onDelete, onDataChanged }: TaskViewPro
   // Entering a block seeds its draft from the stored value and clears a
   // previous refusal: the block always opens on what is stored.
   function startEdit(block: "title" | "description") {
+    leavingRef.current = false;
     setDraft(block === "title" ? title : description);
     setSaveError(null);
     setEditing(block);
@@ -200,6 +205,15 @@ export function TaskView({ task, onClose, onDelete, onDataChanged }: TaskViewPro
       {...({ closedby: "any" } as object)}
       aria-labelledby="task-view-title-block"
       onPaste={(e) => stripRef.current?.paste(e)}
+      // Clicking anywhere outside the active field — the card background,
+      // the tabs, the strip — leaves edit mode; the field's own blur covers
+      // the keyboard paths. The field itself keeps the edit.
+      onPointerDown={(e) => {
+        if (editing === null) return;
+        const target = e.target;
+        if (target instanceof Element && target.closest("[data-autosave-field]")) return;
+        flushAndLeave();
+      }}
       // The minimum height matches the card's width (a square card), so short
       // tasks do not collapse into a short strip; the footer pins to the
       // bottom via mt-auto in the column flow.
@@ -216,6 +230,7 @@ export function TaskView({ task, onClose, onDelete, onDataChanged }: TaskViewPro
           edit={
             <input
               autoFocus
+              data-autosave-field
               value={draft}
               onChange={(e) => setDraft(e.target.value)}
               // Enter leaves the block; the debounce/flush path saves.
@@ -294,6 +309,7 @@ export function TaskView({ task, onClose, onDelete, onDataChanged }: TaskViewPro
               edit={
                 <textarea
                   autoFocus
+                  data-autosave-field
                   value={draft}
                   onChange={(e) => setDraft(e.target.value)}
                   onBlur={() => flushAndLeave()}
