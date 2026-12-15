@@ -24,12 +24,13 @@ fn row_to_dto(row: &rusqlite::Row) -> rusqlite::Result<TaskMessageDto> {
         role: row.get(3)?,
         kind: row.get(4)?,
         text: row.get(5)?,
-        created_at: row.get(6)?,
+        answered_at: row.get(6)?,
+        created_at: row.get(7)?,
     })
 }
 
 const ROW_COLUMNS: &str =
-    "id, task_id, session_id, role, kind, text, created_at";
+    "id, task_id, session_id, role, kind, text, answered_at, created_at";
 
 /// The task's thread in order: creation time first, the row id breaking
 /// ties within a millisecond.
@@ -44,6 +45,53 @@ pub fn list(conn: &Connection, task_id: i64) -> Result<Vec<TaskMessageDto>, Stri
         .query_map(params![task_id.to_string()], row_to_dto)
         .map_err(|e| e.to_string())?;
     rows.collect::<Result<_, _>>().map_err(|e| e.to_string())
+}
+
+/// One thread row by its id; `None` when no message carries it. The answer
+/// command resolves a question through this before sending anything.
+pub fn get(conn: &Connection, id: &str) -> Result<Option<TaskMessageDto>, String> {
+    match conn.query_row(
+        &format!("SELECT {ROW_COLUMNS} FROM task_messages WHERE id = ?1"),
+        params![id],
+        row_to_dto,
+    ) {
+        Ok(dto) => Ok(Some(dto)),
+        Err(rusqlite::Error::QueryReturnedNoRows) => Ok(None),
+        Err(e) => Err(e.to_string()),
+    }
+}
+
+/// Marks one ask question answered: `answered_at` is set to now, once —
+/// the update only touches a pending `ask_question` row, so a repeat finds
+/// nothing to mark and answers false. Other kinds never match.
+pub fn mark_answered(conn: &Connection, id: &str) -> Result<bool, String> {
+    let changed = conn
+        .execute(
+            "UPDATE task_messages SET answered_at = ?2
+             WHERE id = ?1 AND kind = 'ask_question' AND answered_at IS NULL",
+            params![id, chrono::Local::now().timestamp_millis()],
+        )
+        .map_err(|e| e.to_string())?;
+    Ok(changed > 0)
+}
+
+/// The task ids that carry a pending ask question — `kind = 'ask_question'`
+/// with `answered_at` NULL — for the execution-status derivation. Legacy
+/// `question` rows are permission rows and never match.
+pub fn pending_ask_task_ids(conn: &Connection) -> Result<Vec<i64>, String> {
+    let mut stmt = conn
+        .prepare(
+            "SELECT DISTINCT task_id FROM task_messages
+             WHERE kind = 'ask_question' AND answered_at IS NULL",
+        )
+        .map_err(|e| e.to_string())?;
+    let rows = stmt
+        .query_map([], |row| row.get::<_, String>(0))
+        .map_err(|e| e.to_string())?;
+    Ok(rows
+        .filter_map(Result::ok)
+        .filter_map(|stored| stored.parse().ok())
+        .collect())
 }
 
 /// Reconciles one session's message history into the task's thread: every
@@ -105,7 +153,10 @@ pub fn append(
         return Err(format!("unsupported message role {role}"));
     }
     if let Some(kind) = kind {
-        if !matches!(kind, "prompt" | "reply" | "question" | "error") {
+        if !matches!(
+            kind,
+            "prompt" | "reply" | "question" | "error" | "ask_question"
+        ) {
             return Err(format!("unsupported message kind {kind}"));
         }
     }
@@ -293,5 +344,42 @@ mod tests {
         tasks::delete_task(&conn, task_id).unwrap();
 
         assert!(list(&conn, task_id).unwrap().is_empty());
+    }
+
+    // ---- the agent-ask lifecycle ----
+
+    #[test]
+    fn an_ask_question_starts_pending_and_marking_once_clears_it() {
+        let (conn, task_id) = seeded("thread-ask-pending");
+        let stored =
+            append(&conn, task_id, None, "agent", Some("ask_question"), "Which one?", None)
+                .unwrap();
+        assert_eq!(stored.kind.as_deref(), Some("ask_question"));
+        assert_eq!(stored.answered_at, None);
+        // The derivation sees the task as pending.
+        assert_eq!(pending_ask_task_ids(&conn).unwrap(), vec![task_id]);
+        // A legacy permission row never matches the derivation.
+        append(&conn, task_id, None, "system", Some("question"), "allow?", None).unwrap();
+        assert_eq!(pending_ask_task_ids(&conn).unwrap(), vec![task_id]);
+
+        // get carries the row back unchanged...
+        let fetched = get(&conn, &stored.id).unwrap().unwrap();
+        assert_eq!(fetched, stored);
+        // ...and marking answers it once.
+        assert!(mark_answered(&conn, &stored.id).unwrap());
+        let fetched = get(&conn, &stored.id).unwrap().unwrap();
+        assert!(fetched.answered_at.is_some());
+        // The second marking finds nothing: the row is no longer pending.
+        assert!(!mark_answered(&conn, &stored.id).unwrap());
+        assert!(pending_ask_task_ids(&conn).unwrap().is_empty());
+        // A non-question kind never marks.
+        let prompt = append(&conn, task_id, None, "user", Some("prompt"), "go", None).unwrap();
+        assert!(!mark_answered(&conn, &prompt.id).unwrap());
+    }
+
+    #[test]
+    fn get_answers_none_for_an_unknown_id() {
+        let (conn, _task_id) = seeded("thread-ask-unknown");
+        assert!(get(&conn, "nope").unwrap().is_none());
     }
 }

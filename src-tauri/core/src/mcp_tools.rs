@@ -14,7 +14,7 @@ use serde_json::{Map, Value, json};
 
 use crate::dto::{ProjectDto, StatusDto, TaskDto};
 use crate::mcp::ToolDefinition;
-use crate::{projects, tasks};
+use crate::{projects, task_messages, tasks};
 
 /// What a successful mutation changed; the wire kinds are the change-event
 /// payload values.
@@ -23,6 +23,7 @@ pub enum ChangeKind {
     Project,
     Task,
     TaskMove,
+    TaskMessage,
 }
 
 impl ChangeKind {
@@ -31,6 +32,7 @@ impl ChangeKind {
             ChangeKind::Project => "project",
             ChangeKind::Task => "task",
             ChangeKind::TaskMove => "task-move",
+            ChangeKind::TaskMessage => "task-message",
         }
     }
 }
@@ -277,6 +279,25 @@ pub fn catalog(statuses: &[StatusDto]) -> Vec<ToolDefinition> {
             output_schema: Some(deleted_output_schema()),
             annotations: Some(delete_annotations()),
         },
+        ToolDefinition {
+            name: "agent_ask".to_string(),
+            description: "Asks the user a question about a JustPlan task and records \
+                it in the task's agent thread. The call does not wait for an answer; \
+                the answer arrives as a new session message."
+                .to_string(),
+            input_schema: json!({
+                "type": "object",
+                "properties": {
+                    "task_id": { "type": "integer", "description": "The task id." },
+                    "question": { "type": "string", "description": "The question text." }
+                },
+                "required": ["task_id", "question"],
+                "additionalProperties": false,
+            }),
+            title: Some("Ask a question about a JustPlan task".to_string()),
+            output_schema: Some(question_output_schema()),
+            annotations: Some(write_annotations(false)),
+        },
     ]
 }
 
@@ -399,6 +420,19 @@ fn avatar_output_schema() -> Value {
     })
 }
 
+/// JSON Schema 2020-12 for the `agent_ask` result: the id the created
+/// question travels under in the task's thread.
+fn question_output_schema() -> Value {
+    json!({
+        "type": "object",
+        "properties": {
+            "question_id": { "type": "string" },
+        },
+        "required": ["question_id"],
+        "additionalProperties": false,
+    })
+}
+
 /// Runs one tool against the live connection and returns the success
 /// payload plus the [`Change`] to report, if the tool mutated anything.
 /// Every failure — bad argument types, missing entities, violated business
@@ -437,6 +471,7 @@ pub fn dispatch_with(
         "task_update" => task_update(conn, args),
         "task_move" => task_move(conn, args),
         "task_delete" => task_delete(conn, args, hook),
+        "agent_ask" => agent_ask(conn, args),
         other => Err(format!("unknown tool {other}")),
     };
     if is_read_only(tool) {
@@ -709,6 +744,40 @@ fn task_delete(
     ))
 }
 
+fn agent_ask(
+    conn: &Connection,
+    args: &Map<String, Value>,
+) -> Result<(Value, Option<Change>), String> {
+    let task_id = arg_id(args, "task_id")?;
+    let question = arg_str(args, "question")?.trim();
+    if question.is_empty() {
+        return Err("the question must not be empty".to_string());
+    }
+    // Existence pre-check: an unknown task fails visibly and records
+    // nothing; the row carries the project id the change event needs.
+    let task = tasks::get_task(conn, task_id)?;
+    // The question is a local-only thread row: kind `ask_question`, no
+    // service message id, pending by its NULL `answered_at`. The write
+    // runs inside the mutation transaction, so the revision advance that
+    // notifies the client commits together with the row.
+    let created = task_messages::append(
+        conn,
+        task.id,
+        None,
+        "agent",
+        Some("ask_question"),
+        question,
+        None,
+    )?;
+    Ok((
+        json!({ "question_id": created.id }),
+        Some(Change {
+            kind: ChangeKind::TaskMessage,
+            project_id: task.project_id,
+        }),
+    ))
+}
+
 /// A required string argument.
 fn arg_str<'a>(args: &'a Map<String, Value>, key: &str) -> Result<&'a str, String> {
     args.get(key)
@@ -955,6 +1024,7 @@ mod tests {
         assert_eq!(required("task_update"), json!(["task_id"]));
         assert_eq!(required("task_move"), json!(["task_id", "status", "index"]));
         assert_eq!(required("task_delete"), json!(["id"]));
+        assert_eq!(required("agent_ask"), json!(["task_id", "question"]));
         // The status enum mirrors the status rows.
         let create = tools.iter().find(|t| t.name == "task_create").unwrap();
         assert_eq!(
@@ -1552,6 +1622,116 @@ mod tests {
         assert_eq!(error, "unknown status \"someday\"");
     }
 
+    // ---- the agent ask tool (agent-ask) ----
+
+    #[test]
+    fn the_ask_tool_sits_after_the_task_tools_with_its_schemas_and_hints() {
+        let tools = catalogued("tools-ask-catalog");
+        let names: Vec<&str> = tools.iter().map(|tool| tool.name.as_str()).collect();
+        // The stable position: after the task tools, the last entry.
+        assert_eq!(names.last().copied(), Some("agent_ask"), "{names:?}");
+        let task_delete = names
+            .iter()
+            .position(|name| *name == "task_delete")
+            .unwrap();
+        assert!(task_delete < names.len() - 1, "the ask tool moved before task_delete");
+        let tool = tools.last().unwrap();
+        assert_eq!(tool.name, "agent_ask");
+        // The argument schema is closed and both arguments required.
+        assert_eq!(tool.input_schema["required"], json!(["task_id", "question"]));
+        assert_eq!(tool.input_schema["additionalProperties"], json!(false));
+        // The output schema describes the created question's id, closed.
+        let output = tool.output_schema.as_ref().unwrap();
+        assert_eq!(output["required"], json!(["question_id"]));
+        assert_eq!(output["properties"]["question_id"]["type"], json!("string"));
+        assert_eq!(output["additionalProperties"], json!(false));
+        // The annotations are the mutating, non-idempotent set: every call
+        // records another question.
+        let annotations = tool.annotations.as_ref().unwrap();
+        assert_eq!(annotations["readOnlyHint"], json!(false));
+        assert_eq!(annotations["idempotentHint"], json!(false));
+        assert_eq!(annotations["destructiveHint"], json!(false));
+    }
+
+    fn ask_call(
+        conn: &Connection,
+        task_id: Value,
+        question: Value,
+    ) -> Result<(Value, Option<Change>), String> {
+        dispatch(conn, "agent_ask", &json!({ "task_id": task_id, "question": question }))
+    }
+
+    #[test]
+    fn agent_ask_records_a_pending_question_and_a_second_ask_adds_another() {
+        let (conn, project_id) = seeded_db("tools-ask-record");
+        let (created, _) = call(
+            &conn,
+            "task_create",
+            json!({ "project_id": project_id, "status": "propose", "title": "Water", "description": "D" }),
+        )
+        .unwrap();
+        let task_id = created["id"].as_i64().unwrap();
+
+        let (value, change) = ask_call(&conn, json!(task_id), json!("Which roses?")).unwrap();
+        let question_id = value["question_id"]
+            .as_str()
+            .unwrap_or_else(|| panic!("no question id in {value}"))
+            .to_string();
+        assert!(!question_id.is_empty());
+        assert_eq!(
+            change,
+            Some(Change {
+                kind: ChangeKind::TaskMessage,
+                project_id,
+            })
+        );
+        // The thread carries the question as a pending ask row.
+        let thread = task_messages::list(&conn, task_id).unwrap();
+        assert_eq!(thread.len(), 1);
+        assert_eq!(thread[0].id, question_id);
+        assert_eq!(thread[0].role, "agent");
+        assert_eq!(thread[0].kind.as_deref(), Some("ask_question"));
+        assert_eq!(thread[0].text, "Which roses?");
+        assert_eq!(thread[0].answered_at, None);
+        // The derivation sees the task as pending.
+        assert_eq!(task_messages::pending_ask_task_ids(&conn).unwrap(), vec![task_id]);
+
+        // A second ask adds a second pending question: both stay pending.
+        let (value, _) = ask_call(&conn, json!(task_id), json!("And the lilies?")).unwrap();
+        assert_ne!(value["question_id"], json!(question_id));
+        let thread = task_messages::list(&conn, task_id).unwrap();
+        assert_eq!(thread.len(), 2);
+        assert!(
+            thread
+                .iter()
+                .all(|message| message.kind.as_deref() == Some("ask_question")
+                    && message.answered_at.is_none())
+        );
+        assert_eq!(task_messages::pending_ask_task_ids(&conn).unwrap(), vec![task_id]);
+    }
+
+    #[test]
+    fn agent_ask_rejects_an_unknown_task_and_an_empty_question_without_recording() {
+        let (conn, project_id) = seeded_db("tools-ask-reject");
+        let (created, _) = call(
+            &conn,
+            "task_create",
+            json!({ "project_id": project_id, "status": "propose", "title": "Water", "description": "D" }),
+        )
+        .unwrap();
+        let task_id = created["id"].as_i64().unwrap();
+
+        // An unknown task fails the existence pre-check.
+        let error = ask_call(&conn, json!(999), json!("Which roses?")).unwrap_err();
+        assert!(error.contains("not found"), "unexpected error: {error}");
+        // A question empty after trimming fails the rule.
+        let error = ask_call(&conn, json!(task_id), json!("   ")).unwrap_err();
+        assert!(error.contains("empty"), "unexpected error: {error}");
+        // Neither call recorded anything.
+        assert!(task_messages::list(&conn, task_id).unwrap().is_empty());
+        assert!(task_messages::pending_ask_task_ids(&conn).unwrap().is_empty());
+    }
+
     // 4.4 — change reporting.
 
     #[test]
@@ -1724,6 +1904,14 @@ mod tests {
         .unwrap();
         assert_conforms(&value, &schema_of("task_create"));
         let task_id = value["id"].as_i64().unwrap();
+
+        let (value, _) = call(
+            &conn,
+            "agent_ask",
+            json!({ "task_id": task_id, "question": "Which one?" }),
+        )
+        .unwrap();
+        assert_conforms(&value, &schema_of("agent_ask"));
 
         let (value, _) = call(
             &conn,

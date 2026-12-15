@@ -153,6 +153,10 @@ pub struct AgentStatusDto {
     pub outcome: Option<String>,
     /// Permission requests the session is waiting on, empty when none.
     pub permissions: Vec<AgentPermissionDto>,
+    /// The task carries a pending `ask_question` in its thread: the
+    /// waiting-for-answer state, derived from the database alongside the
+    /// session state.
+    pub pending_question: bool,
     /// Why the state could not be resolved, when the service could not answer.
     pub error: Option<String>,
 }
@@ -208,9 +212,14 @@ pub struct TaskMessageDto {
     pub session_id: Option<String>,
     /// `user`, `agent` or `system`.
     pub role: String,
-    /// `prompt`, `reply`, `question` or `error`; `None` while unset.
+    /// `prompt`, `reply`, `question`, `error` or `ask_question`; `None`
+    /// while unset.
     pub kind: Option<String>,
     pub text: String,
+    /// When an `ask_question` was answered, in milliseconds since the
+    /// epoch; `None` while the question is pending and for every other
+    /// kind.
+    pub answered_at: Option<i64>,
     /// The creation time in milliseconds since the epoch.
     pub created_at: i64,
 }
@@ -354,6 +363,7 @@ mod tests {
             role: "agent".to_string(),
             kind: Some("reply".to_string()),
             text: "done".to_string(),
+            answered_at: None,
             created_at: 1797344940378,
         };
         let value = serde_json::to_value(&message).unwrap();
@@ -366,6 +376,7 @@ mod tests {
                 "role": "agent",
                 "kind": "reply",
                 "text": "done",
+                "answeredAt": null,
                 "createdAt": 1797344940378i64,
             })
         );

@@ -279,6 +279,13 @@ export const api = {
     hasTauriIpc
       ? invoke<void>("agent_send_follow_up", { taskId, text })
       : (mock(m => m.agentSendFollowUp(taskId, text)) as Promise<void>),
+  // The ask lifecycle's answer: the text goes out through the follow-up
+  // route and the question is marked answered only once the delivery
+  // succeeded — an undeliverable answer leaves it pending.
+  agentAnswerQuestion: (questionId: string, text: string) =>
+    hasTauriIpc
+      ? invoke<void>("agent_answer_question", { questionId, text })
+      : (mock(m => m.agentAnswerQuestion(questionId, text)) as Promise<void>),
   // The integration settings: the stored preference pair behind the Agent
   // Integration group, and the one-shot connection test whose failure
   // travels as a machine code the UI maps to its catalog.

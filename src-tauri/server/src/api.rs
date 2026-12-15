@@ -244,6 +244,26 @@ fn call(state: &ServerState, operation: &str, args: &Map<String, Value>) -> Resu
                 )?)
             })
         }
+        // The ask lifecycle's server side: the client's answer command marks
+        // the question answered only after delivery, so the marking is its
+        // own op — answered once, a repeat reports false. Like the other
+        // thread rows it leaves the revision alone; the client re-resolves
+        // the agent statuses itself after a successful answer.
+        "task_message_mark_answered" => {
+            let id = arg_str(args, "id")?;
+            db.with(|conn| json(task_messages::mark_answered(conn, &id)?))
+        }
+        // The ask lifecycle's reads: one row by id (the answer command
+        // resolves the question's task before sending) and the pending set
+        // (the execution-status derivation). Both reads leave the revision
+        // alone.
+        "task_message_get" => {
+            let id = arg_str(args, "id")?;
+            db.with(|conn| json(task_messages::get(conn, &id)?))
+        }
+        "task_message_pending_ask_tasks" => {
+            db.with(|conn| json(task_messages::pending_ask_task_ids(conn)?))
+        }
         other => Err(format!("unknown operation {other}")),
     }
 }
@@ -949,6 +969,86 @@ mod tests {
             post(addr, "task_message_list", json!({ "task_id": task_id }));
         assert_eq!(listed.as_array().unwrap().len(), 3);
         // The append is chat too: the revision never moved.
+        assert_eq!(state.db.with(revision::current).unwrap(), revision_before);
+
+        handle.stop();
+    }
+
+    #[test]
+    fn the_answer_marking_answers_a_pending_question_once() {
+        let (handle, state) = serve("api-thread-mark-answered");
+        let addr = handle.addr();
+        let (_, project) = post(addr, "project_add", json!({ "name": "Garden" }));
+        let project_id = project["id"].as_i64().unwrap();
+        let (_, task) = post(
+            addr,
+            "task_add",
+            json!({ "project_id": project_id, "status": "propose", "title": "Water", "description": "Can" }),
+        );
+        let task_id = task["id"].as_i64().unwrap();
+        let revision_before = state.db.with(revision::current).unwrap();
+
+        let (status, question) = post(
+            addr,
+            "task_message_append",
+            json!({
+                "task_id": task_id,
+                "role": "agent",
+                "kind": "ask_question",
+                "text": "Which roses?",
+            }),
+        );
+        assert!(status.starts_with("HTTP/1.1 200"), "{status}: {question}");
+        let question_id = question["id"].as_str().unwrap().to_string();
+        assert_eq!(question["answeredAt"], json!(null));
+
+        // The first marking answers it; the row carries the timestamp.
+        let (status, marked) = post(
+            addr,
+            "task_message_mark_answered",
+            json!({ "id": question_id }),
+        );
+        assert!(status.starts_with("HTTP/1.1 200"), "{status}: {marked}");
+        assert_eq!(marked, json!(true));
+        let (status, listed) =
+            post(addr, "task_message_list", json!({ "task_id": task_id }));
+        assert!(status.starts_with("HTTP/1.1 200"), "{status}: {listed}");
+        assert_eq!(listed[0]["answeredAt"].as_i64().unwrap() > 0, true);
+        // A repeat finds the row no longer pending.
+        let (status, marked) = post(
+            addr,
+            "task_message_mark_answered",
+            json!({ "id": question_id }),
+        );
+        assert_eq!(marked, json!(false));
+        // Unknown ids and other kinds never match.
+        let (status, marked) = post(
+            addr,
+            "task_message_mark_answered",
+            json!({ "id": "nope" }),
+        );
+        assert!(status.starts_with("HTTP/1.1 200"), "{status}: {marked}");
+        assert_eq!(marked, json!(false));
+        let prompt = state.db
+            .with(|conn| {
+                justplan_core::task_messages::append(
+                    conn,
+                    task_id,
+                    None,
+                    "user",
+                    Some("prompt"),
+                    "go",
+                    None,
+                )
+            })
+            .unwrap();
+        let (status, marked) = post(
+            addr,
+            "task_message_mark_answered",
+            json!({ "id": prompt.id }),
+        );
+        assert_eq!(marked, json!(false));
+        // The marking is thread state, not a planner change.
         assert_eq!(state.db.with(revision::current).unwrap(), revision_before);
 
         handle.stop();

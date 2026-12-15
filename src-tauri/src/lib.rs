@@ -643,6 +643,25 @@ fn agent_send_follow_up(
     )
 }
 
+/// Answers one pending ask question of a task: the answer goes out through
+/// the follow-up route and the question is marked answered only once the
+/// delivery succeeded — an undeliverable answer leaves it pending. Same
+/// integration gate as the dispatch (design D3).
+#[tauri::command]
+fn agent_answer_question(
+    state: State<AppState>,
+    question_id: String,
+    text: String,
+) -> Result<(), String> {
+    agent_dispatch::gated_call(
+        &state.server,
+        || crate::opencode::service::registration_path().map_err(|error| error.to_string()),
+        |registration| {
+            agent_dispatch::answer_question(&state.server, registration, &question_id, &text)
+        },
+    )
+}
+
 /// Interrupts the running session of a task; the task stays in its column.
 /// Refused while the integration is off or the provider is unimplemented
 /// (design D3).
@@ -801,6 +820,7 @@ pub fn run() {
             update_server,
             agent_dispatch,
             agent_send_follow_up,
+            agent_answer_question,
             agent_interrupt,
             agent_reply_permission,
             agent_statuses,
@@ -1342,7 +1362,7 @@ mod tests {
     #[test]
     fn every_agent_command_routes_through_its_gate_seam() {
         // `State` cannot be built outside the Tauri runtime, so the wiring
-        // stays structural: each of the five service commands routes through
+        // stays structural: each of the six service commands routes through
         // the shared `gated_call` seam and the connection test through the
         // provider seam. The seams' behavior is covered by the agent_dispatch
         // tests; this check is a one-line containment per command, not body
@@ -1366,6 +1386,7 @@ mod tests {
         for command in [
             "fn agent_dispatch(",
             "fn agent_send_follow_up(",
+            "fn agent_answer_question(",
             "fn agent_interrupt(",
             "fn agent_reply_permission(",
             "fn agent_statuses(",

@@ -19,6 +19,7 @@ use tauri::{AppHandle, Emitter, Manager};
 
 use justplan_protocol::{
     AgentConnectionDto, AgentMappingDto, AgentPermissionDto, AgentStatusDto, BoardDto,
+    TaskMessageDto,
 };
 use crate::opencode::client::{self, ClientError, EventFrame};
 use crate::opencode::events::{EventHandle, StreamMessage};
@@ -504,15 +505,59 @@ pub(crate) fn send_follow_up(
     )
 }
 
+/// Answers one pending ask question: resolves the question's task, sends
+/// the answer through the follow-up route (latest session, fresh unseeded
+/// session on 404, send-first-persist-second) and marks the question
+/// answered only once the delivery succeeded — an undeliverable answer
+/// leaves it pending with its error visible, and a question that is not
+/// pending anymore is refused before anything is sent (design D4).
+pub(crate) fn answer_question(
+    server: &ServerClient,
+    registration_path: &Path,
+    question_id: &str,
+    text: &str,
+) -> Result<(), String> {
+    let body = server
+        .call("task_message_get", json!({ "id": question_id }))
+        .map_err(|failure| failure.to_string())?;
+    let question: Option<TaskMessageDto> = serde_json::from_value(body).map_err(|error| {
+        format!("task_message_get returned an unexpected payload: {error}")
+    })?;
+    let question = question.ok_or_else(|| "this question no longer exists".to_string())?;
+    if question.kind.as_deref() != Some("ask_question") || question.answered_at.is_some() {
+        return Err("this question is not awaiting an answer".to_string());
+    }
+    send_follow_up(server, registration_path, question.task_id, text)?;
+    // Marked only after the delivery: the marking cannot drift from it.
+    server
+        .call(
+            "task_message_mark_answered",
+            json!({ "id": question_id }),
+        )
+        .map_err(|failure| failure.to_string())?;
+    Ok(())
+}
+
 /// Resolves every mapped task's current state from the service: the session
-/// outcome plus the pending permission requests. The event stream is
-/// live-only, so this is the resync source after a gap or a restart.
-/// Per-task failures travel as the row's `error` — one unreachable session
-/// never loses the others.
+/// outcome, the pending permission requests and the pending ask questions.
+/// The event stream is live-only, so this is the resync source after a gap
+/// or a restart. Per-task failures travel as the row's `error` — one
+/// unreachable session never loses the others.
 pub(crate) fn agent_statuses(
     server: &ServerClient,
     registration_path: &Path,
 ) -> Result<Vec<AgentStatusDto>, String> {
+    // The pending asks are database state: the derivation reads them here so
+    // a pending question survives restarts and reconnect resyncs and never
+    // depends on the session state (design D5).
+    let pending_tasks: Vec<i64> = {
+        let body = server
+            .call("task_message_pending_ask_tasks", json!({}))
+            .map_err(|failure| failure.to_string())?;
+        serde_json::from_value(body).map_err(|error| {
+            format!("task_message_pending_ask_tasks returned an unexpected payload: {error}")
+        })?
+    };
     let mut statuses = Vec::new();
     for AgentMappingDto {
         task_id,
@@ -550,6 +595,7 @@ pub(crate) fn agent_statuses(
             session_id,
             outcome,
             permissions,
+            pending_question: pending_tasks.contains(&task_id),
             error,
         });
     }
@@ -1463,6 +1509,7 @@ mod tests {
         assert_eq!(statuses[0].permissions.len(), 1);
         assert_eq!(statuses[0].permissions[0].id, "perm_x");
         assert_eq!(statuses[0].permissions[0].action, "bash");
+        assert!(!statuses[0].pending_question);
         assert_eq!(statuses[0].error, None);
         stub.stop();
     }
@@ -1509,6 +1556,51 @@ mod tests {
             error.contains("start OpenCode"),
             "the error must name the fix: {error}"
         );
+    }
+
+    #[test]
+    fn agent_statuses_carry_the_pending_question_until_it_is_answered() {
+        let server = TestServer::start("dispatch-statuses-ask-server");
+        let (project_id, task_id) = server_twin(&server);
+        write_mapping(&server.client, task_id, "ses_run", "C:\\work").unwrap();
+        let question_id = ask_question_of(&server, task_id, "Which roses?");
+        let stub = Stub::start(vec![
+            status_response(200, r#"{"data":{"id":"ses_run"}}"#),
+            status_response(200, r#"{"data":[]}"#),
+            status_response(200, r#"{"data":{"id":"ses_run"}}"#),
+            status_response(200, r#"{"data":[]}"#),
+        ]);
+        let temp =
+            TempRegistration::new("dispatch-statuses-ask", &registration_json(&stub.url, "pw"));
+
+        // The pending question rides along with the session-derived state...
+        let statuses = agent_statuses(&server.client, &temp.path).unwrap();
+        assert!(statuses[0].pending_question);
+        // ...and the derivation reads the database, never the `statuses`
+        // table: the task keeps its board column throughout.
+        let board: BoardDto = serde_json::from_value(
+            server
+                .client
+                .call("board_get", json!({ "project_id": project_id }))
+                .unwrap(),
+        )
+        .unwrap();
+        let task = board
+            .columns
+            .iter()
+            .flat_map(|column| &column.tasks)
+            .find(|task| task.id == task_id)
+            .unwrap();
+        assert_eq!(task.status, "propose");
+
+        // Answering clears the marker; the next resync shows the session
+        // state alone.
+        server.client
+            .call("task_message_mark_answered", json!({ "id": question_id }))
+            .unwrap();
+        let statuses = agent_statuses(&server.client, &temp.path).unwrap();
+        assert!(!statuses[0].pending_question);
+        stub.stop();
     }
 
     #[test]
@@ -2128,6 +2220,117 @@ mod tests {
 
         let error = send_follow_up(&server.client, &temp.path, task_id, "next step").unwrap_err();
         assert_eq!(error, "this task has no OpenCode session");
+        // Nothing was sent: the service was never called.
+        assert_eq!(stub.request_count(), 0);
+        stub.stop();
+    }
+
+    // ---- the ask lifecycle's answer route ----
+
+    /// A pending ask question on the task, appended through the server API;
+    /// its id comes back for the answer call.
+    fn ask_question_of(server: &TestServer, task_id: i64, text: &str) -> String {
+        let created: TaskMessageDto = serde_json::from_value(
+            server
+                .client
+                .call(
+                    "task_message_append",
+                    json!({
+                        "task_id": task_id,
+                        "role": "agent",
+                        "kind": "ask_question",
+                        "text": text,
+                    }),
+                )
+                .unwrap(),
+        )
+        .unwrap();
+        created.id
+    }
+
+    #[test]
+    fn an_answer_goes_out_through_the_follow_up_route_and_marks_the_question() {
+        let workdir = real_dir("answer-dir");
+        let server = TestServer::start("answer-server");
+        let (_project_id, task_id) = server_task_with(&server, &workdir);
+        write_mapping(&server.client, task_id, "ses_x", &workdir).unwrap();
+        let question_id = ask_question_of(&server, task_id, "Which roses?");
+        let stub = Stub::start(vec![status_response(200, PROMPTED)]);
+        let temp = TempRegistration::new("answer", &registration_json(&stub.url, "pw"));
+
+        answer_question(&server.client, &temp.path, &question_id, "the red ones").unwrap();
+
+        // The answer went to the latest mapped session as a follow-up...
+        let requests = stub.requests();
+        assert_eq!(requests.len(), 1);
+        assert_eq!(requests[0].path, "/api/session/ses_x/prompt");
+        let body: serde_json::Value = serde_json::from_slice(&requests[0].body).unwrap();
+        assert_eq!(body["text"], serde_json::json!("the red ones"));
+        // ...the question is no longer pending...
+        let thread = thread_of(&server, task_id);
+        let question = thread.iter().find(|m| m.id == question_id).unwrap();
+        assert!(question.answered_at.is_some());
+        // ...and the thread carries the answer under a fresh prompt id.
+        assert_eq!(thread.len(), 2);
+        let prompt = thread.iter().find(|m| m.id != question_id).unwrap();
+        assert_eq!(prompt.role, "user");
+        assert_eq!(prompt.kind.as_deref(), Some("prompt"));
+        assert_eq!(prompt.text, "the red ones");
+        stub.stop();
+    }
+
+    #[test]
+    fn an_undeliverable_answer_leaves_the_question_pending() {
+        let workdir = real_dir("answer-undeliverable-dir");
+        let server = TestServer::start("answer-undeliverable-server");
+        let (_project_id, task_id) = server_task_with(&server, &workdir);
+        write_mapping(&server.client, task_id, "ses_x", &workdir).unwrap();
+        let question_id = ask_question_of(&server, task_id, "Which roses?");
+        let stub = Stub::start(vec![status_response(500, "")]);
+        let temp = TempRegistration::new("answer-undeliverable", &registration_json(&stub.url, "pw"));
+
+        // The send fails: the error surfaces and the marking never ran —
+        // the question stays pending for a retry.
+        let error = answer_question(&server.client, &temp.path, &question_id, "the red ones")
+            .unwrap_err();
+        assert!(!error.is_empty());
+        let thread = thread_of(&server, task_id);
+        assert_eq!(thread.len(), 1);
+        assert_eq!(thread[0].answered_at, None);
+        stub.stop();
+    }
+
+    #[test]
+    fn an_answer_to_a_question_that_is_not_pending_is_refused_before_sending() {
+        let server = TestServer::start("answer-not-pending-server");
+        let (_project_id, task_id) = server_twin(&server);
+        let stub = Stub::start(vec![]);
+        let temp =
+            TempRegistration::new("answer-not-pending", &registration_json(&stub.url, "pw"));
+
+        // An already-answered question...
+        let question_id = ask_question_of(&server, task_id, "Which roses?");
+        server.client
+            .call("task_message_mark_answered", json!({ "id": question_id }))
+            .unwrap();
+        let error = answer_question(&server.client, &temp.path, &question_id, "late").unwrap_err();
+        assert!(error.contains("not awaiting"), "unexpected error: {error}");
+        // ...a row that never was a question...
+        let prompt: TaskMessageDto = serde_json::from_value(
+            server
+                .client
+                .call(
+                    "task_message_append",
+                    json!({ "task_id": task_id, "role": "user", "kind": "prompt", "text": "go" }),
+                )
+                .unwrap(),
+        )
+        .unwrap();
+        let error = answer_question(&server.client, &temp.path, &prompt.id, "go").unwrap_err();
+        assert!(error.contains("not awaiting"), "unexpected error: {error}");
+        // ...and an unknown id.
+        let error = answer_question(&server.client, &temp.path, "nope", "x").unwrap_err();
+        assert!(error.contains("no longer exists"), "unexpected error: {error}");
         // Nothing was sent: the service was never called.
         assert_eq!(stub.request_count(), 0);
         stub.stop();
