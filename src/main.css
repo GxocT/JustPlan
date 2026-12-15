@@ -53,9 +53,6 @@
   --color-col-8: light-dark(#0e7490, #06b6d4);
   --color-col-9: light-dark(#be185d, #ec4899);
   --color-col-10: light-dark(#4d7c0f, #84cc16);
-  /* Fixed board column width: the carousel shows five of them at the default
-     window size; one tunable token for the whole row. */
-  --board-column-width: 200px;
   /* The header count chip's background: a faint wash over the column surface. */
   --color-count-bg: light-dark(rgba(27, 29, 34, 0.05), rgba(255, 255, 255, 0.05));
 }
@@ -254,6 +251,15 @@ dialog[open] {
    `--col-glow`, so one rule covers every glowing slot and both themes. */
 .col-glow {
   box-shadow: 0 0 8px color-mix(in oklab, var(--col-glow) 50%, transparent);
+}
+
+/* The carousel keeps native scrolling but hides the scrollbar visual:
+   position is communicated by the marker row and the edge arrows. */
+.board-scroller {
+  scrollbar-width: none;
+}
+.board-scroller::-webkit-scrollbar {
+  display: none;
 }
 
 /* The board carousel scrolls its control jumps smoothly; reduced motion

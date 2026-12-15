@@ -246,15 +246,38 @@ export function Board({
     );
   }, []);
 
+  // The column width is set in px from the scroller's own width: five columns
+  // plus the four 12px gaps (gap-3) fill the viewport exactly, the remaining
+  // two columns stay off-screen. Assigning it from JS keeps the geometry
+  // independent of how percentage resolution behaves inside the scroll
+  // container on each platform.
+  const layoutColumns = useCallback(() => {
+    const el = scrollerRef.current;
+    if (!el) return;
+    const width = (el.clientWidth - 4 * 12) / 5;
+    for (const node of columnRefs.current.values()) {
+      node.style.width = `${width}px`;
+    }
+  }, []);
+
   // Resize listener: the window (and the content inside it) can change the
   // geometry without a scroll event.
   useEffect(() => {
     const el = scrollerRef.current;
     if (!el) return;
-    const observer = new ResizeObserver(syncEdges);
+    const observer = new ResizeObserver(() => {
+      layoutColumns();
+      syncEdges();
+    });
     observer.observe(el);
     return () => observer.disconnect();
-  }, [syncEdges]);
+  }, [layoutColumns, syncEdges]);
+
+  // Widths land before the first paint, so columns never flash at content
+  // width and the initial scroll target below measures the real geometry.
+  useLayoutEffect(() => {
+    layoutColumns();
+  }, [layoutColumns]);
 
   // The initial scroll target: the second stored column aligns to the start,
   // so the seeded window shows Explore through Archive. Derived from the
@@ -490,7 +513,7 @@ export function Board({
                   if (el) columnRefs.current.set(column.status, el);
                   else columnRefs.current.delete(column.status);
                 }}
-                className="flex w-[var(--board-column-width)] shrink-0 snap-start"
+                className="flex shrink-0 snap-start"
               >
                 <BoardColumn
                   status={column.status}
@@ -525,7 +548,7 @@ export function Board({
               type="button"
               aria-label={t("board.scroll.left")}
               onClick={() => scrollByViewport(-1)}
-              className="absolute left-4 top-1/2 z-10 grid size-8 -translate-y-1/2 cursor-pointer place-items-center rounded-full border border-line bg-raised text-ink shadow-md hover:bg-sunken"
+              className="absolute bottom-4 left-4 z-10 grid size-8 cursor-pointer place-items-center rounded-full border border-line bg-raised text-ink shadow-md hover:bg-sunken"
             >
               <ChevronIcon direction="left" className="size-4" />
             </button>
@@ -536,7 +559,7 @@ export function Board({
               type="button"
               aria-label={t("board.scroll.right")}
               onClick={() => scrollByViewport(1)}
-              className="absolute right-4 top-1/2 z-10 grid size-8 -translate-y-1/2 cursor-pointer place-items-center rounded-full border border-line bg-raised text-ink shadow-md hover:bg-sunken"
+              className="absolute right-4 bottom-4 z-10 grid size-8 cursor-pointer place-items-center rounded-full border border-line bg-raised text-ink shadow-md hover:bg-sunken"
             >
               <ChevronIcon direction="right" className="size-4" />
             </button>
@@ -710,7 +733,9 @@ function BoardColumn({
 
   return (
     <div
-      className="flex min-h-0 min-w-0 flex-col rounded-xl bg-sunken"
+      // w-full: the wrapper is a flex item holder with the viewport-derived
+      // width; without this the panel shrinks to its content.
+      className="flex w-full min-h-0 min-w-0 flex-col rounded-xl bg-sunken"
       // The column body (including its empty space) opens the column menu;
       // cards stop propagation so their own menu wins.
       onContextMenu={onColumnMenu}
