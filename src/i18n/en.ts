@@ -30,9 +30,6 @@ const catalog = {
   "agent.approval.reject": "Reject",
   "empty.title": "No projects yet",
   "empty.hint": "Add your first project with the “+” button at the top of the rail.",
-  "week.collapse": "Collapse week strip",
-  "week.expand": "Expand week strip",
-  "week.summary.toDoCount": (n: string) => `${n} tasks in To-Do`,
   "dialog.addProject.title": "New project",
   "dialog.name.placeholder": "Project name",
   "dialog.action.save": "Save",
@@ -42,7 +39,7 @@ const catalog = {
   "dialog.deleteProject.body": "This permanently deletes the project, its board and all of its tasks.",
   "dialog.deleteProject.confirm": "Delete project",
   "dialog.deleteTask.title": "Delete task?",
-  "dialog.deleteTask.body": "This permanently deletes the task from its board and from the week strip.",
+  "dialog.deleteTask.body": "This permanently deletes the task from its board.",
   "dialog.deleteTask.confirm": "Delete task",
   "dialog.installService.title": "Install as Windows service?",
   "dialog.installService.body":

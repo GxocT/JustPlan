@@ -16,7 +16,6 @@ import { Rail } from "./components/Rail";
 import { SettingsScreen } from "./components/SettingsScreen";
 import { TaskCreate } from "./components/TaskCreate";
 import { TaskView } from "./components/TaskView";
-import { WeekStrip } from "./components/WeekStrip";
 import { setLanguage, useI18n, useT, type Language } from "./i18n";
 import type {
   AgentConnectionDto,
@@ -29,7 +28,6 @@ import type {
   ProjectDto,
   ServerStatusDto,
   TaskDto,
-  WeekViewDto,
 } from "./types";
 
 type Theme = "light" | "dark";
@@ -95,10 +93,6 @@ export default function App() {
   const [projects, setProjects] = useState<ProjectDto[]>([]);
   const [activeProjectId, setActiveProjectId] = useState<number | null>(null);
   const [board, setBoard] = useState<BoardDto | null>(null);
-  const [weekView, setWeekView] = useState<WeekViewDto | null>(null);
-  // Session-only: the strip always starts collapsed and the state is never
-  // persisted, so a restart shows it collapsed again.
-  const [weekCollapsed, setWeekCollapsed] = useState(true);
   const [theme, setTheme] = useState<Theme>("light");
   const themeExplicit = useRef(false);
   const [detail, setDetail] = useState<DetailState | null>(null);
@@ -226,8 +220,8 @@ export default function App() {
       });
   }, []);
 
-  // Startup load: the stored language, projects, persisted UI state and the
-  // week view. Rendering waits behind `ready` so Russian never flashes English.
+  // Startup load: the stored language, projects and persisted UI state.
+  // Rendering waits behind `ready` so Russian never flashes English.
   // A server outage fails the load as a whole — the shell still renders, the
   // server-unavailable state reports the outage, and the reconnect re-runs
   // the full load (the stored settings never reached the UI).
@@ -237,7 +231,6 @@ export default function App() {
         const [
           list,
           lastActive,
-          week,
           storedLanguage,
           info,
           agentPromptStored,
@@ -246,7 +239,6 @@ export default function App() {
         ] = await Promise.all([
           api.listProjects(),
           api.getSetting(SETTINGS_KEYS.lastActiveProject),
-          api.getWeekView(),
           api.getSetting(SETTINGS_KEYS.language),
           api.getDatabaseInfo(),
           api.getSetting(SETTINGS_KEYS.agentPrompt),
@@ -257,7 +249,6 @@ export default function App() {
           setLanguage(storedLanguage);
         }
         setProjects(list);
-        setWeekView(week);
         setDbInfo(info);
         setAgentPrompt(storedAgentPrompt(agentPromptStored));
         setAgentDispatchPrompt(storedAgentDispatchPrompt(agentDispatchPromptStored));
@@ -495,10 +486,6 @@ export default function App() {
     setDismissedApprovals((prev) => new Set(prev).add(requestId));
   }, [approvalStatus]);
 
-  const refreshWeek = useCallback(() => {
-    void api.getWeekView().then(setWeekView);
-  }, []);
-
   const refreshBoard = useCallback(() => {
     if (activeProjectId === null) return;
     void api.getBoard(activeProjectId).then(setBoard);
@@ -519,9 +506,8 @@ export default function App() {
         );
       }
       setDataEpoch((epoch) => epoch + 1);
-      refreshWeek();
     })();
-  }, [activeProjectId, refreshWeek]);
+  }, [activeProjectId]);
 
   useEffect(() => onMcpChanged(handleMcpChanged), [handleMcpChanged]);
 
@@ -532,10 +518,6 @@ export default function App() {
     await api.setSetting(SETTINGS_KEYS.theme, next);
   }
 
-  function toggleCollapse() {
-    setWeekCollapsed((prev) => !prev);
-  }
-
   function changeLanguage(next: Language) {
     setLanguage(next);
     void api.setSetting(SETTINGS_KEYS.language, next);
@@ -543,15 +525,12 @@ export default function App() {
 
   // Single reload path after a database switch: every piece of persisted state
   // comes from the newly active database, and `dataEpoch` refetches the board
-  // even when project ids overlap between the two databases. The week strip's
-  // collapse state is session-only and deliberately stays untouched here: a
-  // switch is not an app start.
+  // even when project ids overlap between the two databases.
   const reloadAll = useCallback(async () => {
     const [
       info,
       list,
       lastActive,
-      week,
       storedLanguage,
       storedTheme,
       agentPromptStored,
@@ -561,7 +540,6 @@ export default function App() {
       api.getDatabaseInfo(),
       api.listProjects(),
       api.getSetting(SETTINGS_KEYS.lastActiveProject),
-      api.getWeekView(),
       api.getSetting(SETTINGS_KEYS.language),
       api.getSetting(SETTINGS_KEYS.theme),
       api.getSetting(SETTINGS_KEYS.agentPrompt),
@@ -570,7 +548,6 @@ export default function App() {
     ]);
     setDbInfo(info);
     setProjects(list);
-    setWeekView(week);
     setAgentPrompt(storedAgentPrompt(agentPromptStored));
     setAgentDispatchPrompt(storedAgentDispatchPrompt(agentDispatchPromptStored));
     // The integration choice belongs to the database just loaded: the new
@@ -661,7 +638,6 @@ export default function App() {
       setActiveProjectId(next ? next.id : null);
       void api.setSetting(SETTINGS_KEYS.lastActiveProject, next ? String(next.id) : "");
     }
-    refreshWeek();
   }
 
   // A created card is scrolled fully into view once the board commit renders
@@ -689,7 +665,6 @@ export default function App() {
       // the create mode's image batch commits together with the task.
       const created = await api.addTask(activeProjectId, status, title, description, images);
       refreshBoard();
-      refreshWeek();
       // The effect above waits for the board commit that renders the new card.
       setScrollToTaskId(created.id);
       return null;
@@ -712,18 +687,11 @@ export default function App() {
       console.error("task move rejected", error);
     }
     refreshBoard();
-    refreshWeek();
   }
 
   function openTaskFromBoard(taskId: number) {
     if (!board) return;
     const task = allTasks(board).find((x) => x.id === taskId);
-    if (task) setDetail({ mode: "view", task });
-  }
-
-  async function openTaskFromStrip(taskId: number, projectId: number) {
-    const boardOfTask = await api.getBoard(projectId);
-    const task = allTasks(boardOfTask).find((x) => x.id === taskId);
     if (task) setDetail({ mode: "view", task });
   }
 
@@ -743,19 +711,17 @@ export default function App() {
     return failure;
   }
 
-  // The view card's committed blocks refresh the board and the week strip, so
-  // the card and the strip entry show the new value immediately.
+  // The view card's committed blocks refresh the board, so the card shows the
+  // new value immediately.
   const onDataChanged = useCallback(() => {
     refreshBoard();
-    refreshWeek();
-  }, [refreshBoard, refreshWeek]);
+  }, [refreshBoard]);
 
   function deleteDetailTask() {
     if (detail?.mode !== "view") return;
     void api.deleteTask(detail.task.id);
     setDetail(null);
     refreshBoard();
-    refreshWeek();
   }
 
   // The dialog is looked up from the live list so it closes if the project is
@@ -817,15 +783,6 @@ export default function App() {
           />
         ) : (
           <>
-            {weekView && (
-              <WeekStrip
-                view={weekView}
-                projects={projects}
-                collapsed={weekCollapsed}
-                onToggleCollapse={toggleCollapse}
-                onOpenTask={openTaskFromStrip}
-              />
-            )}
             {board ? (
               <Board
                 board={board}
@@ -843,7 +800,6 @@ export default function App() {
                   // design); the detail dialog keeps its confirmed path.
                   void api.deleteTask(taskId);
                   refreshBoard();
-                  refreshWeek();
                 }}
                 onAgentDispatch={dispatchTask}
                 onAgentInterrupt={interruptTask}

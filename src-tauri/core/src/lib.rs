@@ -17,7 +17,6 @@ pub mod revision;
 pub mod server_config;
 pub mod settings;
 pub mod tasks;
-pub mod week;
 
 #[cfg(test)]
 mod migrations;

@@ -16,7 +16,6 @@ import type {
   ServerStatusDto,
   StatusDto,
   TaskDto,
-  WeekViewDto,
 } from "./types";
 
 export const SETTINGS_KEYS = {
@@ -193,10 +192,6 @@ export const api = {
   // its own mock hook.
   addStatus: (key: string, position: number, labelKey: string) =>
     invoke<StatusDto>("status_create", { key, position, labelKey }),
-  getWeekView: () =>
-    hasTauriIpc
-      ? invoke<WeekViewDto>("get_week_view")
-      : (mock(m => m.getWeekView()) as Promise<WeekViewDto>),
   getSetting: (key: string) =>
     hasTauriIpc
       ? invoke<string | null>("get_setting", { key })

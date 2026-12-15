@@ -11,7 +11,7 @@
 
 use justplan_core::agent_mappings;
 use justplan_core::{
-    attachments, projects, revision, settings, tasks, week,
+    attachments, projects, revision, settings, tasks,
 };
 use justplan_protocol::{ApiErrorDto, DatabaseInfoDto};
 use rusqlite::Connection;
@@ -163,7 +163,6 @@ fn call(state: &ServerState, operation: &str, args: &Map<String, Value>) -> Resu
                 json(tasks::add_status(conn, &key, position, &label_key)?)
             })
         }
-        "week_view_get" => db.with(|conn| json(week::get_week_view(conn)?)),
         "setting_get" => {
             let key = arg_str(args, "key")?;
             db.with(|conn| json(settings::get_setting(conn, &key)?))
@@ -425,7 +424,7 @@ mod tests {
         assert!(status.starts_with("HTTP/1.1 200"), "{status}: {created}");
         assert_eq!(created["key"], json!("review"));
 
-        // Settings, the week view and the database info.
+        // Settings and the database info.
         let (status, missing) = post(addr, "setting_get", json!({ "key": "theme" }));
         assert!(status.starts_with("HTTP/1.1 200"), "{status}: {missing}");
         assert_eq!(missing, json!(null));
@@ -434,10 +433,6 @@ mod tests {
         let (status, stored) = post(addr, "setting_get", json!({ "key": "theme" }));
         assert!(status.starts_with("HTTP/1.1 200"), "{status}: {stored}");
         assert_eq!(stored, json!("dark"));
-
-        let (status, week) = post(addr, "week_view_get", json!({}));
-        assert!(status.starts_with("HTTP/1.1 200"), "{status}: {week}");
-        assert!(week["days"].is_array(), "{week}");
 
         let (status, info) = post(addr, "database_info", json!({}));
         assert!(status.starts_with("HTTP/1.1 200"), "{status}: {info}");

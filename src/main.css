@@ -21,11 +21,6 @@
      the light theme keeps AA-dark values, the dark theme brightens them. */
   --color-success: light-dark(#257a46, #7fc9a2);
   --color-warning: light-dark(#9a6700, #e0b45c);
-  /* Week-strip date tones: the light theme keeps the AA-compliant muted/danger
-     values; the dark theme brightens them so small date text reads stronger on
-     the sunken header band. */
-  --color-date-weekday: light-dark(#666b74, #b7bdc7);
-  --color-date-weekend: light-dark(#b3261e, #f6908a);
 
   --color-chip-0: light-dark(#f8d3d7, #5b2a35);
   --color-chip-1: light-dark(#f7e1c2, #57452a);
@@ -165,7 +160,7 @@ dialog :where(input, textarea, select, button):focus-visible {
 
 /* The same thin tonal edge for every control OUTSIDE a floating dialog: the
    board column "+", the card robot/interrupt buttons, context-menu items, the
-   rail buttons, the week-strip controls and the settings screen. Unlayered so
+   rail buttons and the settings screen. Unlayered so
    it outranks the browser's default ring everywhere, :where()-scoped so
    component classes keep override rights (.select-base and the
    project swatches keep their accent focus styles); dialog-internal controls

@@ -64,21 +64,6 @@ export interface BoardDto {
   columns: BoardColumnDto[];
 }
 
-export interface WeekTaskDto {
-  id: number;
-  projectId: number;
-  title: string;
-}
-
-export interface DayColumnDto {
-  date: string;
-  tasks: WeekTaskDto[];
-}
-
-export interface WeekViewDto {
-  days: DayColumnDto[];
-}
-
 export interface DatabaseInfoDto {
   directory: string;
   path: string;
