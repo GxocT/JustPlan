@@ -737,30 +737,28 @@ function TaskCardSurface({
         >
           {view.label}
         </span>
-        {/* The agent control lives in the status row, pinned right, and only
-            where dispatch still makes sense: the not-dispatched card. The
-            check-mark confirms a copy for the same 1000ms window the old copy
-            button used; the preview copy renders the button inert. */}
-        {view.state === "not_dispatched" && (
-          <button
-            type="button"
-            aria-label={t("board.agent.menu.label")}
-            // The pointer press must not reach the card's drag listeners, and the
-            // click must not open the task detail.
-            onPointerDown={(e) => e.stopPropagation()}
-            onClick={(e) => {
-              e.stopPropagation();
-              onAgentMenu?.(e);
-            }}
-            className="ml-auto grid size-6 shrink-0 cursor-pointer place-items-center rounded-lg text-muted hover:bg-raised hover:text-ink"
-          >
-            {agentChecked ? (
-              <CheckIcon className="size-5" />
-            ) : (
-              <AgentIcon className="size-5" />
-            )}
-          </button>
-        )}
+        {/* The agent control lives in the status row, pinned right, in every
+            agent state. The check-mark confirms a copy for the same 1000ms
+            window the old copy button used; the preview copy renders the
+            button inert. */}
+        <button
+          type="button"
+          aria-label={t("board.agent.menu.label")}
+          // The pointer press must not reach the card's drag listeners, and the
+          // click must not open the task detail.
+          onPointerDown={(e) => e.stopPropagation()}
+          onClick={(e) => {
+            e.stopPropagation();
+            onAgentMenu?.(e);
+          }}
+          className="ml-auto grid size-6 shrink-0 cursor-pointer place-items-center rounded-lg text-muted hover:bg-raised hover:text-ink"
+        >
+          {agentChecked ? (
+            <CheckIcon className="size-5" />
+          ) : (
+            <AgentIcon className="size-5" />
+          )}
+        </button>
       </div>
     </>
   );
