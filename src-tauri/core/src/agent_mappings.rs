@@ -87,7 +87,7 @@ mod tests {
         let handle = open_database(&root.join("data"), &root.join("appdata")).unwrap();
         let conn = handle.conn;
         let project = projects::add_project(&conn, "Work").unwrap();
-        let task = tasks::add_task(&conn, project.id, "todo", "Task", "Description", &[]).unwrap();
+        let task = tasks::add_task(&conn, project.id, "propose", "Task", "Description", &[]).unwrap();
         (conn, task.id)
     }
 

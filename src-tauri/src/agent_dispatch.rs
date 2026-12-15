@@ -805,7 +805,7 @@ mod tests {
                     "task_add",
                     json!({
                         "project_id": project_id,
-                        "status": "todo",
+                        "status": "propose",
                         "title": "Water plants",
                         "description": "Morning routine",
                     }),

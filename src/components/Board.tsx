@@ -1,4 +1,4 @@
-import { useEffect, useId, useRef, useState } from "react";
+import { useCallback, useEffect, useId, useLayoutEffect, useRef, useState } from "react";
 import {
   DndContext,
   DragOverlay,
@@ -23,7 +23,7 @@ import type {
   TaskDto,
 } from "../types";
 import { cn } from "../utils";
-import { AgentIcon, CheckIcon, PlusIcon, StopIcon } from "./Icons";
+import { AgentIcon, CheckIcon, ChevronIcon, PlusIcon, StopIcon } from "./Icons";
 
 interface BoardProps {
   board: BoardDto;
@@ -111,7 +111,7 @@ const AGENT_DOT_CLASSES: Record<AgentViewState, string> = {
 
 // Column slot styles: one palette slot per stored status position, so a column
 // takes its color from where it sits, not from which status it holds. The
-// statuses table caps at five rows, so the ten slots never wrap. Complete class
+// statuses table caps at seven rows, so the ten slots never wrap. Complete class
 // strings only — Tailwind's source scan must see every utility literally.
 const COLUMN_DOT_CLASSES = [
   "bg-col-1",
@@ -217,6 +217,72 @@ export function Board({
   const [copiedTaskId, setCopiedTaskId] = useState<number | null>(null);
   const copyTimer = useRef<number | undefined>(undefined);
   useEffect(() => () => window.clearTimeout(copyTimer.current), []);
+
+  // ---- carousel: the fixed-width columns live in one natively scrolling,
+  // snap-aligned container; arrows and markers drive it, keys scroll natively
+  const scrollerRef = useRef<HTMLDivElement>(null);
+  const columnRefs = useRef(new Map<string, HTMLDivElement>());
+  const leftArrowRef = useRef<HTMLButtonElement>(null);
+  const rightArrowRef = useRef<HTMLButtonElement>(null);
+  // Which end of the board the viewport touches; the arrow on that end hides.
+  const [edges, setEdges] = useState({ atStart: true, atEnd: false });
+
+  // Arrow visibility derives from the scroll geometry. A focused arrow that
+  // is about to hide passes focus to the opposite control before React
+  // unmounts it.
+  const syncEdges = useCallback(() => {
+    const el = scrollerRef.current;
+    if (!el) return;
+    const atStart = el.scrollLeft <= 0;
+    const atEnd = el.scrollLeft >= el.scrollWidth - el.clientWidth - 1;
+    if (atEnd && document.activeElement === rightArrowRef.current) {
+      leftArrowRef.current?.focus();
+    }
+    if (atStart && document.activeElement === leftArrowRef.current) {
+      rightArrowRef.current?.focus();
+    }
+    setEdges((prev) =>
+      prev.atStart === atStart && prev.atEnd === atEnd ? prev : { atStart, atEnd },
+    );
+  }, []);
+
+  // Resize listener: the window (and the content inside it) can change the
+  // geometry without a scroll event.
+  useEffect(() => {
+    const el = scrollerRef.current;
+    if (!el) return;
+    const observer = new ResizeObserver(syncEdges);
+    observer.observe(el);
+    return () => observer.disconnect();
+  }, [syncEdges]);
+
+  // The initial scroll target: the second stored column aligns to the start,
+  // so the seeded window shows Explore through Archive. Derived from the
+  // stored order, and re-applied when the order changes — never on plain
+  // board updates, which must not move the viewport.
+  const columnOrder = board.columns.map((column) => column.status).join(",");
+  const appliedOrderRef = useRef<string | null>(null);
+  useLayoutEffect(() => {
+    if (appliedOrderRef.current === columnOrder) return;
+    appliedOrderRef.current = columnOrder;
+    const scroller = scrollerRef.current;
+    const target = columnRefs.current.get(board.columns[1]?.status ?? "");
+    if (!scroller || !target) return;
+    const delta = target.getBoundingClientRect().left - scroller.getBoundingClientRect().left;
+    scroller.scrollTo({ left: scroller.scrollLeft + delta, behavior: "instant" });
+    syncEdges();
+  }, [columnOrder, board.columns, syncEdges]);
+
+  // A marker brings its column into alignment, off-screen or not.
+  function jumpToColumn(status: string) {
+    columnRefs.current.get(status)?.scrollIntoView({ inline: "start", block: "nearest" });
+  }
+
+  function scrollByViewport(direction: -1 | 1) {
+    const el = scrollerRef.current;
+    if (!el) return;
+    el.scrollBy({ left: direction * el.clientWidth });
+  }
 
   function copyAgentPrompt(task: TaskDto) {
     const command = renderAgentPrompt(agentPrompt, DEFAULT_AGENT_PROMPT, task, projectName);
@@ -387,37 +453,95 @@ export function Board({
         setActiveTask(null);
         setLandingId(null);
       }}    >
-      <div
-        className="grid min-h-0 flex-1 gap-3 p-3"
-        // One equal-width track per status row, so every column the table can
-        // hold stays side by side in a single row.
-        style={{ gridTemplateColumns: `repeat(${board.columns.length}, minmax(0, 1fr))` }}
-      >
-        {board.columns.map((column, index) => (
-          <BoardColumn
-            key={column.status}
-            status={column.status}
-            slot={index}
-            // The label key names a catalog entry when the row carries one;
-            // a foreign key falls back to the raw status key, in either
-            // language.
-            label={hasMessageKey(column.labelKey) ? t(column.labelKey) : column.status}
-            tasks={column.tasks}
-            canAdd={index === 0}
-            landingId={landingId}
-            copiedTaskId={copiedTaskId}
-            agentStatuses={agentStatuses}
-            agentErrors={agentErrors}
-            onAddTask={onAddTask}
-            onOpenTask={guardedOpen}
-            onAgentMenu={(task, e) => openMenu(e, task.status, task.id, true)}
-            // Off omits the interrupt control: the record is cleared, so no
-            // session is tracked, and the control must not appear either.
-            onAgentInterrupt={agentIntegrationEnabled ? onAgentInterrupt : undefined}
-            onColumnMenu={(e) => openMenu(e, column.status, null)}
-            onCardMenu={(e, taskId) => openMenu(e, column.status, taskId)}
-          />
-        ))}
+      <div className="flex min-h-0 flex-1 flex-col">
+        {/* The marker row: one jump button per column, outside the scroll
+            container, each a dot in the column's palette-slot color. */}
+        <div className="flex shrink-0 items-center gap-1 px-3 pt-2">
+          {board.columns.map((column, index) => (
+            <button
+              key={column.status}
+              type="button"
+              // The accessible name is the column label; the dot is decoration.
+              aria-label={hasMessageKey(column.labelKey) ? t(column.labelKey) : column.status}
+              onClick={() => jumpToColumn(column.status)}
+              className="grid size-6 shrink-0 cursor-pointer place-items-center rounded-lg hover:bg-sunken"
+            >
+              <span
+                aria-hidden="true"
+                className={cn("size-2 shrink-0 rounded-full", COLUMN_DOT_CLASSES[index])}
+              />
+            </button>
+          ))}
+        </div>
+        {/* The viewport: a native horizontal scroller of fixed-width columns.
+            Focusable, so arrow keys scroll through native container scrolling
+            — no keydown handler. */}
+        <div className="relative min-h-0 flex-1 p-3">
+          <div
+            ref={scrollerRef}
+            onScroll={syncEdges}
+            tabIndex={0}
+            className="board-scroller flex h-full min-h-0 snap-x snap-mandatory gap-3 overflow-x-auto overscroll-x-contain rounded-lg focus-visible:outline-2 focus-visible:outline-accent"
+          >
+            {board.columns.map((column, index) => (
+              <div
+                key={column.status}
+                ref={(el) => {
+                  if (el) columnRefs.current.set(column.status, el);
+                  else columnRefs.current.delete(column.status);
+                }}
+                className="flex w-[var(--board-column-width)] shrink-0 snap-start"
+              >
+                <BoardColumn
+                  status={column.status}
+                  slot={index}
+                  // The label key names a catalog entry when the row carries one;
+                  // a foreign key falls back to the raw status key, in either
+                  // language.
+                  label={hasMessageKey(column.labelKey) ? t(column.labelKey) : column.status}
+                  tasks={column.tasks}
+                  canAdd={index === 0}
+                  landingId={landingId}
+                  copiedTaskId={copiedTaskId}
+                  agentStatuses={agentStatuses}
+                  agentErrors={agentErrors}
+                  onAddTask={onAddTask}
+                  onOpenTask={guardedOpen}
+                  onAgentMenu={(task, e) => openMenu(e, task.status, task.id, true)}
+                  // Off omits the interrupt control: the record is cleared, so no
+                  // session is tracked, and the control must not appear either.
+                  onAgentInterrupt={agentIntegrationEnabled ? onAgentInterrupt : undefined}
+                  onColumnMenu={(e) => openMenu(e, column.status, null)}
+                  onCardMenu={(e, taskId) => openMenu(e, column.status, taskId)}
+                />
+              </div>
+            ))}
+          </div>
+          {/* The edge arrows: one viewport-width jumps, hidden at the end the
+              board has reached. */}
+          {!edges.atStart && (
+            <button
+              ref={leftArrowRef}
+              type="button"
+              aria-label={t("board.scroll.left")}
+              onClick={() => scrollByViewport(-1)}
+              className="absolute left-4 top-1/2 z-10 grid size-8 -translate-y-1/2 cursor-pointer place-items-center rounded-full border border-line bg-raised text-ink shadow-md hover:bg-sunken"
+            >
+              <ChevronIcon direction="left" className="size-4" />
+            </button>
+          )}
+          {!edges.atEnd && (
+            <button
+              ref={rightArrowRef}
+              type="button"
+              aria-label={t("board.scroll.right")}
+              onClick={() => scrollByViewport(1)}
+              className="absolute right-4 top-1/2 z-10 grid size-8 -translate-y-1/2 cursor-pointer place-items-center rounded-full border border-line bg-raised text-ink shadow-md hover:bg-sunken"
+            >
+              <ChevronIcon direction="right" className="size-4" />
+            </button>
+          )}
+        </div>
       </div>
       <span className="chip-anchor" ref={menuAnchorRef} />
       <div
@@ -636,6 +760,7 @@ function BoardColumn({
         <div className="flex min-h-0 flex-1 flex-col p-2">
           <div
             ref={setNodeRef}
+            data-column-scroll
             className={cn(
               "flex min-h-16 flex-1 flex-col gap-2 overflow-y-auto rounded-lg p-0.5",
               isOver && "bg-raised",

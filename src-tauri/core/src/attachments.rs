@@ -342,7 +342,7 @@ mod tests {
     }
 
     fn new_task(conn: &Connection, project_id: i64, title: &str) -> i64 {
-        crate::tasks::add_task(conn, project_id, "todo", title, "Notes", &[])
+        crate::tasks::add_task(conn, project_id, "propose", title, "Notes", &[])
             .unwrap()
             .id
     }

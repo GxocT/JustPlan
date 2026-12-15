@@ -385,7 +385,7 @@ mod tests {
         let (status, task) = post(
             addr,
             "task_add",
-            json!({ "project_id": project_id, "status": "todo", "title": "Water", "description": "Can" }),
+            json!({ "project_id": project_id, "status": "propose", "title": "Water", "description": "Can" }),
         );
         assert!(status.starts_with("HTTP/1.1 200"), "{status}: {task}");
         let task_id = task["id"].as_i64().unwrap();
@@ -393,8 +393,8 @@ mod tests {
         let (status, board) = post(addr, "board_get", json!({ "project_id": project_id }));
         assert!(status.starts_with("HTTP/1.1 200"), "{status}: {board}");
         let columns = board["columns"].as_array().unwrap();
-        assert_eq!(columns.len(), 4);
-        assert_eq!(columns[1]["tasks"].as_array().unwrap().len(), 1);
+        assert_eq!(columns.len(), 7);
+        assert_eq!(columns[2]["tasks"].as_array().unwrap().len(), 1);
 
         let (status, moved) = post(
             addr,
@@ -415,11 +415,20 @@ mod tests {
         // Statuses.
         let (status, statuses) = post(addr, "status_list", json!({}));
         assert!(status.starts_with("HTTP/1.1 200"), "{status}: {statuses}");
-        assert_eq!(statuses.as_array().unwrap().len(), 4);
+        assert_eq!(statuses.as_array().unwrap().len(), 7);
+        // The seeded set sits at the cap: free an unreferenced row first so
+        // the extra status fits.
+        state.db
+            .with(|conn| {
+                conn.execute("DELETE FROM statuses WHERE key = 'archive'", [])
+                    .map(|_| ())
+                    .map_err(|e| e.to_string())
+            })
+            .unwrap();
         let (status, created) = post(
             addr,
             "status_create",
-            json!({ "key": "review", "position": 4, "label_key": "column.review" }),
+            json!({ "key": "review", "position": 7, "label_key": "column.review" }),
         );
         assert!(status.starts_with("HTTP/1.1 200"), "{status}: {created}");
         assert_eq!(created["key"], json!("review"));
@@ -486,13 +495,13 @@ mod tests {
         let (_, task) = post(
             addr,
             "task_add",
-            json!({ "project_id": project_id, "status": "todo", "title": "Water", "description": "Can" }),
+            json!({ "project_id": project_id, "status": "propose", "title": "Water", "description": "Can" }),
         );
         let task_id = task["id"].as_i64().unwrap();
         let (_, other_task) = post(
             addr,
             "task_add",
-            json!({ "project_id": project_id, "status": "todo", "title": "Mow", "description": "Lawn" }),
+            json!({ "project_id": project_id, "status": "propose", "title": "Mow", "description": "Lawn" }),
         );
         let other_id = other_task["id"].as_i64().unwrap();
         let revision_before = state.db.with(revision::current).unwrap();
@@ -620,7 +629,7 @@ mod tests {
         let (_, task) = post(
             addr,
             "task_add",
-            json!({ "project_id": project_id, "status": "todo", "title": "Water", "description": "Can" }),
+            json!({ "project_id": project_id, "status": "propose", "title": "Water", "description": "Can" }),
         );
         let task_id = task["id"].as_i64().unwrap();
         let revision_before = state.db.with(revision::current).unwrap();
@@ -661,7 +670,7 @@ mod tests {
             "task_add",
             json!({
                 "project_id": project_id,
-                "status": "todo",
+                "status": "propose",
                 "title": "Water",
                 "description": "Can",
                 "images": [PNG_URL, JPEG_URL],
@@ -683,7 +692,7 @@ mod tests {
         let (status, plain) = post(
             addr,
             "task_add",
-            json!({ "project_id": project_id, "status": "todo", "title": "Mow", "description": "Lawn" }),
+            json!({ "project_id": project_id, "status": "propose", "title": "Mow", "description": "Lawn" }),
         );
         assert!(status.starts_with("HTTP/1.1 200"), "{status}: {plain}");
         let plain_id = plain["id"].as_i64().unwrap();
@@ -699,7 +708,7 @@ mod tests {
             "task_add",
             json!({
                 "project_id": project_id,
-                "status": "todo",
+                "status": "propose",
                 "title": "Ghost",
                 "description": "Never",
                 "images": [PNG_URL, "data:image/png;base64,@@@@"],
@@ -743,7 +752,7 @@ mod tests {
         let (status, task) = post(
             addr,
             "task_add",
-            json!({ "project_id": project_id, "status": "todo", "title": "Water", "description": "Can" }),
+            json!({ "project_id": project_id, "status": "propose", "title": "Water", "description": "Can" }),
         );
         assert!(status.starts_with("HTTP/1.1 200"), "{status}: {task}");
         let task_id = task["id"].as_i64().unwrap();
@@ -755,7 +764,7 @@ mod tests {
         let (status, bare_task) = post(
             addr,
             "task_add",
-            json!({ "project_id": bare_id, "status": "todo", "title": "Stock", "description": "Shelves" }),
+            json!({ "project_id": bare_id, "status": "propose", "title": "Stock", "description": "Shelves" }),
         );
         assert!(status.starts_with("HTTP/1.1 200"), "{status}: {bare_task}");
         let bare_task_id = bare_task["id"].as_i64().unwrap();
@@ -799,7 +808,7 @@ mod tests {
         let (status, body) = post(
             addr,
             "task_add",
-            json!({ "project_id": project_id, "status": "todo", "title": "  ", "description": "D" }),
+            json!({ "project_id": project_id, "status": "propose", "title": "  ", "description": "D" }),
         );
         assert!(status.starts_with("HTTP/1.1 400"), "{status}: {body}");
 
@@ -807,7 +816,7 @@ mod tests {
         // wording of its own.
         let expected = state
             .db
-            .with(|conn| tasks::add_task(conn, project_id, "todo", "  ", "D", &[]))
+            .with(|conn| tasks::add_task(conn, project_id, "propose", "  ", "D", &[]))
             .unwrap_err();
         assert_eq!(body["error"], json!(expected));
 

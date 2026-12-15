@@ -403,9 +403,9 @@ mod tests {
     #[test]
     fn create_update_delete_round_trip() {
         let (conn, project_id) = seeded_db("tasks-roundtrip");
-        let created = add_task(&conn, project_id, "todo", "Write draft", "with notes", &[]).unwrap();
+        let created = add_task(&conn, project_id, "propose", "Write draft", "with notes", &[]).unwrap();
         assert_eq!(created.title, "Write draft");
-        assert_eq!(created.status, "todo");
+        assert_eq!(created.status, "propose");
         assert_eq!(created.position, 0);
         assert_eq!(created.description.as_deref(), Some("with notes"));
 
@@ -415,7 +415,7 @@ mod tests {
 
         delete_task(&conn, created.id).unwrap();
         let board = get_board(&conn, project_id).unwrap();
-        assert!(column_tasks(&board, "todo").is_empty());
+        assert!(column_tasks(&board, "propose").is_empty());
     }
 
     /// A data URL for the given bytes, declared as PNG.
@@ -438,7 +438,7 @@ mod tests {
         let created = add_task(
             &conn,
             project_id,
-            "todo",
+            "propose",
             "Water",
             "Can",
             &[png_url(&png_bytes(1)), png_url(&png_bytes(2))],
@@ -466,7 +466,7 @@ mod tests {
         let error = add_task(
             &conn,
             project_id,
-            "todo",
+            "propose",
             "Ghost",
             "Never",
             &[png_url(&png_bytes(1)), oversized],
@@ -474,7 +474,7 @@ mod tests {
         .unwrap_err();
         assert_eq!(error, "image 2 is larger than 1 MiB");
         let board = get_board(&conn, project_id).unwrap();
-        assert!(column_tasks(&board, "todo").is_empty());
+        assert!(column_tasks(&board, "propose").is_empty());
         let stored: i64 = conn
             .query_row("SELECT COUNT(*) FROM task_attachments", [], |row| {
                 row.get(0)
@@ -486,7 +486,7 @@ mod tests {
     #[test]
     fn an_empty_batch_creates_the_task_with_no_images() {
         let (conn, project_id) = seeded_db("tasks-create-empty");
-        let created = add_task(&conn, project_id, "todo", "Mow", "Lawn", &[]).unwrap();
+        let created = add_task(&conn, project_id, "propose", "Mow", "Lawn", &[]).unwrap();
         assert!(crate::attachments::list_for_task(&conn, created.id)
             .unwrap()
             .is_empty());
@@ -495,23 +495,23 @@ mod tests {
     #[test]
     fn empty_titles_are_rejected_on_add_and_update() {
         let (conn, project_id) = seeded_db("titles");
-        assert!(add_task(&conn, project_id, "todo", "   ", "Notes", &[]).is_err());
-        let task = add_task(&conn, project_id, "todo", "Keep me", "Notes", &[]).unwrap();
+        assert!(add_task(&conn, project_id, "propose", "   ", "Notes", &[]).is_err());
+        let task = add_task(&conn, project_id, "propose", "Keep me", "Notes", &[]).unwrap();
         assert!(update_task(&conn, task.id, "  ", "Notes").is_err());
         let board = get_board(&conn, project_id).unwrap();
-        assert_eq!(column_tasks(&board, "todo")[0].title, "Keep me");
+        assert_eq!(column_tasks(&board, "propose")[0].title, "Keep me");
     }
 
     #[test]
     fn blank_descriptions_are_rejected_on_add_and_update() {
         let (conn, project_id) = seeded_db("descriptions");
-        assert!(add_task(&conn, project_id, "todo", "Title", "   ", &[]).is_err());
-        let task = add_task(&conn, project_id, "todo", "Title", "Notes", &[]).unwrap();
+        assert!(add_task(&conn, project_id, "propose", "Title", "   ", &[]).is_err());
+        let task = add_task(&conn, project_id, "propose", "Title", "Notes", &[]).unwrap();
         assert_eq!(task.description.as_deref(), Some("Notes"));
         assert!(update_task(&conn, task.id, "Title", " \n ").is_err());
         let board = get_board(&conn, project_id).unwrap();
         assert_eq!(
-            column_tasks(&board, "todo")[0].description.as_deref(),
+            column_tasks(&board, "propose")[0].description.as_deref(),
             Some("Notes")
         );
     }
@@ -522,16 +522,16 @@ mod tests {
         conn.execute(
             "INSERT INTO tasks (project_id, title, description, status, position, created_at)
              VALUES (?1, ?2, NULL, ?3, 0, ?4)",
-            params![project_id, "Old task", "todo", now_iso()],
+            params![project_id, "Old task", "propose", now_iso()],
         )
         .unwrap();
 
         let board = get_board(&conn, project_id).unwrap();
-        let id = column_tasks(&board, "todo")[0].id;
-        assert_eq!(column_tasks(&board, "todo")[0].description, None);
+        let id = column_tasks(&board, "propose")[0].id;
+        assert_eq!(column_tasks(&board, "propose")[0].description, None);
 
         // A move does not touch the description.
-        let moved = move_task(&conn, id, "in_progress", 0).unwrap();
+        let moved = move_task(&conn, id, "apply", 0).unwrap();
         assert_eq!(moved.description, None);
 
         // Saving without a description is rejected; the row stays NULL.
@@ -565,22 +565,22 @@ mod tests {
     #[test]
     fn moves_between_columns_land_in_the_right_column() {
         let (conn, project_id) = seeded_db("tasks-move");
-        let task = add_task(&conn, project_id, "todo", "Task A", "D", &[]).unwrap();
-        add_task(&conn, project_id, "in_progress", "Task B", "D", &[]).unwrap();
+        let task = add_task(&conn, project_id, "propose", "Task A", "D", &[]).unwrap();
+        add_task(&conn, project_id, "apply", "Task B", "D", &[]).unwrap();
 
-        let moved = move_task(&conn, task.id, "in_progress", 0).unwrap();
-        assert_eq!(moved.status, "in_progress");
+        let moved = move_task(&conn, task.id, "apply", 0).unwrap();
+        assert_eq!(moved.status, "apply");
         assert_eq!(moved.position, 0);
         let board = get_board(&conn, project_id).unwrap();
-        assert!(column_tasks(&board, "todo").is_empty());
-        assert_eq!(column_tasks(&board, "in_progress")[0].title, "Task A");
-        assert_eq!(column_tasks(&board, "in_progress")[1].title, "Task B");
+        assert!(column_tasks(&board, "propose").is_empty());
+        assert_eq!(column_tasks(&board, "apply")[0].title, "Task A");
+        assert_eq!(column_tasks(&board, "apply")[1].title, "Task B");
 
-        let back = move_task(&conn, task.id, "todo", 0).unwrap();
-        assert_eq!(back.status, "todo");
+        let back = move_task(&conn, task.id, "propose", 0).unwrap();
+        assert_eq!(back.status, "propose");
         let board = get_board(&conn, project_id).unwrap();
-        assert_eq!(column_tasks(&board, "todo")[0].title, "Task A");
-        assert_eq!(column_tasks(&board, "in_progress")[0].title, "Task B");
+        assert_eq!(column_tasks(&board, "propose")[0].title, "Task A");
+        assert_eq!(column_tasks(&board, "apply")[0].title, "Task B");
     }
 
     #[test]
@@ -607,15 +607,15 @@ mod tests {
     #[test]
     fn column_order_survives_a_simulated_restart() {
         let (conn, project_id) = seeded_db("tasks-persist");
-        let a = add_task(&conn, project_id, "todo", "A", "D", &[]).unwrap();
-        add_task(&conn, project_id, "todo", "B", "D", &[]).unwrap();
-        move_task(&conn, a.id, "todo", 1).unwrap();
+        let a = add_task(&conn, project_id, "propose", "A", "D", &[]).unwrap();
+        add_task(&conn, project_id, "propose", "B", "D", &[]).unwrap();
+        move_task(&conn, a.id, "propose", 1).unwrap();
         let db_path = conn.path().unwrap().to_string();
         drop(conn);
 
         let conn = reopen(std::path::Path::new(&db_path));
         let board = get_board(&conn, project_id).unwrap();
-        let titles: Vec<&str> = column_tasks(&board, "todo")
+        let titles: Vec<&str> = column_tasks(&board, "propose")
             .iter()
             .map(|t| t.title.as_str())
             .collect();
@@ -629,16 +629,16 @@ mod tests {
         // the foreign key is only the backstop.
         let error = add_task(&conn, project_id, "planned", "X", "D", &[]).unwrap_err();
         assert_eq!(error, "unknown status \"planned\"");
-        let task = add_task(&conn, project_id, "todo", "X", "D", &[]).unwrap();
+        let task = add_task(&conn, project_id, "propose", "X", "D", &[]).unwrap();
         let error = move_task(&conn, task.id, "someday", 0).unwrap_err();
         assert_eq!(error, "unknown status \"someday\"");
-        assert!(move_task(&conn, 9999, "todo", 0).is_err());
+        assert!(move_task(&conn, 9999, "propose", 0).is_err());
     }
 
     #[test]
     fn the_dispatch_target_resolves_the_projects_working_directory() {
         let (conn, project_id) = seeded_db("tasks-dispatch-target");
-        let task = add_task(&conn, project_id, "todo", "Water plants", "Morning routine", &[]).unwrap();
+        let task = add_task(&conn, project_id, "propose", "Water plants", "Morning routine", &[]).unwrap();
 
         // The project has no working directory yet: no directory.
         assert_eq!(dispatch_target(&conn, task.id).unwrap(), None);
@@ -667,20 +667,27 @@ mod tests {
         let (conn, _) = seeded_db("tasks-status-rows");
         let statuses = list_statuses(&conn).unwrap();
         let keys: Vec<&str> = statuses.iter().map(|s| s.key.as_str()).collect();
-        assert_eq!(keys, ["backlog", "todo", "in_progress", "done"]);
+        assert_eq!(
+            keys,
+            ["backlog", "explore", "propose", "apply", "verify", "archive", "done"]
+        );
         let positions: Vec<i64> = statuses.iter().map(|s| s.position).collect();
-        assert_eq!(positions, [0, 1, 2, 3]);
+        assert_eq!(positions, [0, 1, 2, 3, 4, 5, 6]);
         assert_eq!(statuses[0].label_key, "column.backlog");
-        assert_eq!(statuses[2].label_key, "column.inProgress");
-        assert_eq!(statuses[3].label_key, "column.done");
+        assert_eq!(statuses[2].label_key, "column.propose");
+        assert_eq!(statuses[6].label_key, "column.done");
     }
 
     #[test]
     fn an_extra_status_row_appears_as_a_board_column() {
         let (conn, project_id) = seeded_db("tasks-extra-status");
-        let added = add_status(&conn, "review", 4, "column.review").unwrap();
+        // The seeded set sits at the cap: free an unreferenced row first so
+        // the extra status fits.
+        conn.execute("DELETE FROM statuses WHERE key = 'archive'", [])
+            .unwrap();
+        let added = add_status(&conn, "review", 7, "column.review").unwrap();
         assert_eq!(added.key, "review");
-        assert_eq!(added.position, 4);
+        assert_eq!(added.position, 7);
         add_task(&conn, project_id, "review", "Needs eyes", "D", &[]).unwrap();
 
         let board = get_board(&conn, project_id).unwrap();
@@ -689,7 +696,10 @@ mod tests {
             .iter()
             .map(|column| column.status.as_str())
             .collect();
-        assert_eq!(keys, ["backlog", "todo", "in_progress", "done", "review"]);
+        assert_eq!(
+            keys,
+            ["backlog", "explore", "propose", "apply", "verify", "done", "review"]
+        );
         assert_eq!(column_tasks(&board, "review")[0].title, "Needs eyes");
 
         let columns = board_columns(&conn, project_id).unwrap();
@@ -701,30 +711,16 @@ mod tests {
     fn a_rejected_add_status_returns_the_database_message_without_a_row() {
         let (conn, _) = seeded_db("tasks-status-cap");
         let seeded = list_statuses(&conn).unwrap().len();
-        // Insert until the database rejects: the cap lives only in the
-        // trigger, so the test never restates the limit number.
-        let mut inserted = 0;
-        let mut rejection = None;
-        let mut rejected_key = String::new();
-        for index in 0..64 {
-            rejected_key = format!("extra-{index}");
-            match add_status(&conn, &rejected_key, index, "column.extra") {
-                Ok(_) => inserted += 1,
-                Err(error) => {
-                    rejection = Some(error);
-                    break;
-                }
-            }
-        }
-        let error = rejection.expect("the capacity trigger must reject an insert past the limit");
+        // The seeded set sits at the cap: the next insert is rejected, and
+        // the limit lives only in the trigger, so no Rust constant restates it.
+        let error = add_status(&conn, "extra", 100, "column.extra").unwrap_err();
         assert!(
             error.contains("status limit reached"),
             "unexpected error: {error}"
         );
-        assert!(inserted >= 1, "the seed plus the cap must allow an insert");
         let statuses = list_statuses(&conn).unwrap();
-        assert_eq!(statuses.len(), seeded + inserted);
-        assert!(statuses.iter().all(|status| status.key != rejected_key));
+        assert_eq!(statuses.len(), seeded);
+        assert!(statuses.iter().all(|status| status.key != "extra"));
     }
 
     #[test]
@@ -732,7 +728,7 @@ mod tests {
         let (conn, project_id) = seeded_db("tasks-board-columns");
         add_task(&conn, project_id, "done", "First", "D", &[]).unwrap();
         add_task(&conn, project_id, "done", "Second", "D", &[]).unwrap();
-        add_task(&conn, project_id, "todo", "Todo task", "D", &[]).unwrap();
+        add_task(&conn, project_id, "propose", "Propose task", "D", &[]).unwrap();
 
         let columns = board_columns(&conn, project_id).unwrap();
         let keys: Vec<&str> = columns.iter().map(|(status, _)| status.as_str()).collect();
@@ -747,7 +743,7 @@ mod tests {
                 .map(|(_, tasks)| tasks)
                 .unwrap()
         };
-        assert_eq!(column("todo")[0].title, "Todo task");
+        assert_eq!(column("propose")[0].title, "Propose task");
         let done = column("done");
         assert_eq!(done.len(), 2);
         let positions: Vec<i64> = done.iter().map(|t| t.position).collect();
