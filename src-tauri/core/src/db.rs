@@ -9,7 +9,7 @@ pub const LOG_FILE_NAME: &str = "planner.log";
 
 /// Highest schema version this build understands. Databases above it are
 /// rejected instead of being opened by an older build.
-pub const CURRENT_SCHEMA_VERSION: i64 = 8;
+pub const CURRENT_SCHEMA_VERSION: i64 = 9;
 
 #[derive(Debug)]
 pub struct DbHandle {
@@ -343,6 +343,36 @@ CREATE UNIQUE INDEX idx_task_messages_oc_message_id ON task_messages (oc_message
     WHERE oc_message_id IS NOT NULL;
 ";
 
+/// V8 → V9: the agent-ask questions. `answered_at` carries the pending
+/// lifecycle of an ask question — NULL means pending, the answer path sets
+/// it once the answer is delivered. The `kind` CHECK lives in the table
+/// definition, so the step rebuilds the table with the widened check and
+/// the new column; every row copies over untouched and the legacy
+/// `question` rows (permission rows) keep NULL, away from the derivation.
+/// Forward-only: the column is additive and NULL-safe.
+pub(crate) const SCHEMA_V8_TO_V9: &str = "
+CREATE TABLE task_messages_rebuild (
+    id TEXT PRIMARY KEY,
+    task_id TEXT NOT NULL REFERENCES tasks(id) ON DELETE CASCADE,
+    session_id TEXT NULL,
+    role TEXT NOT NULL CHECK (role IN ('user', 'agent', 'system')),
+    kind TEXT NULL CHECK (kind IN ('prompt', 'reply', 'question', 'error', 'ask_question')),
+    text TEXT NOT NULL,
+    answered_at INTEGER NULL,
+    oc_message_id TEXT NULL,
+    created_at INTEGER NOT NULL
+);
+INSERT INTO task_messages_rebuild
+    (id, task_id, session_id, role, kind, text, oc_message_id, created_at)
+SELECT id, task_id, session_id, role, kind, text, oc_message_id, created_at
+    FROM task_messages;
+DROP TABLE task_messages;
+ALTER TABLE task_messages_rebuild RENAME TO task_messages;
+CREATE INDEX idx_task_messages_task_id ON task_messages (task_id);
+CREATE UNIQUE INDEX idx_task_messages_oc_message_id ON task_messages (oc_message_id)
+    WHERE oc_message_id IS NOT NULL;
+";
+
 pub fn current_version(conn: &Connection) -> rusqlite::Result<i64> {
     conn.execute_batch("CREATE TABLE IF NOT EXISTS schema_version (version INTEGER NOT NULL);")?;
     let mut stmt = conn.prepare("SELECT version FROM schema_version")?;
@@ -418,6 +448,31 @@ pub fn migrate(conn: &Connection) -> Result<(), String> {
         // the partial unique index that makes backfill upserts idempotent.
         conn.execute_batch(SCHEMA_V7_TO_V8).map_err(|e| e.to_string())?;
         conn.execute("INSERT INTO schema_version (version) VALUES (8)", [])
+            .map_err(|e| e.to_string())?;
+    }
+    if version < 9 {
+        // The rebuild step (answered_at + the widened kind check) runs as one
+        // transaction with enforcement off around it: a failure part-way
+        // leaves the database at version 8, never half-rebuilt.
+        conn.pragma_update(None, "foreign_keys", "OFF")
+            .map_err(|e| e.to_string())?;
+        let tx = conn.unchecked_transaction().map_err(|e| e.to_string())?;
+        let result = (|| -> Result<(), String> {
+            tx.execute_batch(SCHEMA_V8_TO_V9).map_err(|e| e.to_string())?;
+            tx.execute("INSERT INTO schema_version (version) VALUES (9)", [])
+                .map_err(|e| e.to_string())?;
+            Ok(())
+        })();
+        match result {
+            Ok(()) => tx.commit().map_err(|e| e.to_string())?,
+            Err(error) => {
+                let _ = tx.rollback();
+                conn.pragma_update(None, "foreign_keys", "ON")
+                    .map_err(|e| e.to_string())?;
+                return Err(error);
+            }
+        }
+        conn.pragma_update(None, "foreign_keys", "ON")
             .map_err(|e| e.to_string())?;
     }
     Ok(())

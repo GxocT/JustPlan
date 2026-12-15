@@ -110,13 +110,18 @@ export interface AgentPermissionDto {
 // One mapped task's current agent state, resolved from the service. The
 // execution state is derived, never stored: `outcome` is the session's
 // terminal result once it reached one (`succeeded`, `failed` or
-// `interrupted`), `permissions` the requests the session is waiting on, and
-// `error` why the state could not be resolved.
+// `interrupted`), `permissions` the requests the session is waiting on,
+// `pendingQuestion` the task's unanswered agent question and `error` why
+// the state could not be resolved.
 export interface AgentStatusDto {
   taskId: number;
   sessionId: string;
   outcome: string | null;
   permissions: AgentPermissionDto[];
+  // The task carries a pending `ask_question` in its thread: the
+  // waiting-for-answer state, derived from the database alongside the
+  // session state.
+  pendingQuestion: boolean;
   error: string | null;
 }
 
@@ -148,13 +153,15 @@ export type AgentEventPayload =
 // One row of a task's agent-chat thread, as the server stores and the Agents
 // tab renders it: the role and the optional kind, the text and the creation
 // time. `sessionId` names the session a message came from; local-only rows
-// carry none.
+// carry none. An `ask_question` carries its pending lifecycle in
+// `answeredAt`: null while the question waits for the user's answer.
 export interface TaskMessageDto {
   id: string;
   taskId: number;
   sessionId: string | null;
   role: "user" | "agent" | "system";
-  kind: "prompt" | "reply" | "question" | "error" | null;
+  kind: "prompt" | "reply" | "question" | "error" | "ask_question" | null;
   text: string;
+  answeredAt: number | null;
   createdAt: number;
 }

@@ -10,7 +10,7 @@ mod tests {
         crate::db::migrate(&conn).unwrap();
 
         let version = current_version(&conn).unwrap();
-        assert_eq!(version, 8);
+        assert_eq!(version, 9);
 
         let names: Vec<String> = conn
             .prepare("SELECT name FROM sqlite_master WHERE type='table' ORDER BY name")
@@ -60,7 +60,7 @@ mod tests {
 
         migrate(&conn).unwrap();
 
-        assert_eq!(current_version(&conn).unwrap(), 8);
+        assert_eq!(current_version(&conn).unwrap(), 9);
         let columns: Vec<String> = conn
             .prepare("SELECT name FROM pragma_table_info('projects') ORDER BY cid")
             .unwrap()
@@ -77,7 +77,7 @@ mod tests {
         let conn = Connection::open(dir.join("planner.db")).unwrap();
         migrate(&conn).unwrap();
         migrate(&conn).unwrap();
-        assert_eq!(current_version(&conn).unwrap(), 8);
+        assert_eq!(current_version(&conn).unwrap(), 9);
     }
 
     /// A database at version 5 with a seeded board, exactly what the previous
@@ -138,7 +138,7 @@ mod tests {
 
         migrate(&conn).unwrap();
 
-        assert_eq!(current_version(&conn).unwrap(), 8);
+        assert_eq!(current_version(&conn).unwrap(), 9);
         // The board survived untouched: same rows, same order, same counts.
         assert_eq!(task_titles(&conn), before);
         assert_eq!(count(&conn, "projects"), 1);
@@ -179,10 +179,76 @@ mod tests {
 
         migrate(&conn).unwrap();
 
-        assert_eq!(current_version(&conn).unwrap(), 8);
+        assert_eq!(current_version(&conn).unwrap(), 9);
         // The board survived the additive step untouched.
         assert_eq!(task_titles(&conn), before);
         assert_eq!(count(&conn, "task_messages"), 0);
+        let indexes: i64 = conn
+            .query_row(
+                "SELECT COUNT(*) FROM sqlite_master WHERE type = 'index'
+                 AND name IN ('idx_task_messages_task_id', 'idx_task_messages_oc_message_id')",
+                [],
+                |row| row.get(0),
+            )
+            .unwrap();
+        assert_eq!(indexes, 2);
+    }
+
+    /// A database at version 8 with thread rows: the v7 board plus the
+    /// thread table and the legacy rows, exactly what the previous build
+    /// left behind.
+    fn write_v8_database_with_thread_rows(conn: &Connection) {
+        write_v7_database_with_board(conn);
+        conn.execute_batch(crate::db::SCHEMA_V7_TO_V8).unwrap();
+        conn.execute("INSERT INTO schema_version (version) VALUES (8)", [])
+            .unwrap();
+        conn.execute(
+            "INSERT INTO task_messages (id, task_id, session_id, role, kind, text, oc_message_id, created_at)
+             VALUES ('m1', '10', 'ses_a', 'system', 'question', 'allow?', NULL, 1),
+                    ('m2', '10', 'ses_a', 'user', 'prompt', 'go', 'msg_1', 2)",
+            [],
+        )
+        .unwrap();
+    }
+
+    #[test]
+    fn a_version_eight_database_gains_the_answered_column_in_place() {
+        let dir = temp_dir("migrations-v8-to-v9");
+        let conn = Connection::open(dir.join("planner.db")).unwrap();
+        write_v8_database_with_thread_rows(&conn);
+        let before = task_titles(&conn);
+
+        migrate(&conn).unwrap();
+
+        assert_eq!(current_version(&conn).unwrap(), 9);
+        // The board survived the rebuild untouched.
+        assert_eq!(task_titles(&conn), before);
+        // The thread rows survived with their identity and kinds; the
+        // legacy rows keep answered_at NULL, away from the pending
+        // derivation.
+        let rows: Vec<(String, Option<String>, Option<i64>)> = conn
+            .prepare("SELECT id, kind, answered_at FROM task_messages ORDER BY id")
+            .unwrap()
+            .query_map([], |row| Ok((row.get(0)?, row.get(1)?, row.get(2)?)))
+            .unwrap()
+            .collect::<Result<Vec<_>, _>>()
+            .unwrap();
+        assert_eq!(
+            rows,
+            vec![
+                ("m1".to_string(), Some("question".to_string()), None),
+                ("m2".to_string(), Some("prompt".to_string()), None),
+            ]
+        );
+        // The widened check accepts the ask kind with a pending NULL.
+        conn.execute(
+            "INSERT INTO task_messages
+                (id, task_id, session_id, role, kind, text, answered_at, oc_message_id, created_at)
+             VALUES ('m3', '10', NULL, 'agent', 'ask_question', 'Which one?', NULL, NULL, 3)",
+            [],
+        )
+        .unwrap();
+        // The indexes came back with the rebuild.
         let indexes: i64 = conn
             .query_row(
                 "SELECT COUNT(*) FROM sqlite_master WHERE type = 'index'

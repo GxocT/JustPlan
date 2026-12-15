@@ -122,8 +122,11 @@ interface AgentMessageRow {
   taskId: number;
   sessionId: string | null;
   role: "user" | "agent" | "system";
-  kind: "prompt" | "reply" | "question" | "error" | null;
+  kind: "prompt" | "reply" | "question" | "error" | "ask_question" | null;
   text: string;
+  // The ask lifecycle: NULL while the question waits for the user's answer,
+  // the marking time once delivered; null for every other kind.
+  answeredAt: number | null;
   createdAt: number;
 }
 
@@ -303,6 +306,10 @@ declare global {
         // The agent's MCP write-back: a scripted move through the mirrored
         // status rows, with the same invalidation a real mutation triggers.
         moveTaskAsAgent(taskId: number, status: string): TaskDto;
+        // The agent's ask write-back: the `agent_ask` MCP call's pending
+        // question row plus the change notification, so the card flips to
+        // waiting-for-answer and the thread carries the question.
+        ask(taskId: number, question: string): TaskMessageDto;
         // A snapshot of the fake service for assertions.
         state(): AgentServiceState;
       };
@@ -328,6 +335,7 @@ window.__tpMock = {
     finishRun,
     dropSession,
     moveTaskAsAgent,
+    ask,
     state: agentStateSnapshot,
   },
 };
@@ -1092,6 +1100,7 @@ export async function agentDispatch(taskId: number, promptText: string): Promise
       role: "user",
       kind: "prompt",
       text: promptText,
+      answeredAt: null,
       createdAt: Date.now(),
     });
     session.running = true;
@@ -1135,8 +1144,16 @@ export function agentStatuses(): AgentStatusDto[] {
 }
 
 // Port of agent_dispatch::statusForTask: the session outcome plus its
-// pending approvals. A session gone from the service surfaces as the row's
-// error, mirroring the backend's HTTP 404 describe.
+// pending approvals, and the task's pending ask question — database state
+// that rides along with the session-derived row. A session gone from the
+// service surfaces as the row's error, mirroring the backend's HTTP 404
+// describe.
+function pendingAskFor(taskId: number): boolean {
+  return state.agent.messages.some(
+    (m) => m.taskId === taskId && m.kind === "ask_question" && m.answeredAt === null,
+  );
+}
+
 function statusForTask(taskId: number): AgentStatusDto {
   const run = state.agent.runs.find((r) => r.taskId === taskId);
   const session = run
@@ -1148,6 +1165,7 @@ function statusForTask(taskId: number): AgentStatusDto {
       sessionId: run?.sessionId ?? "",
       outcome: null,
       permissions: [],
+      pendingQuestion: pendingAskFor(taskId),
       error: "OpenCode answered with HTTP 404",
     };
   }
@@ -1159,6 +1177,7 @@ function statusForTask(taskId: number): AgentStatusDto {
       ...p,
       resources: [...p.resources],
     })),
+    pendingQuestion: pendingAskFor(taskId),
     error: null,
   };
 }
@@ -1274,8 +1293,28 @@ export async function agentSendFollowUp(taskId: number, text: string): Promise<v
     role: "user",
     kind: "prompt",
     text,
+    answeredAt: null,
     createdAt: Date.now(),
   });
+  persist();
+}
+
+// Port of agent_dispatch::answer_question: resolve the question, send the
+// text through the follow-up route (send first, persist second) and mark
+// the question answered only once the delivery succeeded — an undeliverable
+// answer leaves it pending with its error, and a question that is not
+// pending anymore is refused before anything is sent.
+export async function agentAnswerQuestion(questionId: string, text: string): Promise<void> {
+  requireIntegrationEnabled();
+  await new Promise((resolve) => setTimeout(resolve, 40));
+  requireService();
+  const question = state.agent.messages.find((m) => m.id === questionId);
+  if (!question) throw new Error("this question no longer exists");
+  if (question.kind !== "ask_question" || question.answeredAt !== null) {
+    throw new Error("this question is not awaiting an answer");
+  }
+  await agentSendFollowUp(question.taskId, text);
+  question.answeredAt = Date.now();
   persist();
 }
 
@@ -1330,6 +1369,7 @@ function replyTo(taskId: number, text: string): void {
     role: "agent",
     kind: "reply",
     text,
+    answeredAt: null,
     createdAt: Date.now(),
   });
   persist();
@@ -1371,6 +1411,30 @@ function moveTaskAsAgent(taskId: number, status: string): TaskDto {
   const moved = moveTask(taskId, status, Number.MAX_SAFE_INTEGER);
   emitMcpChanged({ kind: "task-move", projectId: task.projectId });
   return moved;
+}
+
+// The agent's ask write-back: the `agent_ask` MCP call's thread row — a
+// pending ask question under a fresh id, session-less like the real row —
+// plus the change notification the revision advance triggers, so the card
+// flips to waiting-for-answer and the thread picks the question up through
+// the same invalidation. Unknown tasks fail like the real pre-check.
+function ask(taskId: number, question: string): TaskMessageDto {
+  const task = state.tasks.find((t) => t.id === taskId);
+  if (!task) throw new Error(`task ${taskId} not found`);
+  const message: AgentMessageRow = {
+    id: `msg_${String(state.agent.nextMessageId++).padStart(16, "0")}`,
+    taskId,
+    sessionId: null,
+    role: "agent",
+    kind: "ask_question",
+    text: question,
+    answeredAt: null,
+    createdAt: Date.now(),
+  };
+  appendThreadMessage(message);
+  persist();
+  emitMcpChanged({ kind: "project", projectId: task.projectId });
+  return { ...message };
 }
 
 function agentStateSnapshot(): AgentServiceState {

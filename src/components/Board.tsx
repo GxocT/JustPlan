@@ -65,6 +65,7 @@ function agentBusy(status: AgentStatusDto | undefined): boolean {
 type AgentViewState =
   | "running"
   | "waiting"
+  | "waiting_answer"
   | "succeeded"
   | "failed"
   | "interrupted"
@@ -78,6 +79,11 @@ function agentView(
   if (error) return { state: "error", label: error };
   if (!status) {
     return { state: "not_dispatched", label: t("agent.status.notDispatched") };
+  }
+  // The pending ask question precedes the session-derived states: the agent
+  // ended its turn to wait, and the answer is the user's next move.
+  if (status.pendingQuestion) {
+    return { state: "waiting_answer", label: t("agent.status.waitingAnswer") };
   }
   if (status.error !== null) return { state: "error", label: status.error };
   if (status.permissions.length > 0) {
@@ -102,6 +108,7 @@ function agentView(
 const AGENT_DOT_CLASSES: Record<AgentViewState, string> = {
   running: "bg-accent",
   waiting: "bg-warning",
+  waiting_answer: "bg-warning",
   succeeded: "bg-success",
   failed: "bg-danger",
   interrupted: "bg-muted",

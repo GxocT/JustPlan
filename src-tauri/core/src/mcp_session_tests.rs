@@ -158,13 +158,14 @@ fn a_full_agent_session_runs_over_http_against_a_temporary_database() {
     );
     assert!(instructions.contains("JustPlan"));
 
-    // tools/list reports the ten-tool catalog in its stable order.
+    // tools/list reports the eleven-tool catalog in its stable order.
     let (status, body) = mcp_round_trip(addr, "tools/list", None, None);
     assert!(status.starts_with("HTTP/1.1 200"), "{status}");
     let tools = body["result"]["tools"].as_array().unwrap();
-    assert_eq!(tools.len(), 10);
+    assert_eq!(tools.len(), 11);
     assert_eq!(tools[0]["name"], json!("project_list"));
     assert_eq!(tools[9]["name"], json!("task_delete"));
+    assert_eq!(tools[10]["name"], json!("agent_ask"));
     for tool in tools {
         let name = tool["name"].as_str().unwrap();
         assert!(

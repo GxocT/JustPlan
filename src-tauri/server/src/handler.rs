@@ -172,13 +172,14 @@ mod tests {
                 .is_some_and(|text| text.contains("JustPlan"))
         );
 
-        // tools/list reports the ten-tool catalog in its stable order.
+        // tools/list reports the eleven-tool catalog in its stable order.
         let (status, body) = mcp_round_trip(handle.addr(), "tools/list", None);
         assert!(status.starts_with("HTTP/1.1 200"), "{status}");
         let tools = body["result"]["tools"].as_array().unwrap();
-        assert_eq!(tools.len(), 10);
+        assert_eq!(tools.len(), 11);
         assert_eq!(tools[0]["name"], json!("project_list"));
         assert_eq!(tools[9]["name"], json!("task_delete"));
+        assert_eq!(tools[10]["name"], json!("agent_ask"));
 
         // A mutation commits through the server database and advances the
         // revision; the read that follows leaves it alone.
@@ -223,6 +224,39 @@ mod tests {
             "a read must not advance the revision"
         );
 
+        // The ask tool records a question in the task's thread over the
+        // wire: the result carries the question id and the revision moves
+        // with the row, the change notification the client polls.
+        let (status, body) = mcp_round_trip(
+            handle.addr(),
+            "tools/call",
+            Some(("agent_ask", json!({ "task_id": task_id, "question": "Which roses?" }))),
+        );
+        assert!(status.starts_with("HTTP/1.1 200"), "{status}");
+        assert_eq!(body["result"]["isError"], json!(false));
+        let question_id = body["result"]["structuredContent"]["question_id"]
+            .as_str()
+            .unwrap_or_else(|| panic!("agent_ask returned {body}"));
+        assert!(!question_id.is_empty());
+        let thread = db
+            .with(|conn| justplan_core::task_messages::list(conn, task_id))
+            .unwrap();
+        assert_eq!(thread.len(), 1);
+        assert_eq!(thread[0].id, question_id);
+        assert_eq!(thread[0].kind.as_deref(), Some("ask_question"));
+        assert_eq!(thread[0].answered_at, None);
+        assert_eq!(db.with(revision::current).unwrap(), before + 3);
+
+        // An unknown task fails visibly and records nothing.
+        let (status, body) = mcp_round_trip(
+            handle.addr(),
+            "tools/call",
+            Some(("agent_ask", json!({ "task_id": 999, "question": "x" }))),
+        );
+        assert!(status.starts_with("HTTP/1.1 200"), "{status}");
+        assert_eq!(body["result"]["isError"], json!(true));
+        assert_eq!(db.with(revision::current).unwrap(), before + 3);
+
         // A rejected mutation rolls back without touching the revision.
         let (status, body) = mcp_round_trip(
             handle.addr(),
@@ -231,7 +265,7 @@ mod tests {
         );
         assert!(status.starts_with("HTTP/1.1 200"), "{status}");
         assert_eq!(body["result"]["isError"], json!(true));
-        assert_eq!(db.with(revision::current).unwrap(), before + 2);
+        assert_eq!(db.with(revision::current).unwrap(), before + 3);
 
         // Deletes run server-side: the cascade and the revision still hold.
         let (status, _) = mcp_round_trip(
@@ -246,7 +280,7 @@ mod tests {
             Some(("project_delete", json!({ "id": project_id }))),
         );
         assert!(status.starts_with("HTTP/1.1 200"), "{status}");
-        assert_eq!(db.with(revision::current).unwrap(), before + 4);
+        assert_eq!(db.with(revision::current).unwrap(), before + 5);
 
         handle.stop();
     }

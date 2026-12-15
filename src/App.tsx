@@ -398,6 +398,9 @@ export default function App() {
               sessionId,
               outcome,
               permissions: existing?.permissions ?? [],
+              // The pending ask is database state: the frame keeps the last
+              // resolved value, the next resync refreshes it.
+              pendingQuestion: existing?.pendingQuestion ?? false,
               error: null,
             },
           };
@@ -493,6 +496,8 @@ export default function App() {
 
   // An agent mutated data: the event only invalidates, everything is re-read
   // from the backend. A deleted active project falls back like deleteProject.
+  // The agent statuses re-resolve with them: an `agent_ask` mutation lands
+  // here, and the card's waiting-for-answer state rides the same resync.
   const handleMcpChanged = useCallback(() => {
     void (async () => {
       const list = await api.listProjects();
@@ -506,8 +511,9 @@ export default function App() {
         );
       }
       setDataEpoch((epoch) => epoch + 1);
+      refreshAgentStatuses();
     })();
-  }, [activeProjectId]);
+  }, [activeProjectId, refreshAgentStatuses]);
 
   useEffect(() => onMcpChanged(handleMcpChanged), [handleMcpChanged]);
 
