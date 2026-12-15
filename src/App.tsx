@@ -847,6 +847,8 @@ export default function App() {
           onClose={() => setDetail(null)}
           onDelete={deleteDetailTask}
           onDataChanged={onDataChanged}
+          agentStatus={agentStatuses[detail.task.id]}
+          onPermissionsChanged={refreshAgentStatuses}
         />
       ))}
       {/* Off omits the approval control: no session is tracked, so no request

@@ -9,7 +9,7 @@ pub const LOG_FILE_NAME: &str = "planner.log";
 
 /// Highest schema version this build understands. Databases above it are
 /// rejected instead of being opened by an older build.
-pub const CURRENT_SCHEMA_VERSION: i64 = 7;
+pub const CURRENT_SCHEMA_VERSION: i64 = 8;
 
 #[derive(Debug)]
 pub struct DbHandle {
@@ -318,6 +318,31 @@ BEGIN
 END;
 ";
 
+/// V7 → V8: the task chat thread. `task_messages` stores a task's agent
+/// thread — user prompts, agent replies and system messages such as
+/// permission questions — backfilled from the OpenCode session history.
+/// `oc_message_id` is the idempotency key: the partial unique index makes a
+/// repeated backfill a no-op for an already-stored server message, while
+/// local-only rows keep it NULL. `session_id` names the session a
+/// server message came from and stays NULL for local-only rows; messages
+/// keep their old session id when a session is replaced. Deleting a task
+/// cascades its thread away, like the `agent_runs` mapping.
+pub(crate) const SCHEMA_V7_TO_V8: &str = "
+CREATE TABLE task_messages (
+    id TEXT PRIMARY KEY,
+    task_id TEXT NOT NULL REFERENCES tasks(id) ON DELETE CASCADE,
+    session_id TEXT NULL,
+    role TEXT NOT NULL CHECK (role IN ('user', 'agent', 'system')),
+    kind TEXT NULL CHECK (kind IN ('prompt', 'reply', 'question', 'error')),
+    text TEXT NOT NULL,
+    oc_message_id TEXT NULL,
+    created_at INTEGER NOT NULL
+);
+CREATE INDEX idx_task_messages_task_id ON task_messages (task_id);
+CREATE UNIQUE INDEX idx_task_messages_oc_message_id ON task_messages (oc_message_id)
+    WHERE oc_message_id IS NOT NULL;
+";
+
 pub fn current_version(conn: &Connection) -> rusqlite::Result<i64> {
     conn.execute_batch("CREATE TABLE IF NOT EXISTS schema_version (version INTEGER NOT NULL);")?;
     let mut stmt = conn.prepare("SELECT version FROM schema_version")?;
@@ -387,6 +412,13 @@ pub fn migrate(conn: &Connection) -> Result<(), String> {
         conn.pragma_update(None, "foreign_keys", "ON")
             .map_err(|e| e.to_string())?;
         result?;
+    }
+    if version < 8 {
+        // Additive step: the task chat thread table with its task index and
+        // the partial unique index that makes backfill upserts idempotent.
+        conn.execute_batch(SCHEMA_V7_TO_V8).map_err(|e| e.to_string())?;
+        conn.execute("INSERT INTO schema_version (version) VALUES (8)", [])
+            .map_err(|e| e.to_string())?;
     }
     Ok(())
 }

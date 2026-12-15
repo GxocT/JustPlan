@@ -25,6 +25,7 @@ import type {
   ServerStatusDto,
   StatusDto,
   TaskDto,
+  TaskMessageDto,
 } from "./types";
 import { chipLabel, graphemeCount } from "./utils";
 
@@ -113,6 +114,19 @@ interface AgentPromptEcho {
   messageId: string;
 }
 
+// The task_messages mirror: one row of a task's chat thread. The shape
+// matches TaskMessageDto — the mock stores what the server would store, so
+// the listing command is the same read.
+interface AgentMessageRow {
+  id: string;
+  taskId: number;
+  sessionId: string | null;
+  role: "user" | "agent" | "system";
+  kind: "prompt" | "reply" | "question" | "error" | null;
+  text: string;
+  createdAt: number;
+}
+
 interface AgentServiceState {
   // The registration file's presence: false mirrors "OpenCode is not
   // running", which the backend reports instead of a service failure.
@@ -124,6 +138,9 @@ interface AgentServiceState {
   sessions: AgentSessionRow[];
   runs: AgentRunRow[];
   prompts: AgentPromptEcho[];
+  // The chat thread rows: dispatch prompts, follow-ups and scripted agent
+  // replies, in insertion order (the listing sorts by time and id).
+  messages: AgentMessageRow[];
   nextSessionId: number;
   nextRequestId: number;
   nextMessageId: number;
@@ -136,6 +153,7 @@ function seedAgentService(): AgentServiceState {
     sessions: [],
     runs: [],
     prompts: [],
+    messages: [],
     nextSessionId: 1,
     nextRequestId: 1,
     nextMessageId: 1,
@@ -199,6 +217,11 @@ function hydrate(): MockState {
       if (parsed.agent.serviceFailure === undefined) {
         parsed.agent.serviceFailure = null;
       }
+      // Harness state written before the thread rows existed: start them
+      // empty, like a task that was never dispatched.
+      if (!Array.isArray(parsed.agent.messages)) {
+        parsed.agent.messages = [];
+      }
       return parsed;
     } catch {
       // A corrupt entry is treated like no stored state.
@@ -227,6 +250,7 @@ function reset(): void {
   serviceActionLog = [];
   openedUrlLog = [];
   failNextUpdateFlag = false;
+  failNextSendFlag = false;
 }
 
 declare global {
@@ -264,6 +288,13 @@ declare global {
           taskId: number,
           request: { action: string; resources: string[]; message?: string | null },
         ): AgentPermissionReq;
+        // Scripts an agent reply: the text lands in the task's thread as an
+        // agent message, like a finished assistant turn, and the event the
+        // real service emits for a new message part follows it.
+        replyTo(taskId: number, text: string): void;
+        // Scripts the next follow-up send as undeliverable: it fails with the
+        // service's refusal and the thread stays unchanged.
+        failNextSend(): void;
         // Ends the run with the scripted terminal outcome.
         finishRun(taskId: number, outcome: "succeeded" | "failed"): void;
         // Removes the session from the service; the mapping stays, so the
@@ -292,6 +323,8 @@ window.__tpMock = {
     setServiceRunning,
     setServiceFailure,
     raisePermission,
+    replyTo,
+    failNextSend,
     finishRun,
     dropSession,
     moveTaskAsAgent,
@@ -1050,6 +1083,17 @@ export async function agentDispatch(taskId: number, promptText: string): Promise
     if (!state.agent.prompts.some((p) => p.messageId === messageId)) {
       state.agent.prompts.push({ sessionId: session.id, text: promptText, messageId });
     }
+    // The dispatch prompt is message zero of the thread (3.4): stored under
+    // the same id the service stored it under.
+    appendThreadMessage({
+      id: messageId,
+      taskId,
+      sessionId: session.id,
+      role: "user",
+      kind: "prompt",
+      text: promptText,
+      createdAt: Date.now(),
+    });
     session.running = true;
     session.outcome = null;
     persist();
@@ -1159,6 +1203,82 @@ export function agentReplyPermission(
   return "stale";
 }
 
+// ---- the task chat thread ----
+
+// The thread's write side: one row in, stored as the server would store it.
+// Idempotent by message id, like the server's append — a repeat stores
+// nothing new.
+function appendThreadMessage(row: AgentMessageRow): void {
+  if (state.agent.messages.some((m) => m.id === row.id)) return;
+  state.agent.messages.push(row);
+}
+
+// Port of the `task_message_list` command: the task's thread in order —
+// creation time first, the row id breaking ties within a millisecond.
+export function taskMessageList(taskId: number): TaskMessageDto[] {
+  return state.agent.messages
+    .filter((m) => m.taskId === taskId)
+    .toSorted((a, b) => a.createdAt - b.createdAt || a.id.localeCompare(b.id))
+    .map((m) => ({ ...m }));
+}
+
+// The scripted undeliverable send: when set, the next follow-up fails with
+// the service's refusal and the thread stays unchanged. Cleared by reset().
+let failNextSendFlag = false;
+
+// Port of agent_dispatch::send_follow_up: send first, persist second — an
+// undeliverable send enters nothing. The mapped session gone from the
+// service (the backend's 404) recreates an unseeded session in the project's
+// working directory and moves the mapping; the thread keeps its old rows
+// under their old session ids.
+export async function agentSendFollowUp(taskId: number, text: string): Promise<void> {
+  requireIntegrationEnabled();
+  await new Promise((resolve) => setTimeout(resolve, 40));
+  requireService();
+  if (failNextSendFlag) {
+    failNextSendFlag = false;
+    throw new Error("OpenCode answered with HTTP 500");
+  }
+  const run = state.agent.runs.find((r) => r.taskId === taskId);
+  if (!run) throw new Error("this task has no OpenCode session");
+  let session = state.agent.sessions.find((s) => s.id === run.sessionId);
+  if (!session) {
+    // The session is gone: a fresh session in the current working directory
+    // carries the follow-up, unseeded — no history, no seeding.
+    const task = state.tasks.find((t) => t.id === taskId);
+    if (!task) throw new Error(`task ${taskId} not found`);
+    const project = state.projects.find((p) => p.id === task.projectId);
+    const workdir = project?.workdir?.trim() ?? "";
+    if (workdir === "") {
+      throw new Error(
+        "the project has no working directory: set one before dispatching",
+      );
+    }
+    session = {
+      id: `ses_${state.agent.nextSessionId++}`,
+      directory: workdir,
+      outcome: null,
+      running: false,
+      permissions: [],
+    };
+    state.agent.sessions.push(session);
+    run.sessionId = session.id;
+    run.directory = workdir;
+  }
+  const messageId = `msg_${String(state.agent.nextMessageId++).padStart(16, "0")}`;
+  state.agent.prompts.push({ sessionId: session.id, text, messageId });
+  appendThreadMessage({
+    id: messageId,
+    taskId,
+    sessionId: session.id,
+    role: "user",
+    kind: "prompt",
+    text,
+    createdAt: Date.now(),
+  });
+  persist();
+}
+
 // ---- the scripted transitions (window.__tpMock.agent) ----
 
 function setServiceRunning(running: boolean): void {
@@ -1198,6 +1318,30 @@ function raisePermission(
   emitSessionEvent(taskId, session.id, "permission.asked", { id: permission.id });
   pushStatus(taskId);
   return { ...permission };
+}
+
+function replyTo(taskId: number, text: string): void {
+  const session = mappedSession(taskId);
+  const messageId = `msg_${String(state.agent.nextMessageId++).padStart(16, "0")}`;
+  appendThreadMessage({
+    id: messageId,
+    taskId,
+    sessionId: session.id,
+    role: "agent",
+    kind: "reply",
+    text,
+    createdAt: Date.now(),
+  });
+  persist();
+  // The event the real service emits when an assistant message part lands:
+  // the thread view refetches on it, like on any frame of a mapped session.
+  emitSessionEvent(taskId, session.id, "message.part.updated", {
+    messageID: messageId,
+  });
+}
+
+function failNextSend(): void {
+  failNextSendFlag = true;
 }
 
 function finishRun(taskId: number, outcome: "succeeded" | "failed"): void {

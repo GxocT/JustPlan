@@ -23,6 +23,7 @@ use justplan_core::{db, projects};
 use justplan_protocol::{
     AgentConnectionDto, AgentIntegrationDto, AgentStatusDto, AttachmentDto, BoardDto,
     DatabaseInfoDto, McpStatusDto, ProjectDto, ServerStatusDto, StatusDto, TaskDto,
+    TaskMessageDto,
 };
 use crate::opencode::events::EventHandle;
 use crate::server_client::{ConnectionState, Mode, ServerClient};
@@ -192,6 +193,18 @@ impl AppState {
             "task_attachment_delete",
             json!({ "task_id": task_id, "attachment_id": attachment_id }),
             ()
+        )
+    }
+
+    /// The task's agent-chat thread in order: role, kind, text and time per
+    /// message. The frontend refreshes it on agent events; chat rows never
+    /// move the planner revision (server API), so this is a plain read.
+    fn task_message_list(&self, task_id: i64) -> Result<Vec<TaskMessageDto>, String> {
+        api_call!(
+            self.server,
+            "task_message_list",
+            json!({ "task_id": task_id }),
+            Vec<TaskMessageDto>
         )
     }
 
@@ -383,6 +396,13 @@ fn task_attachment_delete(
     attachment_id: i64,
 ) -> Result<(), String> {
     state.task_attachment_delete(task_id, attachment_id)
+}
+
+/// The task's agent-chat thread: role, kind, text and time per message, in
+/// order. Empty for a task that was never dispatched.
+#[tauri::command]
+fn task_message_list(state: State<AppState>, task_id: i64) -> Result<Vec<TaskMessageDto>, String> {
+    state.task_message_list(task_id)
 }
 
 #[tauri::command]
@@ -603,6 +623,26 @@ fn agent_dispatch(
     )
 }
 
+/// Sends a follow-up into the task's latest session and persists it in the
+/// thread: send first, persist second, with a fresh idempotency id — an
+/// undeliverable send enters nothing. A 404 (the session is gone) creates a
+/// fresh unseeded session in the project's working directory and sends there
+/// (spec). Same integration gate as the dispatch (design D3).
+#[tauri::command]
+fn agent_send_follow_up(
+    state: State<AppState>,
+    task_id: i64,
+    text: String,
+) -> Result<(), String> {
+    agent_dispatch::gated_call(
+        &state.server,
+        || crate::opencode::service::registration_path().map_err(|error| error.to_string()),
+        |registration| {
+            agent_dispatch::send_follow_up(&state.server, registration, task_id, &text)
+        },
+    )
+}
+
 /// Interrupts the running session of a task; the task stays in its column.
 /// Refused while the integration is off or the provider is unimplemented
 /// (design D3).
@@ -744,6 +784,7 @@ pub fn run() {
             task_attachment_get,
             task_attachment_add,
             task_attachment_delete,
+            task_message_list,
             update_task,
             delete_task,
             get_board,
@@ -759,6 +800,7 @@ pub fn run() {
             uninstall_service,
             update_server,
             agent_dispatch,
+            agent_send_follow_up,
             agent_interrupt,
             agent_reply_permission,
             agent_statuses,
@@ -1239,35 +1281,35 @@ mod tests {
         assert_eq!(again, last);
     }
 
-    // ---- agent integration wiring (tasks 1.2, 3.1) ----
+    // ---- command wiring (tasks 1.2, 3.1; widened after task-agent-chat) ----
 
     #[test]
-    fn every_agent_command_is_registered_in_the_invoke_handler() {
+    fn every_command_is_registered_in_the_invoke_handler() {
         // The handler list is the only wiring that makes a command reachable
         // from the frontend: a defined-but-unregistered command is invisible
         // to the app (a runtime "unknown command"). The check stays
         // structural on purpose — the compiler cannot check registration —
         // but both sets derive from the source, so no hardcoded list can
-        // drift (design D4).
+        // drift (design D4). It covers every command, not just the agent
+        // ones: an unregistered `task_message_list` once shipped an Agent
+        // tab whose thread fetch rejected silently.
         let source = include_str!("lib.rs");
         let lines: Vec<&str> = source.lines().collect();
-        // Every `#[tauri::command]` function named `agent_*`: the attribute
-        // line is immediately followed by the signature in this file.
+        // Every `#[tauri::command]` function: the attribute line is
+        // immediately followed by the signature in this file.
         let defined: Vec<String> = lines
             .iter()
             .enumerate()
             .filter(|(_, line)| line.trim() == "#[tauri::command]")
-            .filter_map(|(index, _)| lines.get(index + 1)?.trim_start().strip_prefix("fn agent_"))
+            .filter_map(|(index, _)| lines.get(index + 1)?.trim_start().strip_prefix("fn "))
             .map(|rest| {
-                let name: String = rest
-                    .chars()
+                rest.chars()
                     .take_while(|c| c.is_ascii_alphanumeric() || *c == '_')
-                    .collect();
-                format!("agent_{name}")
+                    .collect()
             })
             .collect();
-        assert!(!defined.is_empty(), "no agent commands found in the source");
-        // Every `agent_*` entry of the handler list.
+        assert!(!defined.is_empty(), "no commands found in the source");
+        // Every entry of the handler list.
         let start = source
             .find("tauri::generate_handler![")
             .expect("the invoke handler");
@@ -1277,9 +1319,10 @@ mod tests {
             .expect("the handler list");
         let registered: Vec<String> = source[start..end]
             .lines()
+            .skip(1)
             .map(str::trim)
             .map(|line| line.trim_end_matches(','))
-            .filter(|entry| entry.starts_with("agent_"))
+            .filter(|entry| !entry.is_empty())
             .map(str::to_string)
             .collect();
         for name in &defined {
@@ -1299,7 +1342,7 @@ mod tests {
     #[test]
     fn every_agent_command_routes_through_its_gate_seam() {
         // `State` cannot be built outside the Tauri runtime, so the wiring
-        // stays structural: each of the four service commands routes through
+        // stays structural: each of the five service commands routes through
         // the shared `gated_call` seam and the connection test through the
         // provider seam. The seams' behavior is covered by the agent_dispatch
         // tests; this check is a one-line containment per command, not body
@@ -1322,6 +1365,7 @@ mod tests {
         };
         for command in [
             "fn agent_dispatch(",
+            "fn agent_send_follow_up(",
             "fn agent_interrupt(",
             "fn agent_reply_permission(",
             "fn agent_statuses(",

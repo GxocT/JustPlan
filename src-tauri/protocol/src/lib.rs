@@ -195,6 +195,39 @@ pub struct AgentMappingDto {
     pub directory: String,
 }
 
+/// One row of the task chat thread (`task_messages`) as the client API
+/// exchanges it: the role, the optional kind, the text and the creation
+/// time. `session_id` names the session a server message came from and is
+/// `None` for local-only rows; `oc_message_id` never travels — the thread
+/// only needs it to store.
+#[derive(Serialize, Deserialize, Clone, Debug, PartialEq)]
+#[serde(rename_all = "camelCase")]
+pub struct TaskMessageDto {
+    pub id: String,
+    pub task_id: i64,
+    pub session_id: Option<String>,
+    /// `user`, `agent` or `system`.
+    pub role: String,
+    /// `prompt`, `reply`, `question` or `error`; `None` while unset.
+    pub kind: Option<String>,
+    pub text: String,
+    /// The creation time in milliseconds since the epoch.
+    pub created_at: i64,
+}
+
+/// One session-history message as the backfill carries it: the OpenCode
+/// message id — the upsert key — the role, the text (tool parts already
+/// filtered out client-side) and the service's creation time.
+#[derive(Serialize, Deserialize, Clone, Debug, PartialEq)]
+#[serde(rename_all = "camelCase")]
+pub struct TaskMessageHistoryDto {
+    pub id: String,
+    /// `user` or `agent` — the bookkeeping history types never travel.
+    pub role: String,
+    pub text: String,
+    pub created_at: i64,
+}
+
 /// The body every failed client API call returns. The HTTP status carries the
 /// failure class; the message is the domain error string unchanged, the same
 /// one the corresponding application command produced before the split.
@@ -310,6 +343,51 @@ mod tests {
         assert_eq!(value, serde_json::json!({ "error": "task title must not be empty" }));
         let back: ApiErrorDto = serde_json::from_value(value).unwrap();
         assert_eq!(back, body);
+    }
+
+    #[test]
+    fn the_thread_dtos_travel_as_camel_case_and_round_trip() {
+        let message = TaskMessageDto {
+            id: "msg_1".to_string(),
+            task_id: 3,
+            session_id: Some("ses_x".to_string()),
+            role: "agent".to_string(),
+            kind: Some("reply".to_string()),
+            text: "done".to_string(),
+            created_at: 1797344940378,
+        };
+        let value = serde_json::to_value(&message).unwrap();
+        assert_eq!(
+            value,
+            serde_json::json!({
+                "id": "msg_1",
+                "taskId": 3,
+                "sessionId": "ses_x",
+                "role": "agent",
+                "kind": "reply",
+                "text": "done",
+                "createdAt": 1797344940378i64,
+            })
+        );
+        // The upsert key stays on the storage side: the DTO has no field
+        // for it, so it can never travel.
+        assert!(value.get("ocMessageId").is_none());
+        let back: TaskMessageDto = serde_json::from_value(value).unwrap();
+        assert_eq!(back, message);
+
+        let history = TaskMessageHistoryDto {
+            id: "msg_2".to_string(),
+            role: "user".to_string(),
+            text: "go".to_string(),
+            created_at: 1,
+        };
+        let value = serde_json::to_value(&history).unwrap();
+        assert_eq!(
+            value,
+            serde_json::json!({ "id": "msg_2", "role": "user", "text": "go", "createdAt": 1 })
+        );
+        let back: TaskMessageHistoryDto = serde_json::from_value(value).unwrap();
+        assert_eq!(back, history);
     }
 
     #[test]

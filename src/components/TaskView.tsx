@@ -2,7 +2,8 @@ import { useEffect, useMemo, useRef, useState } from "react";
 import { api } from "../api";
 import { useT } from "../i18n";
 import { parseMarkdown } from "../markdown";
-import type { TaskDto } from "../types";
+import type { AgentStatusDto, TaskDto } from "../types";
+import { AgentChat } from "./AgentChat";
 import {
   AttachmentStrip,
   type AttachmentStripHandle,
@@ -18,12 +19,19 @@ interface TaskViewProps {
   // Refreshes the board after a committed block, so the board card shows the
   // new value immediately.
   onDataChanged(): void;
+  // The task's live agent state behind the Agent tab: pending permission
+  // requests render as question messages in the thread. Absent while the
+  // integration is off or the state has not resolved.
+  agentStatus?: AgentStatusDto;
+  // Re-resolves the agent statuses after a question's reply was applied.
+  onPermissionsChanged(): void;
 }
 
 type Tab = "description" | "agent";
 
 // The Agent tab's unread counter. It stays hidden at zero; the chat behind
-// the tab makes it live with task-agent-chat.
+// the tab carries the counter's place, and the value stays zero until an
+// unread source is defined (task-agent-chat migration note).
 const UNREAD_COUNT = 0;
 
 // Maps a rejected block save to its catalog message: the known validation
@@ -64,7 +72,14 @@ function tabClass(selected: boolean): string {
 // own title/description state from the task once; the snapshot in App stays a
 // seed, because tab content unmounts on switch and the board refreshes from
 // the save, not from the card.
-export function TaskView({ task, onClose, onDelete, onDataChanged }: TaskViewProps) {
+export function TaskView({
+  task,
+  onClose,
+  onDelete,
+  onDataChanged,
+  agentStatus,
+  onPermissionsChanged,
+}: TaskViewProps) {
   const t = useT();
   const dialogRef = useRef<HTMLDialogElement>(null);
   const confirmRef = useRef<HTMLDialogElement>(null);
@@ -366,10 +381,16 @@ export function TaskView({ task, onClose, onDelete, onDataChanged }: TaskViewPro
           role="tabpanel"
           id="task-view-panel-agent"
           aria-labelledby="task-view-tab-agent"
-          // No focusable content: the panel itself takes the tab stop.
+          // No focusable content while the thread is empty: the panel itself
+          // takes the tab stop. The chat brings its own focusables.
           tabIndex={0}
+          className="flex min-h-0 flex-1 flex-col"
         >
-          <p className="py-8 text-center text-sm text-muted">{t("detail.agent.empty")}</p>
+          <AgentChat
+            taskId={task.id}
+            agentStatus={agentStatus}
+            onPermissionsChanged={onPermissionsChanged}
+          />
         </div>
       )}
 
