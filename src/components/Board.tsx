@@ -13,8 +13,9 @@ import {
 } from "@dnd-kit/core";
 import { SortableContext, useSortable, verticalListSortingStrategy } from "@dnd-kit/sortable";
 import { CSS } from "@dnd-kit/utilities";
-import { DEFAULT_AGENT_DISPATCH_PROMPT, DEFAULT_AGENT_PROMPT } from "../api";
+import { DEFAULT_AGENT_PROMPT } from "../api";
 import { renderAgentPrompt } from "../agentPrompt";
+import { phaseContract } from "../phaseContracts";
 import { hasMessageKey, t } from "../i18n";
 import type {
   AgentStatusDto,
@@ -29,7 +30,6 @@ interface BoardProps {
   board: BoardDto;
   projectName: string;
   agentPrompt: string;
-  agentDispatchPrompt: string;
   // The stored integration preference: off keeps the robot button with a
   // Copy-only menu and omits the interrupt control — running sessions are
   // not tracked while off.
@@ -186,7 +186,6 @@ export function Board({
   board,
   projectName,
   agentPrompt,
-  agentDispatchPrompt,
   agentIntegrationEnabled,
   agentStatuses,
   agentErrors,
@@ -331,15 +330,13 @@ export function Board({
 
   // The Execute menu item's activation: a busy session ignores it (spec),
   // and the in-flight guard for the request window itself lives in App. The
-  // prompt renders from the dispatch template by the same rule as the copy.
+  // prompt renders from the phase contract of the task's status; a status
+  // without a contract is gated the same way the backend gate is.
   function dispatchAgent(task: TaskDto) {
     if (agentBusy(agentStatuses[task.id])) return;
-    const promptText = renderAgentPrompt(
-      agentDispatchPrompt,
-      DEFAULT_AGENT_DISPATCH_PROMPT,
-      task,
-      projectName,
-    );
+    const contract = phaseContract(task.status);
+    if (contract === undefined) return;
+    const promptText = renderAgentPrompt(contract, contract, task, projectName);
     onAgentDispatch(task.id, promptText);
   }
 
@@ -351,6 +348,16 @@ export function Board({
       .flatMap((column) => column.tasks)
       .find((task) => task.id === menu.taskId);
   }
+
+  // Execute is offered only while the integration is on and the open menu's
+  // task carries a dispatch phase contract (design D4) — the same five-key
+  // set the backend gate enforces. A status without a contract keeps the
+  // menu Copy-only, exactly like the disabled integration.
+  const menuTask = findMenuTask(menu);
+  const executeVisible =
+    agentIntegrationEnabled &&
+    menuTask !== undefined &&
+    phaseContract(menuTask.status) !== undefined;
 
   function openMenu(
     e: React.MouseEvent,
@@ -603,9 +610,9 @@ export function Board({
               >
                 {t("board.agent.menu.copy")}
               </button>
-              {/* Off hides Execute: Copy stays available without the
-                  integration, dispatch does not. */}
-              {agentIntegrationEnabled && (
+              {/* Off or a status without a contract hides Execute: Copy
+                  stays available, dispatch does not. */}
+              {executeVisible && (
                 <button
                   type="button"
                   role="menuitem"

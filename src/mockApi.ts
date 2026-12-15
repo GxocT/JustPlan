@@ -28,6 +28,7 @@ import type {
   TaskMessageDto,
 } from "./types";
 import { chipLabel, graphemeCount } from "./utils";
+import { phaseContract } from "./phaseContracts";
 
 const PALETTE_LEN = 16;
 const STORAGE_KEY = "tp.mock.v1";
@@ -79,8 +80,8 @@ function seedStatuses(): StatusDto[] {
 
 // ---- the fake OpenCode service ----
 // Mirrors the backend's agent_dispatch rules against in-memory state instead
-// of a real service: the registration presence, the session lifecycle bound
-// to its directory, the prompt echo and the event fan-out. The scripted part
+// of a real service: the registration presence, the fresh session every
+// dispatch opens, the prompt echo and the event fan-out. The scripted part
 // (permissions, outcomes, the agent's MCP write-back) is driven through
 // window.__tpMock.agent, so every card transition is deterministic.
 
@@ -100,8 +101,8 @@ interface AgentSessionRow {
   permissions: AgentPermissionReq[];
 }
 
-// The agent_runs mirror: the task-to-session mapping with the directory the
-// session was created in.
+// The agent_runs mirror: the append-only run log — every dispatch appends a
+// row, the task's current session is its most recent run.
 interface AgentRunRow {
   taskId: number;
   sessionId: string;
@@ -300,7 +301,7 @@ declare global {
         failNextSend(): void;
         // Ends the run with the scripted terminal outcome.
         finishRun(taskId: number, outcome: "succeeded" | "failed"): void;
-        // Removes the session from the service; the mapping stays, so the
+        // Removes the session from the service; the run stays, so the
         // next resolve reports the gone session as the row's error.
         dropSession(taskId: number): void;
         // The agent's MCP write-back: a scripted move through the mirrored
@@ -538,7 +539,7 @@ export function updateProject(
 export function deleteProject(id: number): void {
   const taskIds = state.tasks.filter((t) => t.projectId === id).map((t) => t.id);
   // Mirrors the FK ON DELETE CASCADE: tasks of the project go with it, and
-  // with them their images and agent mappings. The sessions stay in the
+  // with them their images and agent run records. The sessions stay in the
   // service, like the real OpenCode history.
   state.projects = state.projects.filter((p) => p.id !== id);
   state.tasks = state.tasks.filter((t) => t.projectId !== id);
@@ -772,8 +773,8 @@ export function updateTask(id: number, title: string, description: string): Task
 
 export function deleteTask(id: number): void {
   state.tasks = state.tasks.filter((t) => t.id !== id);
-  // The images and the mapping cascade with the task; the session stays in
-  // the service.
+  // The images and the run records cascade with the task; the session stays
+  // in the service.
   state.attachments = state.attachments.filter((a) => a.taskId !== id);
   state.agent.runs = state.agent.runs.filter((r) => r.taskId !== id);
   persist();
@@ -1036,10 +1037,19 @@ function requireService(): void {
 // an overlapping activation is rejected just like the backend's.
 const dispatchInFlight = new Set<number>();
 
-// Port of agent_dispatch::dispatch: the workdir rule, the session create-or-
-// reuse bound to its directory, the mapping written before the prompt and
-// the prompt echo under a fresh idempotency id. The browser has no
-// filesystem, so the path-existence check stays the backend's; the
+// The task's current run: the most recent run record (insertion order),
+// mirroring the backend's most-recent-run resolution.
+function latestRun(taskId: number): AgentRunRow | undefined {
+  for (let i = state.agent.runs.length - 1; i >= 0; i--) {
+    if (state.agent.runs[i].taskId === taskId) return state.agent.runs[i];
+  }
+  return undefined;
+}
+
+// Port of agent_dispatch::dispatch: the status gate, the workdir rule, the
+// fresh session every execute opens, the run record appended before the
+// prompt and the prompt echo under a fresh idempotency id. The browser has
+// no filesystem, so the path-existence check stays the backend's; the
 // set/unset rule is mirrored. The run starts here: the started event and
 // the status push follow the prompt, like the real pipeline's first frames.
 // The small delay mirrors the real command's IPC+HTTP round trip: a second
@@ -1056,6 +1066,13 @@ export async function agentDispatch(taskId: number, promptText: string): Promise
     requireService();
     const task = state.tasks.find((t) => t.id === taskId);
     if (!task) throw new Error(`task ${taskId} not found`);
+    // The status gate: a status without a phase contract refuses before any
+    // session is created, like the backend's.
+    if (phaseContract(task.status) === undefined) {
+      throw new Error(
+        `the status ${task.status} has no dispatch contract: dispatch works only from explore, propose, apply, verify and archive`,
+      );
+    }
     const project = state.projects.find((p) => p.id === task.projectId);
     if (!project) throw new Error(`project ${task.projectId} not found`);
     const workdir = project.workdir?.trim() ?? "";
@@ -1064,28 +1081,17 @@ export async function agentDispatch(taskId: number, promptText: string): Promise
         "the project has no working directory: set one before dispatching",
       );
     }
-    const run = state.agent.runs.find((r) => r.taskId === taskId);
-    let session = run
-      ? state.agent.sessions.find((s) => s.id === run.sessionId)
-      : undefined;
-    if (!session || session.directory !== workdir) {
-      // No session, or it was created elsewhere: a fresh session in the
-      // current directory; the old session stays in the service untouched.
-      session = {
-        id: `ses_${state.agent.nextSessionId++}`,
-        directory: workdir,
-        outcome: null,
-        running: false,
-        permissions: [],
-      };
-      state.agent.sessions.push(session);
-      if (run) {
-        run.sessionId = session.id;
-        run.directory = workdir;
-      } else {
-        state.agent.runs.push({ taskId, sessionId: session.id, directory: workdir });
-      }
-    }
+    // A fresh session in the current working directory; the run record is
+    // appended and every earlier session stays untouched.
+    const session: AgentSessionRow = {
+      id: `ses_${state.agent.nextSessionId++}`,
+      directory: workdir,
+      outcome: null,
+      running: false,
+      permissions: [],
+    };
+    state.agent.sessions.push(session);
+    state.agent.runs.push({ taskId, sessionId: session.id, directory: workdir });
     const messageId = `msg_${String(state.agent.nextMessageId++).padStart(16, "0")}`;
     // Idempotent by message id: a retry never echoes twice.
     if (!state.agent.prompts.some((p) => p.messageId === messageId)) {
@@ -1113,12 +1119,12 @@ export async function agentDispatch(taskId: number, promptText: string): Promise
   }
 }
 
-// Port of agent_dispatch::interrupt: the mapped run stops, the interrupted
+// Port of agent_dispatch::interrupt: the current run stops, the interrupted
 // outcome arrives through the event stream, and the board column never moves.
 export function agentInterrupt(taskId: number): void {
   requireIntegrationEnabled();
   requireService();
-  const run = state.agent.runs.find((r) => r.taskId === taskId);
+  const run = latestRun(taskId);
   if (!run) {
     throw new Error("this task has no OpenCode session to interrupt");
   }
@@ -1132,13 +1138,17 @@ export function agentInterrupt(taskId: number): void {
   pushStatus(taskId);
 }
 
-// Port of agent_dispatch::agent_statuses: every mapped task's resolved
-// state, ordered by task id. Without a service the whole command fails like
-// the backend's registration check; one gone session only colors its own row.
+// Port of agent_dispatch::agent_statuses: every task's current run resolved
+// state, ordered by task id — one row per task, the most recent run. Without
+// a service the whole command fails like the backend's registration check;
+// one gone session only colors its own row.
 export function agentStatuses(): AgentStatusDto[] {
   requireIntegrationEnabled();
   requireService();
-  return [...state.agent.runs]
+  // The most recent run per task, mirroring the server's list resolution.
+  const latest = new Map<number, AgentRunRow>();
+  for (const run of state.agent.runs) latest.set(run.taskId, run);
+  return [...latest.values()]
     .toSorted((a, b) => a.taskId - b.taskId)
     .map((run) => statusForTask(run.taskId));
 }
@@ -1155,7 +1165,7 @@ function pendingAskFor(taskId: number): boolean {
 }
 
 function statusForTask(taskId: number): AgentStatusDto {
-  const run = state.agent.runs.find((r) => r.taskId === taskId);
+  const run = latestRun(taskId);
   const session = run
     ? state.agent.sessions.find((s) => s.id === run.sessionId)
     : undefined;
@@ -1208,7 +1218,11 @@ export function agentReplyPermission(
   for (const session of state.agent.sessions) {
     if (!session.permissions.some((p) => p.id === requestId)) continue;
     session.permissions = session.permissions.filter((p) => p.id !== requestId);
-    const run = state.agent.runs.find((r) => r.sessionId === session.id);
+    // The reply reaches a card only through the task's current run: the
+    // backend resolves the current session the same way.
+    const run = state.agent.runs.find(
+      (r) => r.sessionId === session.id && latestRun(r.taskId) === r,
+    );
     persist();
     if (run) {
       emitSessionEvent(run.taskId, session.id, "permission.replied", {
@@ -1246,9 +1260,9 @@ export function taskMessageList(taskId: number): TaskMessageDto[] {
 let failNextSendFlag = false;
 
 // Port of agent_dispatch::send_follow_up: send first, persist second — an
-// undeliverable send enters nothing. The mapped session gone from the
+// undeliverable send enters nothing. The current session gone from the
 // service (the backend's 404) recreates an unseeded session in the project's
-// working directory and moves the mapping; the thread keeps its old rows
+// working directory and appends a new run; the thread keeps its old rows
 // under their old session ids.
 export async function agentSendFollowUp(taskId: number, text: string): Promise<void> {
   requireIntegrationEnabled();
@@ -1258,12 +1272,13 @@ export async function agentSendFollowUp(taskId: number, text: string): Promise<v
     failNextSendFlag = false;
     throw new Error("OpenCode answered with HTTP 500");
   }
-  const run = state.agent.runs.find((r) => r.taskId === taskId);
+  const run = latestRun(taskId);
   if (!run) throw new Error("this task has no OpenCode session");
   let session = state.agent.sessions.find((s) => s.id === run.sessionId);
   if (!session) {
     // The session is gone: a fresh session in the current working directory
-    // carries the follow-up, unseeded — no history, no seeding.
+    // carries the follow-up, unseeded — no history, no seeding — and the run
+    // log gains a row for it.
     const task = state.tasks.find((t) => t.id === taskId);
     if (!task) throw new Error(`task ${taskId} not found`);
     const project = state.projects.find((p) => p.id === task.projectId);
@@ -1281,8 +1296,7 @@ export async function agentSendFollowUp(taskId: number, text: string): Promise<v
       permissions: [],
     };
     state.agent.sessions.push(session);
-    run.sessionId = session.id;
-    run.directory = workdir;
+    state.agent.runs.push({ taskId, sessionId: session.id, directory: workdir });
   }
   const messageId = `msg_${String(state.agent.nextMessageId++).padStart(16, "0")}`;
   state.agent.prompts.push({ sessionId: session.id, text, messageId });
@@ -1331,7 +1345,7 @@ function setServiceFailure(code: string | null): void {
 }
 
 function mappedSession(taskId: number): AgentSessionRow {
-  const run = state.agent.runs.find((r) => r.taskId === taskId);
+  const run = latestRun(taskId);
   const session = run
     ? state.agent.sessions.find((s) => s.id === run.sessionId)
     : undefined;
@@ -1394,11 +1408,11 @@ function finishRun(taskId: number, outcome: "succeeded" | "failed"): void {
 }
 
 function dropSession(taskId: number): void {
-  const run = state.agent.runs.find((r) => r.taskId === taskId);
+  const run = latestRun(taskId);
   if (!run) throw new Error(`task ${taskId} has no OpenCode session`);
   state.agent.sessions = state.agent.sessions.filter((s) => s.id !== run.sessionId);
   persist();
-  // The mapping stays on purpose: the next resolve reports the gone session
+  // The run stays on purpose: the next resolve reports the gone session
   // as the row's error, which is how the card's error state gets exercised.
 }
 

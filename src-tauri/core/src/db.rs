@@ -9,7 +9,7 @@ pub const LOG_FILE_NAME: &str = "planner.log";
 
 /// Highest schema version this build understands. Databases above it are
 /// rejected instead of being opened by an older build.
-pub const CURRENT_SCHEMA_VERSION: i64 = 9;
+pub const CURRENT_SCHEMA_VERSION: i64 = 10;
 
 #[derive(Debug)]
 pub struct DbHandle {
@@ -373,6 +373,25 @@ CREATE UNIQUE INDEX idx_task_messages_oc_message_id ON task_messages (oc_message
     WHERE oc_message_id IS NOT NULL;
 ";
 
+/// V9 → V10: the append-only run log. `agent_runs` loses the `task_id`
+/// uniqueness (the PRIMARY KEY) so every dispatch appends its own row; the
+/// task's current session becomes its most recent run. The step recreates the
+/// table and copies every row — the old rows survive as each task's earliest
+/// runs. Forward-only: an older build expects the unique constraint.
+pub(crate) const SCHEMA_V9_TO_V10: &str = "
+CREATE TABLE agent_runs_rebuild (
+    task_id TEXT NOT NULL REFERENCES tasks(id) ON DELETE CASCADE,
+    session_id TEXT NOT NULL,
+    directory TEXT NOT NULL,
+    created_at INTEGER NOT NULL
+);
+INSERT INTO agent_runs_rebuild (task_id, session_id, directory, created_at)
+    SELECT task_id, session_id, directory, created_at FROM agent_runs;
+DROP TABLE agent_runs;
+ALTER TABLE agent_runs_rebuild RENAME TO agent_runs;
+CREATE INDEX idx_agent_runs_task_id ON agent_runs (task_id);
+";
+
 pub fn current_version(conn: &Connection) -> rusqlite::Result<i64> {
     conn.execute_batch("CREATE TABLE IF NOT EXISTS schema_version (version INTEGER NOT NULL);")?;
     let mut stmt = conn.prepare("SELECT version FROM schema_version")?;
@@ -460,6 +479,31 @@ pub fn migrate(conn: &Connection) -> Result<(), String> {
         let result = (|| -> Result<(), String> {
             tx.execute_batch(SCHEMA_V8_TO_V9).map_err(|e| e.to_string())?;
             tx.execute("INSERT INTO schema_version (version) VALUES (9)", [])
+                .map_err(|e| e.to_string())?;
+            Ok(())
+        })();
+        match result {
+            Ok(()) => tx.commit().map_err(|e| e.to_string())?,
+            Err(error) => {
+                let _ = tx.rollback();
+                conn.pragma_update(None, "foreign_keys", "ON")
+                    .map_err(|e| e.to_string())?;
+                return Err(error);
+            }
+        }
+        conn.pragma_update(None, "foreign_keys", "ON")
+            .map_err(|e| e.to_string())?;
+    }
+    if version < 10 {
+        // The rebuild step (dropping the task_id uniqueness) runs as one
+        // transaction with enforcement off around it: a failure part-way
+        // leaves the database at version 9, never half-rebuilt.
+        conn.pragma_update(None, "foreign_keys", "OFF")
+            .map_err(|e| e.to_string())?;
+        let tx = conn.unchecked_transaction().map_err(|e| e.to_string())?;
+        let result = (|| -> Result<(), String> {
+            tx.execute_batch(SCHEMA_V9_TO_V10).map_err(|e| e.to_string())?;
+            tx.execute("INSERT INTO schema_version (version) VALUES (10)", [])
                 .map_err(|e| e.to_string())?;
             Ok(())
         })();
@@ -739,6 +783,58 @@ mod tests {
         conn.execute_batch(SCHEMA_V5_TO_V6).unwrap();
         conn.execute("INSERT INTO schema_version (version) VALUES (6)", [])
             .unwrap();
+    }
+
+    /// A database at version 9, exactly what the previous build left: every
+    /// step up to the agent-ask rebuild applied, with a seeded board on the
+    /// final keys and one run row per task.
+    fn write_v9_database_at(path: &Path) {
+        fs::create_dir_all(path.parent().unwrap()).unwrap();
+        let conn = Connection::open(path).unwrap();
+        conn.execute_batch(SCHEMA_V1).unwrap();
+        conn.execute_batch("CREATE TABLE schema_version (version INTEGER NOT NULL);")
+            .unwrap();
+        conn.execute("INSERT INTO schema_version (version) VALUES (1)", [])
+            .unwrap();
+        conn.execute_batch("ALTER TABLE projects ADD COLUMN icon_image TEXT NULL;")
+            .unwrap();
+        conn.execute("INSERT INTO schema_version (version) VALUES (2)", [])
+            .unwrap();
+        conn.execute_batch(SCHEMA_V2_TO_V3).unwrap();
+        conn.execute("INSERT INTO schema_version (version) VALUES (3)", [])
+            .unwrap();
+        conn.execute_batch(SCHEMA_V3_TO_V4).unwrap();
+        conn.execute("INSERT INTO schema_version (version) VALUES (4)", [])
+            .unwrap();
+        conn.execute_batch(SCHEMA_V4_TO_V5).unwrap();
+        conn.execute("INSERT INTO schema_version (version) VALUES (5)", [])
+            .unwrap();
+        conn.execute_batch(SCHEMA_V5_TO_V6).unwrap();
+        conn.execute("INSERT INTO schema_version (version) VALUES (6)", [])
+            .unwrap();
+        // The flow step renames parent keys tasks reference: enforcement off.
+        conn.pragma_update(None, "foreign_keys", "OFF").unwrap();
+        conn.execute_batch(SCHEMA_V6_TO_V7).unwrap();
+        conn.pragma_update(None, "foreign_keys", "ON").unwrap();
+        conn.execute("INSERT INTO schema_version (version) VALUES (7)", [])
+            .unwrap();
+        conn.execute_batch(SCHEMA_V7_TO_V8).unwrap();
+        conn.execute("INSERT INTO schema_version (version) VALUES (8)", [])
+            .unwrap();
+        conn.execute_batch(SCHEMA_V8_TO_V9).unwrap();
+        conn.execute("INSERT INTO schema_version (version) VALUES (9)", [])
+            .unwrap();
+        conn.execute_batch(
+            "INSERT INTO projects (id, name, color_index, created_at)
+             VALUES (1, 'P', 0, '2026-01-01T00:00:00+00:00');
+             INSERT INTO tasks (id, project_id, title, description, status, position, created_at) VALUES
+                 (10, 1, 'First', NULL, 'propose', 0, '2026-01-02T00:00:00+00:00'),
+                 (11, 1, 'Second', NULL, 'apply', 0, '2026-01-03T00:00:00+00:00');
+             INSERT INTO agent_runs (task_id, session_id, directory, created_at) VALUES
+                 ('10', 'ses_ten', 'C:\\work', 1700000000),
+                 ('11', 'ses_eleven', 'D:\\other', 1700000001);",
+        )
+        .unwrap();
     }
 
     fn seed_v2_board(conn: &Connection) {
@@ -1416,6 +1512,52 @@ mod tests {
                 "created_at",
             ]
         );
+    }
+
+    #[test]
+    fn v10_migration_keeps_every_run_and_appends_a_second_one() {
+        let root = temp_dir("v10-upgrade");
+        let path = root.join("data").join(DB_FILE_NAME);
+        write_v9_database_at(&path);
+
+        let handle = open_existing(&path).unwrap();
+        let conn = &handle.conn;
+
+        assert_eq!(
+            current_version(conn).unwrap(),
+            CURRENT_SCHEMA_VERSION
+        );
+        // Every pre-migration run survived the rebuild untouched.
+        let rows: Vec<(String, String, String, i64)> = conn
+            .prepare("SELECT task_id, session_id, directory, created_at FROM agent_runs ORDER BY task_id")
+            .unwrap()
+            .query_map([], |row| Ok((row.get(0)?, row.get(1)?, row.get(2)?, row.get(3)?)))
+            .unwrap()
+            .collect::<Result<Vec<_>, _>>()
+            .unwrap();
+        assert_eq!(
+            rows,
+            vec![
+                ("10".to_string(), "ses_ten".to_string(), "C:\\work".to_string(), 1700000000),
+                ("11".to_string(), "ses_eleven".to_string(), "D:\\other".to_string(), 1700000001),
+            ]
+        );
+        // The task_id uniqueness is gone: a second run for the same task
+        // appends instead of conflicting.
+        conn.execute(
+            "INSERT INTO agent_runs (task_id, session_id, directory, created_at)
+             VALUES ('10', 'ses_ten_two', 'C:\\work', 1700000002)",
+            [],
+        )
+        .unwrap();
+        let count: i64 = conn
+            .query_row(
+                "SELECT COUNT(*) FROM agent_runs WHERE task_id = '10'",
+                [],
+                |row| row.get(0),
+            )
+            .unwrap();
+        assert_eq!(count, 2);
     }
 
     #[test]

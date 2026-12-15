@@ -40,8 +40,6 @@ interface SettingsScreenProps {
   serverStatus: ServerStatusDto | null;
   agentPrompt: string;
   onAgentPromptChange(value: string): void;
-  agentDispatchPrompt: string;
-  onAgentDispatchPromptChange(value: string): void;
   // The Agent Integration group: the stored preference pair, the most recent
   // connection test result and its busy state, owned by App so the board
   // gating reads the same source.
@@ -62,8 +60,6 @@ export function SettingsScreen({
   serverStatus,
   agentPrompt,
   onAgentPromptChange,
-  agentDispatchPrompt,
-  onAgentDispatchPromptChange,
   integration,
   connection,
   testing,
@@ -467,29 +463,6 @@ export function SettingsScreen({
                 />
                 <p id="agent-prompt-hint" className="mt-1 text-xs text-muted">
                   {t("settings.mcp.promptHint")}
-                </p>
-              </div>
-              <div className="min-w-0">
-                <label
-                  htmlFor="agent-dispatch-prompt"
-                  className="mb-2 block text-xs font-medium text-muted"
-                >
-                  {t("settings.mcp.dispatchPromptLabel")}
-                </label>
-                {/* The dispatch template persists immediately like the copy
-                    template; the card's dispatch button renders from it.
-                    rows={4}: the default height shows exactly four whole
-                    lines — the Chromium default clipped mid-glyph. */}
-                <textarea
-                  id="agent-dispatch-prompt"
-                  rows={4}
-                  value={agentDispatchPrompt}
-                  aria-describedby="agent-dispatch-prompt-hint"
-                  onChange={(e) => onAgentDispatchPromptChange(e.target.value)}
-                  className="w-full resize-y rounded-lg border border-line bg-input px-3 py-2 text-sm text-ink"
-                />
-                <p id="agent-dispatch-prompt-hint" className="mt-1 text-xs text-muted">
-                  {t("settings.mcp.dispatchPromptHint")}
                 </p>
               </div>
             </div>

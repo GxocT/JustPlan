@@ -209,6 +209,13 @@ fn call(state: &ServerState, operation: &str, args: &Map<String, Value>) -> Resu
             let task_id = arg_id(args, "task_id")?;
             db.with(|conn| json(tasks::dispatch_target(conn, task_id)?))
         }
+        "task_status_get" => {
+            // The stored status key of a task: the dispatch gate resolves it
+            // through the server (design D4). A read, so the revision stays
+            // alone; an unknown task is the task-not-found error.
+            let task_id = arg_id(args, "task_id")?;
+            db.with(|conn| json(tasks::task_status(conn, task_id)?))
+        }
         // The task chat thread: a listing and the backfill's reconcile.
         // Chat rows are not planner changes — like the agent mappings they
         // leave the revision alone; the frontend learns of new messages
@@ -521,17 +528,24 @@ mod tests {
         assert!(status.starts_with("HTTP/1.1 200"), "{status}: {info}");
         assert_eq!(info["path"], json!(state.db.path().display().to_string()));
 
-        // The mappings.
+        // The run log: each set appends a run; get and list resolve the
+        // most recent one.
         let (status, _) = post(
             addr,
             "agent_mapping_set",
             json!({ "task_id": task_id, "session_id": "ses_1", "directory": "C:\\work" }),
         );
         assert!(status.starts_with("HTTP/1.1 200"), "{status}");
+        let (status, _) = post(
+            addr,
+            "agent_mapping_set",
+            json!({ "task_id": task_id, "session_id": "ses_2", "directory": "D:\\other" }),
+        );
+        assert!(status.starts_with("HTTP/1.1 200"), "{status}");
         let (status, mapping) = post(addr, "agent_mapping_get", json!({ "task_id": task_id }));
         assert!(status.starts_with("HTTP/1.1 200"), "{status}: {mapping}");
-        assert_eq!(mapping["sessionId"], json!("ses_1"));
-        assert_eq!(mapping["directory"], json!("C:\\work"));
+        assert_eq!(mapping["sessionId"], json!("ses_2"));
+        assert_eq!(mapping["directory"], json!("D:\\other"));
         let (status, all) = post(addr, "agent_mapping_list", json!({}));
         assert!(status.starts_with("HTTP/1.1 200"), "{status}: {all}");
         assert_eq!(all.as_array().unwrap().len(), 1);
@@ -541,7 +555,7 @@ mod tests {
         let revision_after = state.db.with(revision::current).unwrap();
         assert_eq!(revision_after, revision_start + 6);
 
-        // Deletes: the task takes its mapping with it.
+        // Deletes: the task takes its run records with it.
         let (status, _) = post(addr, "task_delete", json!({ "id": task_id }));
         assert!(status.starts_with("HTTP/1.1 200"), "{status}");
         let (status, gone) = post(addr, "agent_mapping_get", json!({ "task_id": task_id }));

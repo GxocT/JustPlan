@@ -1,7 +1,6 @@
 import { useCallback, useEffect, useMemo, useRef, useState } from "react";
 import {
   api,
-  DEFAULT_AGENT_DISPATCH_PROMPT,
   DEFAULT_AGENT_PROMPT,
   onAgentEvent,
   onMcpChanged,
@@ -42,14 +41,6 @@ function allTasks(board: BoardDto): TaskDto[] {
 // settings use (documented defaults win over a broken or absent row).
 function storedAgentPrompt(stored: string | null): string {
   return stored === null || stored === "" ? DEFAULT_AGENT_PROMPT : stored;
-}
-
-// The dispatch template sanitizes the same way: an empty stored value renders
-// the built-in dispatch default instead of an empty prompt.
-function storedAgentDispatchPrompt(stored: string | null): string {
-  return stored === null || stored === ""
-    ? DEFAULT_AGENT_DISPATCH_PROMPT
-    : stored;
 }
 
 // Local mirror of the backend's move-with-renumbering, so an optimistically
@@ -98,9 +89,6 @@ export default function App() {
   const [detail, setDetail] = useState<DetailState | null>(null);
   const [scrollToTaskId, setScrollToTaskId] = useState<number | null>(null);
   const [agentPrompt, setAgentPrompt] = useState(DEFAULT_AGENT_PROMPT);
-  const [agentDispatchPrompt, setAgentDispatchPrompt] = useState(
-    DEFAULT_AGENT_DISPATCH_PROMPT,
-  );
   const [nameDialogOpen, setNameDialogOpen] = useState(false);
   const [settingsProjectId, setSettingsProjectId] = useState<number | null>(null);
   const [view, setView] = useState<View>("board");
@@ -149,13 +137,6 @@ export default function App() {
   const changeAgentPrompt = useCallback((value: string) => {
     setAgentPrompt(value);
     void api.setSetting(SETTINGS_KEYS.agentPrompt, value);
-  }, []);
-
-  // The dispatch template persists the same way; the card agent menu's
-  // Execute item renders from it.
-  const changeAgentDispatchPrompt = useCallback((value: string) => {
-    setAgentDispatchPrompt(value);
-    void api.setSetting(SETTINGS_KEYS.agentDispatchPrompt, value);
   }, []);
 
   // The one-shot connection test: a second activation while a test runs is
@@ -234,7 +215,6 @@ export default function App() {
           storedLanguage,
           info,
           agentPromptStored,
-          agentDispatchPromptStored,
           integrationStored,
         ] = await Promise.all([
           api.listProjects(),
@@ -242,7 +222,6 @@ export default function App() {
           api.getSetting(SETTINGS_KEYS.language),
           api.getDatabaseInfo(),
           api.getSetting(SETTINGS_KEYS.agentPrompt),
-          api.getSetting(SETTINGS_KEYS.agentDispatchPrompt),
           api.agentIntegrationStatus(),
         ]);
         if (storedLanguage === "en" || storedLanguage === "ru") {
@@ -251,7 +230,6 @@ export default function App() {
         setProjects(list);
         setDbInfo(info);
         setAgentPrompt(storedAgentPrompt(agentPromptStored));
-        setAgentDispatchPrompt(storedAgentDispatchPrompt(agentDispatchPromptStored));
         setIntegration(integrationStored);
         // Starting with the integration on runs the connection test once, so
         // the indicator reflects reality without an extra activation.
@@ -540,7 +518,6 @@ export default function App() {
       storedLanguage,
       storedTheme,
       agentPromptStored,
-      agentDispatchPromptStored,
       integrationStored,
     ] = await Promise.all([
       api.getDatabaseInfo(),
@@ -549,13 +526,11 @@ export default function App() {
       api.getSetting(SETTINGS_KEYS.language),
       api.getSetting(SETTINGS_KEYS.theme),
       api.getSetting(SETTINGS_KEYS.agentPrompt),
-      api.getSetting(SETTINGS_KEYS.agentDispatchPrompt),
       api.agentIntegrationStatus(),
     ]);
     setDbInfo(info);
     setProjects(list);
     setAgentPrompt(storedAgentPrompt(agentPromptStored));
-    setAgentDispatchPrompt(storedAgentDispatchPrompt(agentDispatchPromptStored));
     // The integration choice belongs to the database just loaded: the new
     // one's stored preference replaces the old, and the indicator follows —
     // on runs the test once like startup does, off clears the stale claim.
@@ -784,8 +759,6 @@ export default function App() {
             serverStatus={serverStatus}
             agentPrompt={agentPrompt}
             onAgentPromptChange={changeAgentPrompt}
-            agentDispatchPrompt={agentDispatchPrompt}
-            onAgentDispatchPromptChange={changeAgentDispatchPrompt}
             integration={integration}
             connection={connection}
             testing={testing}
@@ -800,7 +773,6 @@ export default function App() {
                 board={board}
                 projectName={activeProjectName}
                 agentPrompt={agentPrompt}
-                agentDispatchPrompt={agentDispatchPrompt}
                 agentIntegrationEnabled={integration.enabled}
                 agentStatuses={agentStatuses}
                 agentErrors={agentErrors}

@@ -188,9 +188,8 @@ pub struct AgentConnectionDto {
     pub reason: Option<String>,
 }
 
-/// The task-to-agent-session mapping: one row of `agent_runs` as the client
-/// API exchanges it. The directory is what makes a changed working directory
-/// start a fresh session.
+/// A run record of a task: the task's current session is the session of its
+/// most recent `agent_runs` row, which is what the client API exchanges.
 #[derive(Serialize, Deserialize, Clone, Debug, PartialEq)]
 #[serde(rename_all = "camelCase")]
 pub struct AgentMappingDto {

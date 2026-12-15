@@ -83,6 +83,13 @@ pub(crate) const INTEGRATION_ENABLED_KEY: &str = "agent_integration_enabled";
 pub(crate) const PROVIDER_KEY: &str = "agent_provider";
 pub(crate) const DEFAULT_PROVIDER: &str = "opencode";
 
+/// The status keys that carry a dispatch phase contract: dispatch is
+/// available only from these (design D4). Every other status — the seeded
+/// `backlog` and `done`, any custom key — refuses without a session. The
+/// frontend mirrors the same five-key set; the pin test holds both sides.
+pub(crate) const CONTRACT_STATUSES: [&str; 5] =
+    ["explore", "propose", "apply", "verify", "archive"];
+
 /// The error every agent command refuses with while the integration is off
 /// (design D3); the existing per-card error surfacing shows it like any
 /// other dispatch error.
@@ -262,9 +269,9 @@ fn reason_code(error: &crate::opencode::service::HealthError) -> &'static str {
     }
 }
 
-/// Reads the mapping of one task from the server's database. The task id
-/// travels as the integer the API takes; an absent mapping is `null`, the
-/// server's own answer for a task without a session.
+/// Reads the task's current run record — its most recent run — from the
+/// server's database. The task id travels as the integer the API takes; a
+/// task without runs answers `null`.
 fn read_mapping(server: &ServerClient, task_id: i64) -> Result<Option<AgentMappingDto>, String> {
     let body = server
         .call("agent_mapping_get", json!({ "task_id": task_id }))
@@ -274,9 +281,9 @@ fn read_mapping(server: &ServerClient, task_id: i64) -> Result<Option<AgentMappi
     })
 }
 
-/// Writes or replaces the mapping of one task on the server. Written before
-/// the prompt goes out, so a failed send leaves a known idle session for the
-/// retry. The written DTO is the client's own arguments back; it is ignored.
+/// Appends a run record for one task on the server. Written before the
+/// prompt goes out, so a failed send leaves a known session on the record.
+/// The written DTO is the client's own arguments back; it is ignored.
 fn write_mapping(
     server: &ServerClient,
     task_id: i64,
@@ -296,14 +303,25 @@ fn write_mapping(
     Ok(())
 }
 
-/// Every mapping, the server's answer for the status resolution, the event
-/// filter and the project-delete hook.
+/// Every task's most recent run — the server's answer for the status
+/// resolution, the event filter and the project-delete hook.
 fn list_mappings(server: &ServerClient) -> Result<Vec<AgentMappingDto>, String> {
     let body = server
         .call("agent_mapping_list", json!({}))
         .map_err(|failure| failure.to_string())?;
     serde_json::from_value(body).map_err(|error| {
         format!("agent_mapping_list returned an unexpected payload: {error}")
+    })
+}
+
+/// Resolves the task's stored status key through the server: the dispatch
+/// gate needs the stored key, never a localized label.
+fn task_status(server: &ServerClient, task_id: i64) -> Result<String, String> {
+    let body = server
+        .call("task_status_get", json!({ "task_id": task_id }))
+        .map_err(|failure| failure.to_string())?;
+    serde_json::from_value(body).map_err(|error| {
+        format!("task_status_get returned an unexpected payload: {error}")
     })
 }
 
@@ -333,13 +351,13 @@ fn dispatch_workdir(server: &ServerClient, task_id: i64) -> Result<String, Strin
     Ok(workdir)
 }
 
-/// Dispatches a task: validates the working directory, creates a session
-/// only when there is none or its mapped one was created elsewhere, persists
-/// the mapping with its directory on the server, then sends the prompt under
-/// the per-task single-flight guard. The prompt carries a fresh idempotency
-/// id per attempt, so the send itself is retry-safe; the board column is
-/// never touched — task status changes come only from the agent's MCP
-/// write-back.
+/// Dispatches a task: gates the status against the phase contracts,
+/// validates the working directory, creates a fresh session in it — every
+/// execute opens its own session, no session is ever reused — appends the
+/// run record on the server, then sends the prompt under the per-task
+/// single-flight guard. The prompt carries a fresh idempotency id per
+/// attempt, so the send itself is retry-safe; the board column is never
+/// touched — task status changes come only from the agent's MCP write-back.
 pub(crate) fn dispatch(
     server: &ServerClient,
     registration_path: &Path,
@@ -360,24 +378,24 @@ pub(crate) fn dispatch(
         task_id,
     };
 
+    // The status gate: dispatch needs a phase contract. A status without
+    // one — backlog, done, any custom key — refuses before any session is
+    // created (design D4).
+    let status = task_status(server, task_id)?;
+    if !CONTRACT_STATUSES.contains(&status.as_str()) {
+        return Err(format!(
+            "the status {status} has no dispatch contract: dispatch works only from explore, propose, apply, verify and archive"
+        ));
+    }
+
     let workdir = dispatch_workdir(server, task_id)?;
-    let session_id = match read_mapping(server, task_id)? {
-        // The mapped session was created in the current working directory:
-        // a follow-up reuses it, no new session (spec).
-        Some(mapping) if mapping.directory == workdir => mapping.session_id,
-        // No session, or it was created elsewhere: a fresh session in the
-        // current directory; the mapping is replaced and the old session is
-        // left untouched (spec).
-        _ => {
-            let session =
-                client::create_session(registration_path, &workdir).map_err(describe)?;
-            write_mapping(server, task_id, &session.id, &workdir)?;
-            session.id
-        }
-    };
+    // A fresh session in the current working directory; the run record is
+    // appended before the send, and every earlier session is left untouched.
+    let session = client::create_session(registration_path, &workdir).map_err(describe)?;
+    write_mapping(server, task_id, &session.id, &workdir)?;
 
     let message_id = client::fresh_message_id();
-    client::send_prompt(registration_path, &session_id, prompt_text, &message_id)
+    client::send_prompt(registration_path, &session.id, prompt_text, &message_id)
         .map_err(describe)?;
     // The dispatch prompt is message zero of the thread: stored under the
     // same id the service stored it under, so the backfill reconciles this
@@ -386,7 +404,7 @@ pub(crate) fn dispatch(
     append_message(
         server,
         task_id,
-        Some(&session_id),
+        Some(&session.id),
         "user",
         "prompt",
         prompt_text,
@@ -1038,6 +1056,27 @@ mod tests {
         task.id
     }
 
+    /// A task in one of the server's projects at a given status; returns
+    /// its id.
+    fn server_task_in(server: &TestServer, project_id: i64, status: &str) -> i64 {
+        let task: TaskDto = serde_json::from_value(
+            server
+                .client
+                .call(
+                    "task_add",
+                    json!({
+                        "project_id": project_id,
+                        "status": status,
+                        "title": "Water plants",
+                        "description": "Morning routine",
+                    }),
+                )
+                .unwrap(),
+        )
+        .unwrap();
+        task.id
+    }
+
     /// A project and one task in it, on the server's database: the mappings
     /// are server data now and its foreign key requires the task there.
     fn server_twin(server: &TestServer) -> (i64, i64) {
@@ -1178,34 +1217,212 @@ mod tests {
         stub.stop();
     }
 
+    /// Counts the run records of one task in the server's database.
+    fn run_count(server: &TestServer, task_id: i64) -> i64 {
+        let path = server
+            .dir
+            .join("data")
+            .join(justplan_core::db::DB_FILE_NAME);
+        let conn = rusqlite::Connection::open_with_flags(
+            &path,
+            rusqlite::OpenFlags::SQLITE_OPEN_READ_ONLY,
+        )
+        .unwrap();
+        conn.query_row(
+            "SELECT COUNT(*) FROM agent_runs WHERE task_id = ?1",
+            rusqlite::params![task_id.to_string()],
+            |row| row.get(0),
+        )
+        .unwrap()
+    }
+
     #[test]
-    fn dispatch_reuses_the_mapped_session_in_the_same_directory() {
-        let workdir = real_dir("dispatch-reuse-dir");
-        let server = TestServer::start("dispatch-reuse-server");
+    fn a_restart_resync_reattaches_to_the_most_recent_run() {
+        let workdir = real_dir("dispatch-reattach-dir");
+        let server = TestServer::start("dispatch-reattach-server");
         let (_project_id, task_id) = server_task_with(&server, &workdir);
-        // An existing mapping in the current directory: a follow-up.
-        write_mapping(&server.client, task_id, "ses_idle", &workdir).unwrap();
-        let stub = Stub::start(vec![status_response(200, PROMPTED)]);
+        // Two executes, two sessions; the queued resync answers the newest.
+        let stub = Stub::start(vec![
+            status_response(200, r#"{"data":{"id":"ses_a"}}"#),
+            status_response(200, PROMPTED),
+            status_response(200, r#"{"data":{"id":"ses_b"}}"#),
+            status_response(200, PROMPTED),
+            status_response(200, r#"{"data":{"id":"ses_b"}}"#),
+            status_response(200, r#"{"data":[]}"#),
+        ]);
         let temp =
-            TempRegistration::new("dispatch-reuse", &registration_json(&stub.url, "pw"));
+            TempRegistration::new("dispatch-reattach", &registration_json(&stub.url, "pw"));
         let registry = Mutex::new(HashSet::new());
 
-        dispatch(&server.client, &temp.path, task_id, "follow-up", &registry).unwrap();
+        dispatch(&server.client, &temp.path, task_id, "first", &registry).unwrap();
+        dispatch(&server.client, &temp.path, task_id, "second", &registry).unwrap();
 
+        // The restart: the startup push resolves every task's current state.
+        let recorder = RecorderSink::default();
+        resync_statuses(&recorder, &server.client, &temp.path);
+
+        let payloads = recorder.0.lock().unwrap();
+        assert_eq!(payloads.len(), 1);
+        assert_eq!(payloads[0]["status"]["taskId"], json!(task_id));
+        // The current session is the most recent run's — not the first one.
+        assert_eq!(payloads[0]["status"]["sessionId"], json!("ses_b"));
+        drop(payloads);
+        // The resync fetched the newest session alone: the earlier run's
+        // session is never touched again.
         let requests = stub.requests();
-        // No session create: the prompt goes to the mapped session.
-        assert_eq!(requests.len(), 1);
-        assert_eq!(requests[0].path, "/api/session/ses_idle/prompt");
+        assert_eq!(requests.len(), 6);
+        assert_eq!(requests[4].path, "/api/session/ses_b");
+        assert_eq!(requests[5].path, "/api/session/ses_b/permission");
         stub.stop();
     }
 
     #[test]
-    fn a_changed_working_directory_creates_a_fresh_session_and_replaces_the_mapping() {
+    fn the_contract_status_set_is_the_five_phase_keys() {
+        // The gate and the frontend mirror the same five-key set; this pins
+        // the Rust side (design D4).
+        assert_eq!(
+            CONTRACT_STATUSES,
+            ["explore", "propose", "apply", "verify", "archive"]
+        );
+    }
+
+    #[test]
+    fn dispatch_is_gated_by_the_status_contract() {
+        let workdir = real_dir("dispatch-gate-dir");
+        let server = TestServer::start("dispatch-gate-server");
+        let project_id = server_project(&server, "Garden");
+        server.client
+            .call(
+                "project_update",
+                json!({
+                    "id": project_id,
+                    "name": "Garden",
+                    "color_index": 0,
+                    "workdir": workdir,
+                }),
+            )
+            .unwrap();
+        let backlog = server_task_in(&server, project_id, "backlog");
+        let done = server_task_in(&server, project_id, "done");
+        // A custom status: the seeded set sits at the capacity cap, so an
+        // unreferenced row is freed first, then the custom status takes its
+        // place and a task moves into it.
+        {
+            let path = server
+                .dir
+                .join("data")
+                .join(justplan_core::db::DB_FILE_NAME);
+            let conn = rusqlite::Connection::open(&path).unwrap();
+            conn.execute("DELETE FROM statuses WHERE key = 'archive'", [])
+                .unwrap();
+        }
+        server.client
+            .call(
+                "status_create",
+                json!({ "key": "review", "position": 7, "label_key": "column.review" }),
+            )
+            .unwrap();
+        let custom = server_task_in(&server, project_id, "backlog");
+        server.client
+            .call(
+                "task_move",
+                json!({ "task_id": custom, "target_status": "review", "target_index": 0 }),
+            )
+            .unwrap();
+        let phase = server_task_in(&server, project_id, "propose");
+
+        // The two queued answers serve the phase dispatch only; the refusals
+        // must never reach the service.
+        let stub = Stub::start(vec![
+            status_response(200, CREATED),
+            status_response(200, PROMPTED),
+        ]);
+        let temp =
+            TempRegistration::new("dispatch-gate", &registration_json(&stub.url, "pw"));
+        let registry = Mutex::new(HashSet::new());
+
+        for task_id in [backlog, done, custom] {
+            let error =
+                dispatch(&server.client, &temp.path, task_id, "go", &registry).unwrap_err();
+            assert!(
+                error.contains("no dispatch contract"),
+                "unexpected error: {error}"
+            );
+            // No session created and no run record for the refused task.
+            assert_eq!(run_count(&server, task_id), 0);
+        }
+        assert_eq!(stub.request_count(), 0);
+
+        // A phase status dispatches with its contract prompt.
+        dispatch(&server.client, &temp.path, phase, "go", &registry).unwrap();
+        let requests = stub.requests();
+        assert_eq!(requests.len(), 2);
+        assert_eq!(requests[0].path, "/api/session");
+        assert_eq!(requests[1].path, "/api/session/ses_new/prompt");
+        stub.stop();
+    }
+
+    #[test]
+    fn every_execute_opens_a_new_session_and_appends_its_run() {
+        let workdir = real_dir("dispatch-fresh-dir");
+        let server = TestServer::start("dispatch-fresh-server");
+        let (_project_id, task_id) = server_task_with(&server, &workdir);
+        // An earlier run of the same task: its session must stay untouched.
+        write_mapping(&server.client, task_id, "ses_old", &workdir).unwrap();
+        let stub = Stub::start(vec![
+            status_response(200, r#"{"data":{"id":"ses_a"}}"#),
+            status_response(200, PROMPTED),
+            status_response(200, r#"{"data":{"id":"ses_b"}}"#),
+            status_response(200, PROMPTED),
+        ]);
+        let temp =
+            TempRegistration::new("dispatch-fresh", &registration_json(&stub.url, "pw"));
+        let registry = Mutex::new(HashSet::new());
+
+        dispatch(&server.client, &temp.path, task_id, "first", &registry).unwrap();
+        dispatch(&server.client, &temp.path, task_id, "second", &registry).unwrap();
+
+        let requests = stub.requests();
+        assert_eq!(requests.len(), 4);
+        // Two session creates, both in the current working directory...
+        let creates: Vec<_> = requests
+            .iter()
+            .filter(|request| request.path == "/api/session")
+            .collect();
+        assert_eq!(creates.len(), 2);
+        for create in &creates {
+            let body: serde_json::Value = serde_json::from_slice(&create.body).unwrap();
+            assert_eq!(
+                body,
+                serde_json::json!({ "location": { "directory": workdir } })
+            );
+        }
+        // ...and the prompts went to the fresh sessions.
+        let prompts: Vec<&str> = requests
+            .iter()
+            .filter(|request| request.path.ends_with("/prompt"))
+            .map(|request| request.path.as_str())
+            .collect();
+        assert_eq!(prompts, vec!["/api/session/ses_a/prompt", "/api/session/ses_b/prompt"]);
+        // The earlier session is untouched: no call ever mentions it.
+        assert!(!requests
+            .iter()
+            .any(|request| request.path.contains("ses_old")));
+        // Three run records — the seeded earlier one plus the two appends;
+        // the latest resolves as the current session.
+        assert_eq!(run_count(&server, task_id), 3);
+        let mapping = read_mapping(&server.client, task_id).unwrap().unwrap();
+        assert_eq!(mapping.session_id, "ses_b");
+        stub.stop();
+    }
+
+    #[test]
+    fn a_changed_working_directory_creates_a_fresh_session_there() {
         let old_dir = real_dir("dispatch-changed-old");
         let new_dir = real_dir("dispatch-changed-new");
         let server = TestServer::start("dispatch-changed-server");
         let (project_id, task_id) = server_task_with(&server, &old_dir);
-        // The mapped session was created in the old directory.
+        // The earlier run was created in the old directory.
         write_mapping(&server.client, task_id, "ses_old", &old_dir).unwrap();
         // The project moves to a new directory on the server.
         server.client
@@ -1242,8 +1459,8 @@ mod tests {
         );
         // ...and the prompt goes to it, not to the old session.
         assert_eq!(requests[1].path, "/api/session/ses_fresh/prompt");
-        // The mapping is replaced on the server; the old session is left
-        // untouched (no call ever mentions it).
+        // The run log resolves to the fresh session; the old session is
+        // left untouched (no call ever mentions it).
         let mapping = read_mapping(&server.client, task_id).unwrap().unwrap();
         assert_eq!(mapping.session_id, "ses_fresh");
         assert_eq!(mapping.directory, new_dir);
@@ -1260,7 +1477,9 @@ mod tests {
         let (_project_id, task_id) = server_task_with(&server, &workdir);
         write_mapping(&server.client, task_id, "ses_idle", &workdir).unwrap();
         let stub = Stub::start(vec![
+            status_response(200, CREATED),
             status_response(200, PROMPTED),
+            status_response(200, CREATED),
             status_response(200, PROMPTED),
         ]);
         let temp =
@@ -1273,6 +1492,7 @@ mod tests {
         let ids: Vec<String> = stub
             .requests()
             .iter()
+            .filter(|request| request.path.ends_with("/prompt"))
             .map(|request| {
                 let body: serde_json::Value = serde_json::from_slice(&request.body).unwrap();
                 body["id"].as_str().unwrap().to_string()
@@ -2341,17 +2561,20 @@ mod tests {
         let workdir = real_dir("dispatch-thread-dir");
         let server = TestServer::start("dispatch-thread-server");
         let (_project_id, task_id) = server_task_with(&server, &workdir);
+        // Every execute opens its own session: two creates, two prompts.
         let stub = Stub::start(vec![
-            status_response(200, CREATED),
+            status_response(200, r#"{"data":{"id":"ses_a"}}"#),
             status_response(200, PROMPTED),
+            status_response(200, r#"{"data":{"id":"ses_b"}}"#),
             status_response(200, PROMPTED),
         ]);
         let temp =
             TempRegistration::new("dispatch-thread", &registration_json(&stub.url, "pw"));
         let registry = Mutex::new(HashSet::new());
 
-        // Both executes dispatch into the same session: the thread's message
-        // zero is the first execute's prompt, the second appends its own.
+        // The two executes land in two different sessions: the thread's
+        // message zero is the first execute's prompt, the second appends its
+        // own under the second session.
         dispatch(&server.client, &temp.path, task_id, "first", &registry).unwrap();
         dispatch(&server.client, &temp.path, task_id, "second", &registry).unwrap();
 
@@ -2374,8 +2597,8 @@ mod tests {
         assert_eq!(thread[1].role, "user");
         assert_eq!(thread[0].kind.as_deref(), Some("prompt"));
         assert_eq!(thread[1].kind.as_deref(), Some("prompt"));
-        assert_eq!(thread[0].session_id.as_deref(), Some("ses_new"));
-        assert_eq!(thread[1].session_id.as_deref(), Some("ses_new"));
+        assert_eq!(thread[0].session_id.as_deref(), Some("ses_a"));
+        assert_eq!(thread[1].session_id.as_deref(), Some("ses_b"));
         stub.stop();
     }
 

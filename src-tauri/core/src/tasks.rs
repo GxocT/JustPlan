@@ -188,6 +188,24 @@ pub fn dispatch_target(conn: &Connection, task_id: i64) -> Result<Option<String>
     }
 }
 
+/// The stored status key of a task: what the dispatch gate resolves before
+/// any session exists (design D4) — the key, never a localized label. An
+/// unknown task fails with the task-not-found error the task reads produce.
+pub fn task_status(conn: &Connection, task_id: i64) -> Result<String, String> {
+    let status = conn
+        .query_row(
+            "SELECT status FROM tasks WHERE id = ?1",
+            params![task_id],
+            |row| row.get::<_, String>(0),
+        )
+        .optional()
+        .map_err(|e| e.to_string())?;
+    match status {
+        Some(status) => Ok(status),
+        None => Err(format!("task {task_id} not found")),
+    }
+}
+
 pub fn delete_task(conn: &Connection, id: i64) -> Result<(), String> {
     conn.execute("DELETE FROM tasks WHERE id = ?1", params![id])
         .map_err(|e| e.to_string())?;
