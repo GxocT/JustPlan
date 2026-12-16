@@ -267,6 +267,13 @@ fn call(state: &ServerState, operation: &str, args: &Map<String, Value>) -> Resu
             let id = arg_str(args, "id")?;
             db.with(|conn| json(task_messages::mark_answered(conn, &id)?))
         }
+        // Task-scoped resolution: a delivered reply closes every pending ask
+        // question of the task in one atomic statement. Like the other
+        // thread rows it leaves the revision alone.
+        "task_message_resolve_asks" => {
+            let task_id = arg_id(args, "task_id")?;
+            db.with(|conn| json(task_messages::resolve_pending_asks(conn, task_id)?))
+        }
         // The ask lifecycle's reads: one row by id (the answer command
         // resolves the question's task before sending) and the pending set
         // (the execution-status derivation). Both reads leave the revision
@@ -1095,6 +1102,125 @@ mod tests {
         );
         assert_eq!(marked, json!(false));
         // The marking is thread state, not a planner change.
+        assert_eq!(state.db.with(revision::current).unwrap(), revision_before);
+
+        handle.stop();
+    }
+
+    #[test]
+    fn resolving_asks_is_task_scoped_and_reads_repair_stale_questions() {
+        let (handle, state) = serve("api-resolve-asks");
+        let addr = handle.addr();
+        let (_, project) = post(addr, "project_add", json!({ "name": "Garden" }));
+        let project_id = project["id"].as_i64().unwrap();
+        let add_task = |title: &str| {
+            let (status, task) = post(
+                addr,
+                "task_add",
+                json!({ "project_id": project_id, "status": "propose", "title": title, "description": "D" }),
+            );
+            assert!(status.starts_with("HTTP/1.1 200"), "{status}: {task}");
+            task["id"].as_i64().unwrap()
+        };
+        let task_a = add_task("A");
+        let task_b = add_task("B");
+        let task_c = add_task("C");
+        let task_d = add_task("D");
+        let revision_before = state.db.with(revision::current).unwrap();
+        let append = |task_id: i64, role: &str, kind: &str, text: &str| {
+            let (status, row) = post(
+                addr,
+                "task_message_append",
+                json!({ "task_id": task_id, "role": role, "kind": kind, "text": text }),
+            );
+            assert!(status.starts_with("HTTP/1.1 200"), "{status}: {row}");
+            row["id"].as_str().unwrap().to_string()
+        };
+
+        let _ = append(task_a, "agent", "ask_question", "First?");
+        let second_a = append(task_a, "agent", "ask_question", "Second?");
+        let _ = append(task_b, "agent", "ask_question", "Other?");
+        // Resolve all pending asks of task A in one call; a repeat finds none.
+        let (status, resolved) = post(
+            addr,
+            "task_message_resolve_asks",
+            json!({ "task_id": task_a }),
+        );
+        assert!(status.starts_with("HTTP/1.1 200"), "{status}: {resolved}");
+        assert_eq!(resolved, json!(2));
+        let (_, resolved) = post(
+            addr,
+            "task_message_resolve_asks",
+            json!({ "task_id": task_a }),
+        );
+        assert_eq!(resolved, json!(0));
+        let (_, listed) = post(addr, "task_message_list", json!({ "task_id": task_a }));
+        assert!(listed
+            .as_array()
+            .unwrap()
+            .iter()
+            .all(|row| row["answeredAt"].as_i64().is_some()));
+        assert_eq!(
+            listed
+                .as_array()
+                .unwrap()
+                .iter()
+                .find(|row| row["id"] == json!(second_a))
+                .unwrap()["answeredAt"]
+                .as_i64()
+                .unwrap()
+                > 0,
+            true
+        );
+        // Task B is untouched: still pending and still markable one row at a
+        // time through the unchanged single-id operation.
+        let (_, pending) = post(addr, "task_message_pending_ask_tasks", json!({}));
+        assert_eq!(pending, json!([task_b]));
+        let (_, listed) = post(addr, "task_message_list", json!({ "task_id": task_b }));
+        let other_id = listed[0]["id"].as_str().unwrap().to_string();
+        assert_eq!(listed[0]["answeredAt"], json!(null));
+        let (_, marked) = post(
+            addr,
+            "task_message_mark_answered",
+            json!({ "id": other_id }),
+        );
+        assert_eq!(marked, json!(true));
+
+        // Thread reads repair a stale ask followed by a delivered prompt and
+        // keep a genuinely latest question pending.
+        let stale_c = append(task_c, "agent", "ask_question", "Stale?");
+        let _ = append(task_c, "user", "prompt", "follow-up");
+        let latest_c = append(task_c, "agent", "ask_question", "Latest?");
+        let (_, listed) = post(addr, "task_message_list", json!({ "task_id": task_c }));
+        let stale_row = listed
+            .as_array()
+            .unwrap()
+            .iter()
+            .find(|row| row["id"] == json!(stale_c))
+            .unwrap();
+        assert!(stale_row["answeredAt"].as_i64().unwrap() > 0);
+        let latest_row = listed
+            .as_array()
+            .unwrap()
+            .iter()
+            .find(|row| row["id"] == json!(latest_c))
+            .unwrap();
+        assert_eq!(latest_row["answeredAt"], json!(null));
+
+        // Pending derivation repairs without the thread ever being opened.
+        let stale_d = append(task_d, "agent", "ask_question", "Stale?");
+        let _ = append(task_d, "user", "prompt", "follow-up");
+        let (_, pending) = post(addr, "task_message_pending_ask_tasks", json!({}));
+        assert_eq!(pending, json!([task_c]));
+        let (_, listed) = post(addr, "task_message_list", json!({ "task_id": task_d }));
+        let stale_row = listed
+            .as_array()
+            .unwrap()
+            .iter()
+            .find(|row| row["id"] == json!(stale_d))
+            .unwrap();
+        assert!(stale_row["answeredAt"].as_i64().unwrap() > 0);
+        // Resolution and repair are thread state, not planner changes.
         assert_eq!(state.db.with(revision::current).unwrap(), revision_before);
 
         handle.stop();

@@ -680,6 +680,7 @@ fn agent_dispatch(
                 registration,
                 task_id,
                 &prompt_text,
+                &state.attention,
                 &state.agent_in_flight,
             )
         },
@@ -701,7 +702,13 @@ fn agent_send_follow_up(
         &state.server,
         || crate::opencode::service::registration_path().map_err(|error| error.to_string()),
         |registration| {
-            agent_dispatch::send_follow_up(&state.server, registration, task_id, &text)
+            agent_dispatch::send_follow_up(
+                &state.server,
+                registration,
+                task_id,
+                &text,
+                &state.attention,
+            )
         },
     )
 }

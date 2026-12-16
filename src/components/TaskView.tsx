@@ -23,8 +23,8 @@ interface TaskViewProps {
   // requests render as question messages in the thread. Absent while the
   // integration is off or the state has not resolved.
   agentStatus?: AgentStatusDto;
-  // Re-resolves the agent statuses after a question's reply was applied.
-  onPermissionsChanged(): void;
+  // Re-resolves the agent statuses after a delivered agent-chat action.
+  onStatusRefresh(): void;
 }
 
 type Tab = "description" | "agent";
@@ -78,7 +78,7 @@ export function TaskView({
   onDelete,
   onDataChanged,
   agentStatus,
-  onPermissionsChanged,
+  onStatusRefresh,
 }: TaskViewProps) {
   const t = useT();
   const dialogRef = useRef<HTMLDialogElement>(null);
@@ -389,7 +389,7 @@ export function TaskView({
           <AgentChat
             taskId={task.id}
             agentStatus={agentStatus}
-            onPermissionsChanged={onPermissionsChanged}
+            onStatusRefresh={onStatusRefresh}
           />
         </div>
       )}

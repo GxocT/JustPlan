@@ -472,6 +472,9 @@ export default function App() {
         delete next[taskId];
         return next;
       });
+      // A successful dispatch closes any abandoned question: refresh the
+      // card's status right away instead of waiting for the next event.
+      refreshAgentStatuses();
     } catch (error) {
       console.error("agent dispatch rejected", error);
       setAgentErrors((prev) => ({
@@ -481,11 +484,13 @@ export default function App() {
     } finally {
       dispatchInFlight.current.delete(taskId);
     }
-  }, []);
+  }, [refreshAgentStatuses]);
 
   const interruptTask = useCallback(async (taskId: number) => {
     try {
       await api.agentInterrupt(taskId);
+      // A successful interrupt resolves pending questions: refresh now.
+      refreshAgentStatuses();
     } catch (error) {
       console.error("agent interrupt rejected", error);
       setAgentErrors((prev) => ({
@@ -493,7 +498,7 @@ export default function App() {
         [taskId]: error instanceof Error ? error.message : String(error),
       }));
     }
-  }, []);
+  }, [refreshAgentStatuses]);
 
   // The approval overlay's decision. Applied and stale both resolve as
   // success — the resync closes the overlay and updates the card; a failed
@@ -912,7 +917,7 @@ export default function App() {
           onDelete={deleteDetailTask}
           onDataChanged={onDataChanged}
           agentStatus={agentStatuses[detail.task.id]}
-          onPermissionsChanged={refreshAgentStatuses}
+          onStatusRefresh={refreshAgentStatuses}
         />
       ))}
       {/* Off omits the approval control: no session is tracked, so no request

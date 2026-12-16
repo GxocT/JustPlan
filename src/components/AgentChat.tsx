@@ -9,10 +9,11 @@ interface AgentChatProps {
   // thread as question messages with their inline controls. Absent while the
   // integration is off or the state has not resolved.
   agentStatus: AgentStatusDto | undefined;
-  // Called after a question's reply was applied or an ask question was
-  // answered: the parent re-resolves the statuses, which retires the
-  // question and moves the card back to its session-derived state.
-  onPermissionsChanged(): void;
+  // Called after a user action was delivered (permission reply, ask answer
+  // or composer follow-up): the parent re-resolves the statuses, which
+  // retires the question and moves the card back to its session-derived
+  // state.
+  onStatusRefresh(): void;
 }
 
 // The Agent tab's chat: the task's thread with role and time per message,
@@ -22,7 +23,7 @@ interface AgentChatProps {
 // thread reads from the local database — it stays readable without the
 // service — while sending requires it and its refusal shows here without
 // touching the thread.
-export function AgentChat({ taskId, agentStatus, onPermissionsChanged }: AgentChatProps) {
+export function AgentChat({ taskId, agentStatus, onStatusRefresh }: AgentChatProps) {
   const { t, localeTag } = useI18n();
   const [messages, setMessages] = useState<TaskMessageDto[]>([]);
   const [draft, setDraft] = useState("");
@@ -105,6 +106,9 @@ export function AgentChat({ taskId, agentStatus, onPermissionsChanged }: AgentCh
       setDraft("");
       setSendError(null);
       await refresh();
+      // A delivered reply resolves every pending ask question of the task:
+      // refresh the card back to its session-derived status immediately.
+      onStatusRefresh();
     } catch (error) {
       // Undeliverable: the error shows and the thread stays unchanged —
       // the send never entered it (spec).
@@ -121,7 +125,7 @@ export function AgentChat({ taskId, agentStatus, onPermissionsChanged }: AgentCh
     try {
       await api.agentReplyPermission(taskId, requestId, allow);
       // Applied or stale alike: the parent's resync retires the question.
-      onPermissionsChanged();
+      onStatusRefresh();
     } catch (error) {
       console.error("permission reply rejected", error);
     } finally {
@@ -130,9 +134,9 @@ export function AgentChat({ taskId, agentStatus, onPermissionsChanged }: AgentCh
   }
 
   // The ask lifecycle's answer: the text goes out through the follow-up
-  // route and the question is marked answered only once the delivery
-  // succeeded. An undeliverable answer leaves the question pending with the
-  // error visible (spec); a delivered one clears the control and the parent
+  // route and every pending question is resolved only once the delivery
+  // succeeded. An undeliverable answer leaves questions pending with the
+  // error visible (spec); a delivered one clears the controls and the parent
   // resyncs the card back to its session-derived state.
   async function answer(questionId: string, event: React.FormEvent) {
     event.preventDefault();
@@ -148,7 +152,7 @@ export function AgentChat({ taskId, agentStatus, onPermissionsChanged }: AgentCh
         return next;
       });
       await refresh();
-      onPermissionsChanged();
+      onStatusRefresh();
     } catch (error) {
       console.error("answer rejected", error);
       setAnswerError(t("detail.agent.answerError"));
