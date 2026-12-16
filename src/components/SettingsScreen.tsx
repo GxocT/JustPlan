@@ -38,8 +38,6 @@ interface SettingsScreenProps {
   // deployment mode, the unavailable state and the update-required state
   // from it.
   serverStatus: ServerStatusDto | null;
-  agentPrompt: string;
-  onAgentPromptChange(value: string): void;
   // The Agent Integration group: the stored preference pair, the most recent
   // connection test result and its busy state, owned by App so the board
   // gating reads the same source.
@@ -58,8 +56,6 @@ export function SettingsScreen({
   onLanguageChange,
   databasePath,
   serverStatus,
-  agentPrompt,
-  onAgentPromptChange,
   integration,
   connection,
   testing,
@@ -445,26 +441,6 @@ export function SettingsScreen({
                   </div>
                 </div>
               </fieldset>
-              <div className="min-w-0">
-                <label
-                  htmlFor="agent-prompt-template"
-                  className="mb-2 block text-xs font-medium text-muted"
-                >
-                  {t("settings.mcp.promptLabel")}
-                </label>
-                {/* The template is user data: every change persists immediately
-                    (no save action) and the rendered command is never localized. */}
-                <textarea
-                  id="agent-prompt-template"
-                  value={agentPrompt}
-                  aria-describedby="agent-prompt-hint"
-                  onChange={(e) => onAgentPromptChange(e.target.value)}
-                  className="w-full resize-y rounded-lg border border-line bg-input px-3 py-2 text-sm text-ink"
-                />
-                <p id="agent-prompt-hint" className="mt-1 text-xs text-muted">
-                  {t("settings.mcp.promptHint")}
-                </p>
-              </div>
             </div>
           </>
         )}

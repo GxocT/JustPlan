@@ -1,7 +1,6 @@
 import { useCallback, useEffect, useMemo, useRef, useState } from "react";
 import {
   api,
-  DEFAULT_AGENT_PROMPT,
   onAgentEvent,
   onMcpChanged,
   onServerState,
@@ -34,13 +33,6 @@ type View = "board" | "settings";
 
 function allTasks(board: BoardDto): TaskDto[] {
   return board.columns.flatMap((column) => column.tasks);
-}
-
-// Sanitize-on-load for the agent prompt template: a missing or empty stored
-// value falls back to the built-in English default, the same pattern the clamp
-// settings use (documented defaults win over a broken or absent row).
-function storedAgentPrompt(stored: string | null): string {
-  return stored === null || stored === "" ? DEFAULT_AGENT_PROMPT : stored;
 }
 
 // Local mirror of the backend's move-with-renumbering, so an optimistically
@@ -88,7 +80,6 @@ export default function App() {
   const themeExplicit = useRef(false);
   const [detail, setDetail] = useState<DetailState | null>(null);
   const [scrollToTaskId, setScrollToTaskId] = useState<number | null>(null);
-  const [agentPrompt, setAgentPrompt] = useState(DEFAULT_AGENT_PROMPT);
   const [nameDialogOpen, setNameDialogOpen] = useState(false);
   const [settingsProjectId, setSettingsProjectId] = useState<number | null>(null);
   const [view, setView] = useState<View>("board");
@@ -99,8 +90,8 @@ export default function App() {
   // event; the initial snapshot is read once on mount.
   const [serverStatus, setServerStatus] = useState<ServerStatusDto | null>(null);
   // The startup load failed because the server was away: the reconnect
-  // re-runs the full load, because the stored language, theme and prompts
-  // never reached the UI the first time.
+  // re-runs the full load, because the stored language and theme never
+  // reached the UI the first time.
   const startupLoadFailed = useRef(false);
   // The resolved agent state of every mapped task, keyed by task id: the
   // board-load fetch is the baseline, the `agent-event` stream keeps it live.
@@ -130,13 +121,6 @@ export default function App() {
     setActiveProjectId(id);
     setView("board");
     void api.setSetting(SETTINGS_KEYS.lastActiveProject, String(id));
-  }, []);
-
-  // The agent prompt template persists immediately on change, like every other
-  // setting — there is no save action.
-  const changeAgentPrompt = useCallback((value: string) => {
-    setAgentPrompt(value);
-    void api.setSetting(SETTINGS_KEYS.agentPrompt, value);
   }, []);
 
   // The one-shot connection test: a second activation while a test runs is
@@ -214,14 +198,12 @@ export default function App() {
           lastActive,
           storedLanguage,
           info,
-          agentPromptStored,
           integrationStored,
         ] = await Promise.all([
           api.listProjects(),
           api.getSetting(SETTINGS_KEYS.lastActiveProject),
           api.getSetting(SETTINGS_KEYS.language),
           api.getDatabaseInfo(),
-          api.getSetting(SETTINGS_KEYS.agentPrompt),
           api.agentIntegrationStatus(),
         ]);
         if (storedLanguage === "en" || storedLanguage === "ru") {
@@ -229,7 +211,6 @@ export default function App() {
         }
         setProjects(list);
         setDbInfo(info);
-        setAgentPrompt(storedAgentPrompt(agentPromptStored));
         setIntegration(integrationStored);
         // Starting with the integration on runs the connection test once, so
         // the indicator reflects reality without an extra activation.
@@ -517,7 +498,6 @@ export default function App() {
       lastActive,
       storedLanguage,
       storedTheme,
-      agentPromptStored,
       integrationStored,
     ] = await Promise.all([
       api.getDatabaseInfo(),
@@ -525,12 +505,10 @@ export default function App() {
       api.getSetting(SETTINGS_KEYS.lastActiveProject),
       api.getSetting(SETTINGS_KEYS.language),
       api.getSetting(SETTINGS_KEYS.theme),
-      api.getSetting(SETTINGS_KEYS.agentPrompt),
       api.agentIntegrationStatus(),
     ]);
     setDbInfo(info);
     setProjects(list);
-    setAgentPrompt(storedAgentPrompt(agentPromptStored));
     // The integration choice belongs to the database just loaded: the new
     // one's stored preference replaces the old, and the indicator follows —
     // on runs the test once like startup does, off clears the stale claim.
@@ -565,8 +543,8 @@ export default function App() {
   // The server connection is a live surface: the backend pushes every
   // change (`server:state` event) and the initial snapshot is read once.
   // A reconnect after a failed startup re-runs the full load — the stored
-  // language, theme and prompts never reached the UI the first time. An
-  // ordinary reconnect while the data is up is already covered by the
+  // language and theme never reached the UI the first time. An ordinary
+  // reconnect while the data is up is already covered by the
   // `mcp:changed` invalidation the revision poll emits.
   useEffect(() => {
     void api.serverStatus().then(setServerStatus);
@@ -780,8 +758,6 @@ export default function App() {
             onLanguageChange={changeLanguage}
             databasePath={dbInfo?.path ?? ""}
             serverStatus={serverStatus}
-            agentPrompt={agentPrompt}
-            onAgentPromptChange={changeAgentPrompt}
             integration={integration}
             connection={connection}
             testing={testing}
@@ -795,7 +771,6 @@ export default function App() {
               <Board
                 board={board}
                 projectName={activeProjectName}
-                agentPrompt={agentPrompt}
                 agentIntegrationEnabled={integration.enabled}
                 agentStatuses={agentStatuses}
                 agentErrors={agentErrors}

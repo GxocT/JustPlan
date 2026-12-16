@@ -112,37 +112,18 @@ export function CloseIcon({ className }: IconProps) {
   );
 }
 
-// The agent button's mark: a rounded square with "AI" inside and a "+" badge
-// at the top-right corner. The frame is open where the badge mounts, so the
-// strokes never overlap. Thin strokes and light letters keep it legible small.
-export function AgentIcon({ className }: IconProps) {
+// The Play control's right-pointing triangle, in the same 16x16 line style as
+// the other board icons.
+export function PlayIcon({ className }: IconProps) {
   return (
     <svg viewBox="0 0 16 16" className={className} aria-hidden="true">
       <path
-        d="M8.6 4H5A3 3 0 0 0 2 7v4a3 3 0 0 0 3 3h4a3 3 0 0 0 3-3V7.4"
+        d="M5 3.2 12.4 8 5 12.8V3.2Z"
         fill="none"
         stroke="currentColor"
-        strokeWidth="1.1"
-        strokeLinecap="round"
+        strokeWidth="1.6"
+        strokeLinejoin="round"
       />
-      <path
-        d="M10.9 4h2.2M12 2.9v2.2"
-        fill="none"
-        stroke="currentColor"
-        strokeWidth="1.1"
-        strokeLinecap="round"
-      />
-      <text
-        x="7"
-        y="11.1"
-        textAnchor="middle"
-        fontFamily="'Segoe UI',system-ui,sans-serif"
-        fontSize="6"
-        fontWeight="400"
-        fill="currentColor"
-      >
-        AI
-      </text>
     </svg>
   );
 }

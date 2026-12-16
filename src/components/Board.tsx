@@ -13,7 +13,6 @@ import {
 } from "@dnd-kit/core";
 import { SortableContext, useSortable, verticalListSortingStrategy } from "@dnd-kit/sortable";
 import { CSS } from "@dnd-kit/utilities";
-import { DEFAULT_AGENT_PROMPT } from "../api";
 import { renderAgentPrompt } from "../agentPrompt";
 import { phaseContract } from "../phaseContracts";
 import { hasMessageKey, t } from "../i18n";
@@ -24,15 +23,13 @@ import type {
   TaskDto,
 } from "../types";
 import { cn } from "../utils";
-import { AgentIcon, CheckIcon, ChevronIcon, PlusIcon, StopIcon } from "./Icons";
+import { ChevronIcon, PlayIcon, PlusIcon, StopIcon } from "./Icons";
 
 interface BoardProps {
   board: BoardDto;
   projectName: string;
-  agentPrompt: string;
-  // The stored integration preference: off keeps the robot button with a
-  // Copy-only menu and omits the interrupt control — running sessions are
-  // not tracked while off.
+  // The stored integration preference: off omits the card agent control and
+  // the interrupt control — running sessions are not tracked while off.
   agentIntegrationEnabled: boolean;
   // The resolved agent state of every mapped task, keyed by task id; the
   // cards read their own entry. Fed by `agent_statuses` on board load and
@@ -333,18 +330,14 @@ interface BoardDragGesture {
 
 // The open board context menu: which column it belongs to and, for the card
 // variant, which card. Null while closed; the popover itself stays mounted.
-// `agent` marks the card robot-button variant: one popover, two item sets —
-// Copy/Execute for the agent menu, Create/Delete for the right-click menu.
 interface MenuState {
   status: string;
   taskId: number | null;
-  agent: boolean;
 }
 
 export function Board({
   board,
   projectName,
-  agentPrompt,
   agentIntegrationEnabled,
   agentStatuses,
   agentErrors,
@@ -376,12 +369,6 @@ export function Board({
   const menuAnchorRef = useRef<HTMLSpanElement>(null);
   const menuPopoverRef = useRef<HTMLDivElement>(null);
   const [menu, setMenu] = useState<MenuState | null>(null);
-  // The card whose agent button shows its check-mark confirmation; one
-  // board-level timer means a repeated copy restarts the window instead of
-  // stacking timers.
-  const [copiedTaskId, setCopiedTaskId] = useState<number | null>(null);
-  const copyTimer = useRef<number | undefined>(undefined);
-  useEffect(() => () => window.clearTimeout(copyTimer.current), []);
   useEffect(
     () => () => {
       settleRef.current?.();
@@ -720,58 +707,19 @@ export function Board({
     settleBoardDrag(el, gesture.startIndex);
   }
 
-  function copyAgentPrompt(task: TaskDto) {
-    const command = renderAgentPrompt(agentPrompt, DEFAULT_AGENT_PROMPT, task, projectName);
-    navigator.clipboard.writeText(command).then(
-      () => {
-        window.clearTimeout(copyTimer.current);
-        setCopiedTaskId(task.id);
-        copyTimer.current = window.setTimeout(() => setCopiedTaskId(null), 1000);
-      },
-      (error: unknown) => {
-        // The check-mark confirms success only; a denied write stays in the log.
-        console.error("agent prompt copy rejected", error);
-      },
-    );
-  }
-
-  // The Execute menu item's activation: a busy session ignores it (spec),
-  // and the in-flight guard for the request window itself lives in App. The
-  // prompt renders from the phase contract of the task's status; a status
-  // without a contract is gated the same way the backend gate is.
+  // The Play control's activation: a busy session ignores it (spec), and the
+  // in-flight guard for the request window itself lives in App. The prompt
+  // renders from the phase contract of the task's status; a status without a
+  // contract is gated the same way the backend gate is.
   function dispatchAgent(task: TaskDto) {
     if (agentBusy(agentStatuses[task.id])) return;
     const contract = phaseContract(task.status);
     if (contract === undefined) return;
-    const promptText = renderAgentPrompt(contract, contract, task, projectName);
+    const promptText = renderAgentPrompt(contract, task, projectName);
     onAgentDispatch(task.id, promptText);
   }
 
-  // The task the open menu points to; undefined while the menu is closed or
-  // the card is gone from the board.
-  function findMenuTask(menu: MenuState | null): TaskDto | undefined {
-    if (menu?.taskId == null) return undefined;
-    return board.columns
-      .flatMap((column) => column.tasks)
-      .find((task) => task.id === menu.taskId);
-  }
-
-  // Execute is offered only while the integration is on and the open menu's
-  // task carries a dispatch phase contract (design D4) — the same five-key
-  // set the backend gate enforces. A status without a contract keeps the
-  // menu Copy-only, exactly like the disabled integration.
-  const menuTask = findMenuTask(menu);
-  const executeVisible =
-    agentIntegrationEnabled &&
-    menuTask !== undefined &&
-    phaseContract(menuTask.status) !== undefined;
-
-  function openMenu(
-    e: React.MouseEvent,
-    status: string,
-    taskId: number | null,
-    agent = false,
-  ) {
+  function openMenu(e: React.MouseEvent, status: string, taskId: number | null) {
     e.preventDefault();
     // Suppress while a card is in flight: menu and drag would fight the pointer.
     if (activeTask !== null) return;
@@ -789,7 +737,7 @@ export function Board({
       anchor.style.left = `${e.clientX}px`;
       anchor.style.top = `${e.clientY}px`;
     }
-    setMenu({ status, taskId, agent });
+    setMenu({ status, taskId });
     if (popover.matches(":popover-open")) popover.hidePopover();
     popover.showPopover({ source: anchor });
   }
@@ -958,15 +906,13 @@ export function Board({
                   tasks={column.tasks}
                   canAdd={index === 0}
                   landingId={landingId}
-                  copiedTaskId={copiedTaskId}
+                  agentIntegrationEnabled={agentIntegrationEnabled}
                   agentStatuses={agentStatuses}
                   agentErrors={agentErrors}
                   onAddTask={onAddTask}
                   onOpenTask={guardedOpen}
-                  onAgentMenu={(task, e) => openMenu(e, task.status, task.id, true)}
-                  // Off omits the interrupt control: the record is cleared, so no
-                  // session is tracked, and the control must not appear either.
-                  onAgentInterrupt={agentIntegrationEnabled ? onAgentInterrupt : undefined}
+                  onAgentPlay={dispatchAgent}
+                  onAgentInterrupt={onAgentInterrupt}
                   onColumnMenu={(e) => openMenu(e, column.status, null)}
                   onCardMenu={(e, taskId) => openMenu(e, column.status, taskId)}
                 />
@@ -1009,87 +955,48 @@ export function Board({
         <div
           {...({ focusgroup: "menu nomemory" } as object)}
           role="menu"
-          aria-label={t(menu?.agent ? "board.agent.menu.label" : "board.menu.label")}
+          aria-label={t("board.menu.label")}
         >
-          {menu?.agent ? (
-            <>
-              {/* The agent menu: Copy first, Execute second, on the same
-                  popover machinery as the right-click menu. The click closes
-                  the menu before the action runs; a busy session ignores
-                  Execute inside the handler. */}
-              <button
-                type="button"
-                role="menuitem"
-                className="block w-full rounded-lg px-3 py-1.5 text-left text-sm text-ink hover:bg-sunken"
-                onClick={() => {
-                  const task = findMenuTask(menu);
-                  closeMenu();
-                  if (task) copyAgentPrompt(task);
-                }}
-              >
-                {t("board.agent.menu.copy")}
-              </button>
-              {/* Off or a status without a contract hides Execute: Copy
-                  stays available, dispatch does not. */}
-              {executeVisible && (
-                <button
-                  type="button"
-                  role="menuitem"
-                  className="block w-full rounded-lg px-3 py-1.5 text-left text-sm text-ink hover:bg-sunken"
-                  onClick={() => {
-                    const task = findMenuTask(menu);
-                    closeMenu();
-                    if (task) dispatchAgent(task);
-                  }}
-                >
-                  {t("board.agent.menu.execute")}
-                </button>
-              )}
-            </>
-          ) : (
-            <>
-              {/* The card tap opens the detail; the menu keeps Edit for the
-                  keyboard path. Column menus keep Create only. */}
-              {menu?.taskId != null && (
-                <button
-                  type="button"
-                  role="menuitem"
-                  className="block w-full rounded-lg px-3 py-1.5 text-left text-sm text-ink hover:bg-sunken"
-                  onClick={() => {
-                    const taskId = menu.taskId;
-                    closeMenu();
-                    if (taskId != null) onOpenTask(taskId);
-                  }}
-                >
-                  {t("board.menu.edit")}
-                </button>
-              )}
-              <button
-                type="button"
-                role="menuitem"
-                className="block w-full rounded-lg px-3 py-1.5 text-left text-sm text-ink hover:bg-sunken"
-                onClick={() => {
-                  if (!menu) return;
-                  closeMenu();
-                  onAddTask(menu.status);
-                }}
-              >
-                {t("board.menu.create")}
-              </button>
-              {menu?.taskId != null && (
-                <button
-                  type="button"
-                  role="menuitem"
-                  className="block w-full rounded-lg px-3 py-1.5 text-left text-sm font-medium text-danger hover:bg-sunken"
-                  onClick={() => {
-                    closeMenu();
-                    onMenuDelete(menu.taskId as number);
-                  }}
-                >
-                  {t("board.menu.delete")}
-                </button>
-              )}
-            </>
+          {/* The card tap opens the detail; the menu keeps Edit for the
+              keyboard path. Column menus keep Create only. */}
+          {menu?.taskId != null && (
+            <button
+              type="button"
+              role="menuitem"
+              className="block w-full rounded-lg px-3 py-1.5 text-left text-sm text-ink hover:bg-sunken"
+              onClick={() => {
+                const taskId = menu.taskId;
+                closeMenu();
+                if (taskId != null) onOpenTask(taskId);
+              }}
+            >
+              {t("board.menu.edit")}
+            </button>
+          )}
+          <button
+            type="button"
+            role="menuitem"
+            className="block w-full rounded-lg px-3 py-1.5 text-left text-sm text-ink hover:bg-sunken"
+            onClick={() => {
+              if (!menu) return;
+              closeMenu();
+              onAddTask(menu.status);
+            }}
+          >
+            {t("board.menu.create")}
+          </button>
+          {menu?.taskId != null && (
+            <button
+              type="button"
+              role="menuitem"
+              className="block w-full rounded-lg px-3 py-1.5 text-left text-sm font-medium text-danger hover:bg-sunken"
+              onClick={() => {
+                closeMenu();
+                onMenuDelete(menu.taskId as number);
+              }}
+            >
+              {t("board.menu.delete")}
+            </button>
           )}
         </div>
       </div>
@@ -1113,6 +1020,7 @@ export function Board({
                 buttons render inert because the handlers are omitted. */}
             <TaskCardSurface
               task={activeTask}
+              agentIntegrationEnabled={agentIntegrationEnabled}
               agentStatus={agentStatuses[activeTask.id]}
               agentError={agentErrors[activeTask.id]}
             />
@@ -1131,14 +1039,14 @@ interface ColumnProps {
   tasks: TaskDto[];
   canAdd: boolean;
   landingId: number | null;
-  copiedTaskId: number | null;
+  agentIntegrationEnabled: boolean;
   agentStatuses: Record<number, AgentStatusDto>;
   agentErrors: Record<number, string>;
   onAddTask(status: string): void;
   // A card tap opens the task detail through this handler.
   onOpenTask(taskId: number): void;
-  onAgentMenu(task: TaskDto, e: React.MouseEvent): void;
-  // Omitted while the integration is off — no session is tracked.
+  onAgentPlay(task: TaskDto): void;
+  // Interrupts a running session from the status-row STOP control.
   onAgentInterrupt?: (taskId: number) => void;
   onColumnMenu(e: React.MouseEvent): void;
   onCardMenu(e: React.MouseEvent, taskId: number): void;
@@ -1151,12 +1059,12 @@ function BoardColumn({
   tasks,
   canAdd,
   landingId,
-  copiedTaskId,
+  agentIntegrationEnabled,
   agentStatuses,
   agentErrors,
   onAddTask,
   onOpenTask,
-  onAgentMenu,
+  onAgentPlay,
   onAgentInterrupt,
   onColumnMenu,
   onCardMenu,
@@ -1229,11 +1137,13 @@ function BoardColumn({
                 key={task.id}
                 task={task}
                 isLanding={task.id === landingId}
-                agentChecked={task.id === copiedTaskId}
+                agentIntegrationEnabled={agentIntegrationEnabled}
                 agentStatus={agentStatuses[task.id]}
                 agentError={agentErrors[task.id]}
-                onAgentMenu={(e) => onAgentMenu(task, e)}
-                onAgentInterrupt={onAgentInterrupt}
+                onAgentPlay={() => onAgentPlay(task)}
+                onAgentInterrupt={
+                  onAgentInterrupt ? () => onAgentInterrupt(task.id) : undefined
+                }
                 onOpen={() => onOpenTask(task.id)}
                 onMenu={(e) => onCardMenu(e, task.id)}
               />
@@ -1249,12 +1159,12 @@ interface CardProps {
   task: TaskDto;
   // Hidden (but still laid out) while the drag preview flies into its slot.
   isLanding?: boolean;
-  agentChecked: boolean;
+  agentIntegrationEnabled: boolean;
   agentStatus?: AgentStatusDto;
   agentError?: string;
-  onAgentMenu(e: React.MouseEvent): void;
-  // Omitted while the integration is off — no session is tracked.
-  onAgentInterrupt?: (taskId: number) => void;
+  onAgentPlay(): void;
+  // Omitted in the inert drag preview copy.
+  onAgentInterrupt?(): void;
   onOpen(): void;
   onMenu(e: React.MouseEvent): void;
 }
@@ -1265,46 +1175,41 @@ interface CardProps {
 // detail view.
 interface TaskCardSurfaceProps {
   task: TaskDto;
-  // Agent wiring; the drag preview copy omits the handlers, so the button
-  // renders for visual parity but stays inert.
-  agentChecked?: boolean;
-  onAgentMenu?(e: React.MouseEvent): void;
-  onAgentInterrupt?(taskId: number): void;
+  agentIntegrationEnabled: boolean;
   // The execution display; the preview passes it for parity without handlers.
   agentStatus?: AgentStatusDto;
   agentError?: string;
+  // Agent wiring; the drag preview copy omits the handlers, so the control
+  // renders for visual parity but stays inert.
+  onAgentPlay?(): void;
+  onAgentInterrupt?(): void;
 }
 
 function TaskCardSurface({
   task,
-  agentChecked = false,
-  onAgentMenu,
-  onAgentInterrupt,
+  agentIntegrationEnabled,
   agentStatus,
   agentError,
+  onAgentPlay,
+  onAgentInterrupt,
 }: TaskCardSurfaceProps) {
   const view = agentView(agentStatus, agentError);
-  const running = view.state === "running";
+  // Running precedes the contract gate: STOP must stay available to interrupt
+  // a run even when the card sits in a contractless status. Integration off
+  // removes the control in every state.
+  const control = !agentIntegrationEnabled
+    ? null
+    : view.state === "running"
+      ? "stop"
+      : phaseContract(task.status) !== undefined
+        ? "play"
+        : null;
   return (
     <>
       <div className="-mx-3 -mt-3 flex items-center gap-2 border-b border-line bg-sunken px-3 py-1.5 text-sm font-semibold text-ink">
         <span className="min-w-0 flex-1 break-words">{task.title}</span>
-        {running && onAgentInterrupt && (
-          <button
-            type="button"
-            aria-label={t("board.agent.interrupt")}
-            onPointerDown={(e) => e.stopPropagation()}
-            onClick={(e) => {
-              e.stopPropagation();
-              onAgentInterrupt(task.id);
-            }}
-            className="grid size-7 shrink-0 cursor-pointer place-items-center rounded-lg text-danger hover:bg-raised"
-          >
-            <StopIcon className="size-5" />
-          </button>
-        )}
       </div>
-      <div className="flex h-[26px] items-center gap-1.5 px-3">
+      <div className="-mx-3 flex h-[26px] items-center gap-1.5 px-3">
         <span
           aria-hidden="true"
           className={cn("size-1.5 shrink-0 rounded-full", AGENT_DOT_CLASSES[view.state])}
@@ -1320,28 +1225,35 @@ function TaskCardSurface({
         >
           {view.label}
         </span>
-        {/* The agent control lives in the status row, pinned right, in every
-            agent state. The check-mark confirms a copy for the same 1000ms
-            window the old copy button used; the preview copy renders the
-            button inert. */}
-        <button
-          type="button"
-          aria-label={t("board.agent.menu.label")}
-          // The pointer press must not reach the card's drag listeners, and the
-          // click must not open the task detail.
-          onPointerDown={(e) => e.stopPropagation()}
-          onClick={(e) => {
-            e.stopPropagation();
-            onAgentMenu?.(e);
-          }}
-          className="ml-auto grid size-6 shrink-0 cursor-pointer place-items-center rounded-lg text-muted hover:bg-raised hover:text-ink"
-        >
-          {agentChecked ? (
-            <CheckIcon className="size-5" />
-          ) : (
-            <AgentIcon className="size-5" />
-          )}
-        </button>
+        {/* The single agent control lives at the right end of the status row:
+            PLAY dispatches directly, STOP replaces it while a session runs.
+            The preview copy renders the mark inert. */}
+        {control && (
+          <button
+            type="button"
+            aria-label={
+              control === "stop" ? t("board.agent.interrupt") : t("board.agent.play")
+            }
+            // The pointer press must not reach the card's drag listeners, and
+            // the click must not open the task detail.
+            onPointerDown={(e) => e.stopPropagation()}
+            onClick={(e) => {
+              e.stopPropagation();
+              if (control === "stop") onAgentInterrupt?.();
+              else onAgentPlay?.();
+            }}
+            className={cn(
+              "ml-auto grid size-6 shrink-0 cursor-pointer place-items-center rounded-lg hover:bg-sunken",
+              control === "stop" ? "text-danger" : "text-muted hover:text-ink",
+            )}
+          >
+            {control === "stop" ? (
+              <StopIcon className="size-5" />
+            ) : (
+              <PlayIcon className="size-5" />
+            )}
+          </button>
+        )}
       </div>
     </>
   );
@@ -1350,10 +1262,10 @@ function TaskCardSurface({
 function TaskCard({
   task,
   isLanding = false,
-  agentChecked,
+  agentIntegrationEnabled,
   agentStatus,
   agentError,
-  onAgentMenu,
+  onAgentPlay,
   onAgentInterrupt,
   onOpen,
   onMenu,
@@ -1399,10 +1311,10 @@ function TaskCard({
     >
       <TaskCardSurface
         task={task}
-        agentChecked={agentChecked}
+        agentIntegrationEnabled={agentIntegrationEnabled}
         agentStatus={agentStatus}
         agentError={agentError}
-        onAgentMenu={onAgentMenu}
+        onAgentPlay={onAgentPlay}
         onAgentInterrupt={onAgentInterrupt}
       />
     </article>
