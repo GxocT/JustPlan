@@ -2,6 +2,9 @@ const catalog = {
   "rail.addProject": "Add project",
   "rail.settings": "Settings",
   "rail.themeToggle": "Switch light/dark theme",
+  "rail.chipAttention": (name: string, count: string) =>
+    `${name}, ${count} agent notifications`,
+  "taskbar.attentionBadge": (count: string) => `${count} agent notifications`,
   "chip.menu.settings": "Settings",
   "chip.menu.label": (name: string) => `Actions for project ${name}`,
   "column.backlog": "Backlog",

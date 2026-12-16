@@ -35,6 +35,30 @@ pub(crate) enum Round {
     Reload,
 }
 
+/// How one successful poll round feeds the attention sync: the first read
+/// baselines, a connected revision advance is live, the first success after
+/// an outage resyncs, and steady-state rounds do nothing.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) enum SyncMode {
+    None,
+    Baseline,
+    Live,
+    Resync,
+}
+
+/// Classifies the sync mode of a poll round. `was_down` is the outage flag
+/// before this round; unreachable rounds are not successful and yield `None`.
+pub(crate) fn sync_mode(round: &Round, was_down: bool) -> Option<SyncMode> {
+    match round {
+        Round::Unreachable => None,
+        Round::Baseline => Some(SyncMode::Baseline),
+        Round::Reload if was_down => Some(SyncMode::Resync),
+        Round::Reload => Some(SyncMode::Live),
+        Round::Unchanged if was_down => Some(SyncMode::Resync),
+        Round::Unchanged => Some(SyncMode::None),
+    }
+}
+
 /// One poll round: read the server's revision and classify it against the
 /// last seen one. Returns the new baseline and what the round learned. The
 /// first observation only baselines — the UI reads fresh data when it opens.
@@ -90,7 +114,11 @@ fn changed_payload() -> serde_json::Value {
 /// restarted server is noticed. An emit failure is logged, not fatal: a
 /// lost event only delays the next invalidation, the same trade-off the old
 /// MCP handler made.
-pub(crate) fn spawn(app: AppHandle, server: Arc<ServerClient>) {
+pub(crate) fn spawn(
+    app: AppHandle,
+    server: Arc<ServerClient>,
+    sync: impl Fn(SyncMode) + Send + Sync + 'static,
+) {
     std::thread::Builder::new()
         .name("justplan-revision".to_string())
         .spawn(move || {
@@ -101,9 +129,15 @@ pub(crate) fn spawn(app: AppHandle, server: Arc<ServerClient>) {
             loop {
                 let (next, round) = poll_once(&server, last);
                 last = next;
+                let was_down = down;
                 if should_notify(&mut down, &round) {
                     if let Err(error) = app.emit(CHANGED_EVENT, changed_payload()) {
                         eprintln!("revision poll: could not emit {CHANGED_EVENT}: {error}");
+                    }
+                }
+                if let Some(mode) = sync_mode(&round, was_down) {
+                    if !matches!(mode, SyncMode::None) {
+                        sync(mode);
                     }
                 }
                 std::thread::sleep(POLL_INTERVAL);
@@ -189,5 +223,51 @@ mod tests {
 
     fn round_after(down: &mut bool, round: Round) -> bool {
         should_notify(down, &round)
+    }
+
+    #[test]
+    fn sync_modes_classify_baseline_live_resync_and_steady_state() {
+        // First successful read: baseline.
+        assert_eq!(sync_mode(&Round::Baseline, false), Some(SyncMode::Baseline));
+        // Connected revision advance: live.
+        assert_eq!(sync_mode(&Round::Reload, false), Some(SyncMode::Live));
+        // First success after an outage, whether the anchor moved or not.
+        assert_eq!(sync_mode(&Round::Reload, true), Some(SyncMode::Resync));
+        assert_eq!(sync_mode(&Round::Unchanged, true), Some(SyncMode::Resync));
+        // Steady state and failed reads never sync.
+        assert_eq!(sync_mode(&Round::Unchanged, false), Some(SyncMode::None));
+        assert_eq!(sync_mode(&Round::Unreachable, false), None);
+        assert_eq!(sync_mode(&Round::Unreachable, true), None);
+    }
+
+    #[test]
+    fn a_revision_advance_classifies_as_live_against_the_real_server() {
+        let server = TestServer::start("revision-sync-live");
+        let (last, round) = poll_once(&server.client, None);
+        assert_eq!(sync_mode(&round, false), Some(SyncMode::Baseline));
+        let (last, round) = poll_once(&server.client, last);
+        assert_eq!(round, Round::Unchanged);
+        assert_eq!(sync_mode(&round, false), Some(SyncMode::None));
+
+        let db_path = server.dir.join("data").join(justplan_core::db::DB_FILE_NAME);
+        let conn = rusqlite::Connection::open(&db_path).unwrap();
+        justplan_core::revision::with_mutation(&conn, |conn| {
+            justplan_core::projects::add_project(conn, "Garden")
+        })
+        .unwrap();
+        drop(conn);
+        let (_, round) = poll_once(&server.client, last);
+        assert_eq!(round, Round::Reload);
+        assert_eq!(sync_mode(&round, false), Some(SyncMode::Live));
+
+        // An unreachable round followed by a successful unchanged one is a
+        // reconnect resync.
+        let mut down = false;
+        assert!(!should_notify(&mut down, &Round::Unreachable));
+        assert!(down);
+        assert_eq!(
+            sync_mode(&Round::Unchanged, down),
+            Some(SyncMode::Resync)
+        );
     }
 }

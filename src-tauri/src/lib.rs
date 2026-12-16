@@ -1,3 +1,4 @@
+mod agent_attention;
 mod agent_dispatch;
 mod opencode;
 mod revision_poll;
@@ -7,6 +8,7 @@ mod server_process;
 mod server_update;
 mod service_install;
 mod service_mode;
+mod taskbar_overlay;
 
 #[cfg(test)]
 mod server_test_harness;
@@ -25,8 +27,10 @@ use justplan_protocol::{
     DatabaseInfoDto, McpStatusDto, ProjectDto, ServerStatusDto, StatusDto, TaskDto,
     TaskMessageDto,
 };
+use crate::agent_attention::{AgentAttentionSnapshotDto, AttentionTracker};
 use crate::opencode::events::EventHandle;
 use crate::server_client::{ConnectionState, Mode, ServerClient};
+use crate::taskbar_overlay::TaskbarBadge;
 
 pub struct AppState {
     /// The single-flight registry for agent dispatches: one dispatch in
@@ -35,6 +39,11 @@ pub struct AppState {
     /// The connection service every data command goes through; the server
     /// owns the planner database now.
     server: Arc<ServerClient>,
+    /// Runtime-only agent attention counts and transition observations.
+    attention: Arc<AttentionTracker>,
+    /// The taskbar overlay seam: the Windows worker in production, a
+    /// recording fake in tests.
+    taskbar: Arc<dyn TaskbarBadge>,
 }
 
 impl AppState {
@@ -42,6 +51,41 @@ impl AppState {
     /// through (design D12).
     pub(crate) fn server(&self) -> &Arc<ServerClient> {
         &self.server
+    }
+
+    pub(crate) fn attention(&self) -> &Arc<AttentionTracker> {
+        &self.attention
+    }
+
+    fn agent_attention_state(&self) -> AgentAttentionSnapshotDto {
+        self.attention.snapshot()
+    }
+
+    fn agent_attention_set_view(&self, active_project_id: Option<i64>, board_visible: bool) {
+        self.attention.set_view(active_project_id, board_visible);
+    }
+
+    fn agent_attention_reset(&self) {
+        self.attention.reset();
+    }
+
+    fn agent_attention_set_taskbar_badge(&self, count: u32, description: String) {
+        self.taskbar.set_badge(count, &description);
+    }
+
+    /// Persists the integration switch before the pipeline slot is synced.
+    fn persist_integration_enabled(&self, enabled: bool) -> Result<(), String> {
+        agent_dispatch::set_integration_enabled(&self.server, enabled)
+    }
+
+    /// Settles the switch after the pipeline slot synced: turning the
+    /// integration off clears every runtime attention count and observation.
+    fn finish_integration_toggle(&self, enabled: bool) -> Result<AgentIntegrationDto, String> {
+        if !enabled {
+            self.attention.reset();
+        }
+        let (enabled, provider) = agent_dispatch::read_integration(&self.server)?;
+        Ok(AgentIntegrationDto { enabled, provider })
     }
 }
 
@@ -124,9 +168,11 @@ impl AppState {
         // No registration means nothing to interrupt.
         let registration = crate::opencode::service::registration_path().ok();
         if let Some(path) = registration.as_deref() {
-            agent_dispatch::before_project_delete(&self.server, path, id);
+            agent_dispatch::before_project_delete(&self.server, path, id, &self.attention);
         }
-        api_call!(self.server, "project_delete", json!({ "id": id }), ())
+        api_call!(self.server, "project_delete", json!({ "id": id }), ())?;
+        self.attention.drop_project(id);
+        Ok(())
     }
 
     fn move_project(&self, project_id: i64, target_index: i64) -> Result<ProjectDto, String> {
@@ -236,7 +282,7 @@ impl AppState {
         // delete: local interruption, then the server cascade (design D12).
         let registration = crate::opencode::service::registration_path().ok();
         if let Some(path) = registration.as_deref() {
-            agent_dispatch::before_task_delete(&self.server, path, id);
+            agent_dispatch::before_task_delete(&self.server, path, id, &self.attention);
         }
         api_call!(self.server, "task_delete", json!({ "id": id }), ())
     }
@@ -575,13 +621,12 @@ fn agent_set_integration_enabled(
     pipeline: State<Mutex<Option<EventHandle>>>,
     enabled: bool,
 ) -> Result<AgentIntegrationDto, String> {
-    agent_dispatch::set_integration_enabled(&state.server, enabled)?;
+    state.persist_integration_enabled(enabled)?;
     let mut slot = pipeline.lock().map_err(|e| e.to_string())?;
     agent_dispatch::sync_pipeline_slot(&mut slot, enabled, || {
         agent_dispatch::spawn_event_pipeline(app.clone())
     });
-    let (enabled, provider) = agent_dispatch::read_integration(&state.server)?;
-    Ok(AgentIntegrationDto { enabled, provider })
+    state.finish_integration_toggle(enabled)
 }
 
 /// Persists the selected provider. The selector offers the implemented
@@ -675,7 +720,13 @@ fn agent_answer_question(
         &state.server,
         || crate::opencode::service::registration_path().map_err(|error| error.to_string()),
         |registration| {
-            agent_dispatch::answer_question(&state.server, registration, &question_id, &text)
+            agent_dispatch::answer_question(
+                &state.server,
+                registration,
+                &question_id,
+                &text,
+                &state.attention,
+            )
         },
     )
 }
@@ -688,8 +739,44 @@ fn agent_interrupt(state: State<AppState>, task_id: i64) -> Result<(), String> {
     agent_dispatch::gated_call(
         &state.server,
         || crate::opencode::service::registration_path().map_err(|error| error.to_string()),
-        |registration| agent_dispatch::interrupt(&state.server, registration, task_id),
+        |registration| {
+            agent_dispatch::interrupt(&state.server, registration, task_id, &state.attention)
+        },
     )
+}
+
+/// The runtime attention snapshot the frontend reads after subscribing.
+#[tauri::command]
+fn agent_attention_state(state: State<AppState>) -> AgentAttentionSnapshotDto {
+    state.agent_attention_state()
+}
+
+/// Reports the frontend's active project and whether its board is visible;
+/// the backend owns the focus/clearing decision.
+#[tauri::command]
+fn agent_attention_set_view(
+    state: State<AppState>,
+    active_project_id: Option<i64>,
+    board_visible: bool,
+) {
+    state.agent_attention_set_view(active_project_id, board_visible);
+}
+
+/// Clears all runtime attention state (database switch).
+#[tauri::command]
+fn agent_attention_reset(state: State<AppState>) {
+    state.agent_attention_reset();
+}
+
+/// Hands the taskbar total and its localized accessible description to the
+/// Windows overlay worker.
+#[tauri::command]
+fn agent_attention_set_taskbar_badge(
+    state: State<AppState>,
+    count: u32,
+    description: String,
+) {
+    state.agent_attention_set_taskbar_badge(count, description);
 }
 
 /// Sends the user's decision for one of a task's pending permission requests.
@@ -741,6 +828,35 @@ pub fn run() {
             // the fallback log location for the server-start failure below.
             let fallback = app.path().app_data_dir()?;
             let server = Arc::new(ServerClient::start());
+            // The runtime attention tracker: emits `agent-attention` on the
+            // Tauri event bus; counts are never persisted.
+            let attention = Arc::new(AttentionTracker::new(Arc::new(
+                crate::agent_attention::AppAttentionSink(app.handle().clone()),
+            )));
+            // The Windows taskbar overlay worker: captures the main window's
+            // HWND as an opaque isize; other platforms get a no-op stub.
+            let taskbar: Arc<dyn TaskbarBadge> = {
+                let window = app.get_webview_window("main");
+                #[cfg(windows)]
+                {
+                    match window.as_ref().and_then(|window| window.hwnd().ok()) {
+                        Some(hwnd) => {
+                            Arc::new(taskbar_overlay::TaskbarWorker::spawn(hwnd.0 as isize))
+                        }
+                        None => {
+                            eprintln!(
+                                "taskbar_overlay: the main window handle is unavailable"
+                            );
+                            Arc::new(taskbar_overlay::NoopTaskbarBadge)
+                        }
+                    }
+                }
+                #[cfg(not(windows))]
+                {
+                    let _ = window;
+                    Arc::new(taskbar_overlay::NoopTaskbarBadge)
+                }
+            };
             // The agent event pipeline slot (design D4): managed before the
             // transition hook, because the hook's spawn decision touches it.
             app.manage(Mutex::new(None::<EventHandle>));
@@ -772,12 +888,29 @@ pub fn run() {
             app.manage(AppState {
                 agent_in_flight: Mutex::new(HashSet::new()),
                 server: Arc::clone(&server),
+                attention: Arc::clone(&attention),
+                taskbar,
             });
+            // Main-window focus drives the attention clearing rule: focus
+            // gained clears only the active project, focus lost accumulates.
+            if let Some(window) = app.get_webview_window("main") {
+                let focus_attention = Arc::clone(&attention);
+                window.on_window_event(move |event| {
+                    if let tauri::WindowEvent::Focused(focused) = event {
+                        focus_attention.set_focused(*focused);
+                    }
+                });
+            }
             // Change notification (design D6): an agent mutating data
             // through MCP, or a second client, must reach this one without
             // a restart — the poll emits the existing frontend event when
-            // the revision moves.
-            revision_poll::spawn(app.handle().clone(), Arc::clone(&server));
+            // the revision moves. Each successful round also feeds the
+            // attention sync for pending ask questions and project pruning.
+            let sync_server = Arc::clone(&server);
+            let sync_attention = Arc::clone(&attention);
+            revision_poll::spawn(app.handle().clone(), Arc::clone(&server), move |mode| {
+                agent_dispatch::sync_attention(&sync_server, &sync_attention, mode);
+            });
             // Bring the server up in the background (design D8): a running
             // server is reused, an absent portable one is started detached
             // from the client folder. A failure stays in the connection
@@ -843,6 +976,10 @@ pub fn run() {
             agent_interrupt,
             agent_reply_permission,
             agent_statuses,
+            agent_attention_state,
+            agent_attention_set_view,
+            agent_attention_reset,
+            agent_attention_set_taskbar_badge,
             agent_integration_status,
             agent_set_integration_enabled,
             agent_set_provider,
@@ -939,11 +1076,51 @@ mod tests {
     /// An `AppState` wired to the given server client. The client owns no
     /// database file any more (design D14): every data command goes through
     /// the server API, so there is no local connection to open.
-    fn app_state_with(server: Arc<ServerClient>) -> AppState {
+    /// The recording taskbar fake: the command tests assert the total and
+    /// the localized description reach the seam unchanged.
+    struct RecordingTaskbar {
+        updates: Mutex<Vec<(u32, String)>>,
+    }
+
+    impl RecordingTaskbar {
+        fn new() -> Self {
+            Self {
+                updates: Mutex::new(Vec::new()),
+            }
+        }
+
+        fn updates(&self) -> Vec<(u32, String)> {
+            self.updates.lock().unwrap().clone()
+        }
+    }
+
+    impl TaskbarBadge for RecordingTaskbar {
+        fn set_badge(&self, count: u32, description: &str) {
+            self.updates
+                .lock()
+                .unwrap()
+                .push((count, description.to_string()));
+        }
+    }
+
+    fn app_state_with_attention(
+        server: Arc<ServerClient>,
+        attention: Arc<AttentionTracker>,
+        taskbar: Arc<RecordingTaskbar>,
+    ) -> AppState {
         AppState {
             agent_in_flight: Mutex::new(HashSet::new()),
             server,
+            attention,
+            taskbar,
         }
+    }
+
+    fn app_state_with(server: Arc<ServerClient>) -> AppState {
+        let sink = Arc::new(crate::agent_attention::RecordingSink::new());
+        let attention = Arc::new(AttentionTracker::new(sink));
+        let taskbar = Arc::new(RecordingTaskbar::new());
+        app_state_with_attention(server, attention, taskbar)
     }
 
     #[test]
@@ -1425,5 +1602,114 @@ mod tests {
             check(command, "agent_dispatch::gated_call");
         }
         check("fn agent_test_connection(", "require_supported_provider");
+    }
+
+    // ---- attention state, taskbar seam and reset wiring ----
+
+    fn bump_attention(app: &AppState, project_id: i64, task_id: i64, session: &str) {
+        let mapping = justplan_protocol::AgentMappingDto {
+            task_id,
+            project_id,
+            session_id: session.to_string(),
+            directory: "C:\\work".to_string(),
+        };
+        let frame = crate::opencode::client::EventFrame {
+            id: "evt_1".to_string(),
+            event_type: "session.execution.succeeded".to_string(),
+            data: json!({ "sessionID": session }),
+        };
+        app.attention().apply_frame(&mapping, &frame);
+    }
+
+    #[test]
+    fn attention_state_view_focus_delete_and_reset_clearing() {
+        let server = TestServer::start("agent-attention-state");
+        let sink = Arc::new(crate::agent_attention::RecordingSink::new());
+        let attention = Arc::new(AttentionTracker::new(sink.clone()));
+        let taskbar = Arc::new(RecordingTaskbar::new());
+        let app_state = app_state_with_attention(
+            Arc::clone(&server.client),
+            Arc::clone(&attention),
+            Arc::clone(&taskbar),
+        );
+        let first = app_state.add_project("Garden".to_string()).unwrap();
+        let second = app_state.add_project("Depot".to_string()).unwrap();
+
+        bump_attention(&app_state, first.id, 101, "ses_a");
+        bump_attention(&app_state, second.id, 202, "ses_b");
+        let snapshot = app_state.agent_attention_state();
+        assert_eq!(snapshot.total, 2);
+        assert_eq!(snapshot.counts.get(&first.id.to_string()), Some(&1));
+        assert_eq!(snapshot.counts.get(&second.id.to_string()), Some(&1));
+
+        // Selecting the active board clears only that project.
+        app_state.agent_attention_set_view(Some(first.id), true);
+        let snapshot = app_state.agent_attention_state();
+        assert_eq!(snapshot.total, 1);
+        assert_eq!(snapshot.counts.get(&second.id.to_string()), Some(&1));
+        assert!(!sink.events().last().unwrap().chime);
+
+        // While unfocused events accumulate for the active project too.
+        attention.set_focused(false);
+        bump_attention(&app_state, first.id, 102, "ses_c");
+        assert_eq!(app_state.agent_attention_state().total, 2);
+
+        // Focus gained clears the active project only.
+        attention.set_focused(true);
+        let snapshot = app_state.agent_attention_state();
+        assert_eq!(snapshot.total, 1);
+        assert_eq!(snapshot.counts.get(&second.id.to_string()), Some(&1));
+        assert!(!sink.events().last().unwrap().chime);
+
+        // The taskbar command forwards the total and description unchanged,
+        // including the zero clear.
+        app_state.agent_attention_set_taskbar_badge(1, "1 agent notification".to_string());
+        app_state.agent_attention_set_taskbar_badge(0, String::new());
+        assert_eq!(
+            taskbar.updates(),
+            vec![
+                (1, "1 agent notification".to_string()),
+                (0, String::new()),
+            ]
+        );
+
+        // Deleting a project drops its counts while the other keeps its own.
+        attention.set_focused(false);
+        bump_attention(&app_state, first.id, 103, "ses_d");
+        assert_eq!(app_state.agent_attention_state().total, 2);
+        app_state.delete_project(first.id).unwrap();
+        let snapshot = app_state.agent_attention_state();
+        assert_eq!(snapshot.total, 1);
+        assert_eq!(snapshot.counts.get(&second.id.to_string()), Some(&1));
+        assert!(!sink.events().last().unwrap().chime);
+
+        // The database-switch reset clears everything silently.
+        app_state.agent_attention_reset();
+        assert_eq!(app_state.agent_attention_state().total, 0);
+        let last = sink.events().last().unwrap().clone();
+        assert_eq!(last.total, 0);
+        assert!(!last.chime);
+    }
+
+    #[test]
+    fn integration_off_clears_attention_counts() {
+        let server = TestServer::start("agent-attention-integration-off");
+        let sink = Arc::new(crate::agent_attention::RecordingSink::new());
+        let attention = Arc::new(AttentionTracker::new(sink.clone()));
+        let taskbar = Arc::new(RecordingTaskbar::new());
+        let app_state =
+            app_state_with_attention(Arc::clone(&server.client), attention, taskbar);
+        app_state.persist_integration_enabled(true).unwrap();
+        let project = app_state.add_project("Garden".to_string()).unwrap();
+        bump_attention(&app_state, project.id, 101, "ses_a");
+        assert_eq!(app_state.agent_attention_state().total, 1);
+
+        app_state.persist_integration_enabled(false).unwrap();
+        let integration = app_state.finish_integration_toggle(false).unwrap();
+        assert!(!integration.enabled);
+        assert_eq!(app_state.agent_attention_state().total, 0);
+        let last = sink.events().last().unwrap().clone();
+        assert_eq!(last.total, 0);
+        assert!(!last.chime);
     }
 }

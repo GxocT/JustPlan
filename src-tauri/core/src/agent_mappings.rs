@@ -15,16 +15,20 @@ use justplan_protocol::AgentMappingDto;
 /// Reads the most recent run of one task — its current session.
 pub fn get(conn: &Connection, task_id: i64) -> Result<Option<AgentMappingDto>, String> {
     conn.query_row(
-        "SELECT task_id, session_id, directory FROM agent_runs
-         WHERE task_id = ?1
-         ORDER BY created_at DESC, rowid DESC
+        "SELECT agent_runs.task_id, tasks.project_id, agent_runs.session_id,
+                agent_runs.directory
+         FROM agent_runs
+         JOIN tasks ON tasks.id = CAST(agent_runs.task_id AS INTEGER)
+         WHERE agent_runs.task_id = ?1
+         ORDER BY agent_runs.created_at DESC, agent_runs.rowid DESC
          LIMIT 1",
         params![task_id.to_string()],
         |row| {
             Ok(AgentMappingDto {
                 task_id: row.get::<_, String>(0)?.parse().unwrap_or(task_id),
-                session_id: row.get(1)?,
-                directory: row.get(2)?,
+                project_id: row.get(1)?,
+                session_id: row.get(2)?,
+                directory: row.get(3)?,
             })
         },
     )
@@ -51,8 +55,10 @@ pub fn set(
         ],
     )
     .map_err(|e| e.to_string())?;
+    let project_id = crate::tasks::get_task(conn, task_id)?.project_id;
     Ok(AgentMappingDto {
         task_id,
+        project_id,
         session_id: session_id.to_string(),
         directory: directory.to_string(),
     })
@@ -63,16 +69,19 @@ pub fn set(
 pub fn list(conn: &Connection) -> Result<Vec<AgentMappingDto>, String> {
     let mut stmt = conn
         .prepare(
-            "SELECT task_id, session_id, directory FROM (
+            "SELECT agent_runs.task_id, tasks.project_id, agent_runs.session_id,
+                    agent_runs.directory
+             FROM (
                  SELECT task_id, session_id, directory,
                      ROW_NUMBER() OVER (
                          PARTITION BY task_id
                          ORDER BY created_at DESC, rowid DESC
                      ) AS recency
                  FROM agent_runs
-             )
+             ) AS agent_runs
+             JOIN tasks ON tasks.id = CAST(agent_runs.task_id AS INTEGER)
              WHERE recency = 1
-             ORDER BY task_id",
+             ORDER BY agent_runs.task_id",
         )
         .map_err(|e| e.to_string())?;
     let rows = stmt
@@ -80,8 +89,9 @@ pub fn list(conn: &Connection) -> Result<Vec<AgentMappingDto>, String> {
             let stored: String = row.get(0)?;
             Ok(AgentMappingDto {
                 task_id: stored.parse().unwrap_or_default(),
-                session_id: row.get(1)?,
-                directory: row.get(2)?,
+                project_id: row.get(1)?,
+                session_id: row.get(2)?,
+                directory: row.get(3)?,
             })
         })
         .map_err(|e| e.to_string())?;
@@ -104,15 +114,27 @@ mod tests {
         (conn, task.id)
     }
 
+    fn seeded_with_project(tag: &str) -> (Connection, i64, i64) {
+        let root = temp_dir(tag);
+        let handle = open_database(&root.join("data"), &root.join("appdata")).unwrap();
+        let conn = handle.conn;
+        let project = projects::add_project(&conn, "Work").unwrap();
+        let task = tasks::add_task(&conn, project.id, "propose", "Task", "Description", &[]).unwrap();
+        (conn, project.id, task.id)
+    }
+
     #[test]
     fn runs_append_and_the_latest_wins() {
-        let (conn, task_id) = seeded("agent-runs-append");
+        let (conn, project_id, task_id) = seeded_with_project("agent-runs-append");
         assert_eq!(get(&conn, task_id).unwrap(), None);
 
         let first = set(&conn, task_id, "ses_one", "C:\\work").unwrap();
         let second = set(&conn, task_id, "ses_two", "D:\\other").unwrap();
         assert_eq!(first.session_id, "ses_one");
         assert_eq!(second.session_id, "ses_two");
+        // Every mapping carries the owning task's project.
+        assert_eq!(first.project_id, project_id);
+        assert_eq!(second.project_id, project_id);
 
         // Two sets for one task yield two rows, in dispatch order.
         let row_count: i64 = conn
@@ -128,11 +150,39 @@ mod tests {
         let current = get(&conn, task_id).unwrap().unwrap();
         assert_eq!(current.session_id, "ses_two");
         assert_eq!(current.directory, "D:\\other");
+        assert_eq!(current.project_id, project_id);
 
         // `list` returns one row per task — the most recent run.
         let listed = list(&conn).unwrap();
         assert_eq!(listed.len(), 1);
         assert_eq!(listed[0].session_id, "ses_two");
+        assert_eq!(listed[0].project_id, project_id);
+    }
+
+    #[test]
+    fn runs_of_different_projects_report_their_own_project() {
+        let root = temp_dir("agent-runs-projects");
+        let handle = open_database(&root.join("data"), &root.join("appdata")).unwrap();
+        let conn = handle.conn;
+        let first = projects::add_project(&conn, "Work").unwrap();
+        let second = projects::add_project(&conn, "Home").unwrap();
+        let first_task =
+            tasks::add_task(&conn, first.id, "propose", "Task A", "Description", &[]).unwrap();
+        let second_task =
+            tasks::add_task(&conn, second.id, "propose", "Task B", "Description", &[]).unwrap();
+        set(&conn, first_task.id, "ses_a", "C:\\a").unwrap();
+        set(&conn, second_task.id, "ses_b", "C:\\b").unwrap();
+
+        let listed = list(&conn).unwrap();
+        assert_eq!(listed.len(), 2);
+        assert_eq!(listed[0].task_id, first_task.id);
+        assert_eq!(listed[0].project_id, first.id);
+        assert_eq!(listed[1].task_id, second_task.id);
+        assert_eq!(listed[1].project_id, second.id);
+        assert_eq!(
+            get(&conn, second_task.id).unwrap().unwrap().project_id,
+            second.id
+        );
     }
 
     #[test]

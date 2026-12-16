@@ -576,9 +576,11 @@ mod tests {
         assert!(status.starts_with("HTTP/1.1 200"), "{status}: {mapping}");
         assert_eq!(mapping["sessionId"], json!("ses_2"));
         assert_eq!(mapping["directory"], json!("D:\\other"));
+        assert_eq!(mapping["projectId"], json!(project_id));
         let (status, all) = post(addr, "agent_mapping_list", json!({}));
         assert!(status.starts_with("HTTP/1.1 200"), "{status}: {all}");
         assert_eq!(all.as_array().unwrap().len(), 1);
+        assert_eq!(all[0]["projectId"], json!(project_id));
 
         // Every planner mutation advanced the revision; the reads and the
         // mapping writes did not.

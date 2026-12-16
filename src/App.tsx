@@ -1,11 +1,13 @@
 import { useCallback, useEffect, useMemo, useRef, useState } from "react";
 import {
   api,
+  onAgentAttention,
   onAgentEvent,
   onMcpChanged,
   onServerState,
   SETTINGS_KEYS,
 } from "./api";
+import { playAttentionChime } from "./chime";
 import { AgentApprovalDialog } from "./components/AgentApprovalDialog";
 import { Board } from "./components/Board";
 import { NameDialog } from "./components/Dialogs";
@@ -16,6 +18,7 @@ import { TaskCreate } from "./components/TaskCreate";
 import { TaskView } from "./components/TaskView";
 import { setLanguage, useI18n, useT, type Language } from "./i18n";
 import type {
+  AgentAttentionEventPayload,
   AgentConnectionDto,
   AgentEventPayload,
   AgentIntegrationDto,
@@ -33,6 +36,17 @@ type View = "board" | "settings";
 
 function allTasks(board: BoardDto): TaskDto[] {
   return board.columns.flatMap((column) => column.tasks);
+}
+
+// The backend sends per-project counts keyed by project id as a JSON object;
+// the UI keeps them keyed by number.
+function attentionCountsFrom(counts: Record<string, number>): Record<number, number> {
+  const next: Record<number, number> = {};
+  for (const [key, value] of Object.entries(counts)) {
+    const projectId = Number(key);
+    if (Number.isInteger(projectId) && value > 0) next[projectId] = value;
+  }
+  return next;
 }
 
 // Local mirror of the backend's move-with-renumbering, so an optimistically
@@ -71,7 +85,7 @@ function applyBoardMove(
 }
 
 export default function App() {
-  const { language } = useI18n();
+  const { t, language } = useI18n();
   const [ready, setReady] = useState(false);
   const [projects, setProjects] = useState<ProjectDto[]>([]);
   const [activeProjectId, setActiveProjectId] = useState<number | null>(null);
@@ -116,6 +130,15 @@ export default function App() {
   const [connection, setConnection] = useState<AgentConnectionDto | null>(null);
   const [testing, setTesting] = useState(false);
   const testInFlight = useRef(false);
+  // Runtime-only unseen attention counts per project. The taskbar total is
+  // their sum; the backend owns the clearing rules.
+  const [attentionCounts, setAttentionCounts] = useState<Record<number, number>>({});
+  const attentionTotal = useMemo(
+    () => Object.values(attentionCounts).reduce((sum, count) => sum + count, 0),
+    [attentionCounts],
+  );
+  // Guards the mount-time snapshot read against an event that arrived first.
+  const attentionEventSeq = useRef(0);
 
   const selectProject = useCallback((id: number) => {
     setActiveProjectId(id);
@@ -151,6 +174,9 @@ export default function App() {
   // provider keep running untracked — and clears the connection claim.
   const changeIntegrationEnabled = useCallback(
     (enabled: boolean) => {
+      // Off clears local attention immediately; the backend resets its
+      // tracker and emits a silent snapshot alongside the pipeline stop.
+      if (!enabled) setAttentionCounts({});
       void api
         .agentSetIntegrationEnabled(enabled)
         .then((next) => {
@@ -378,6 +404,59 @@ export default function App() {
 
   useEffect(() => onAgentEvent(handleAgentEvent), [handleAgentEvent]);
 
+  // The runtime attention stream: every event replaces the per-project map;
+  // a qualifying transition plays the built-in chime even when no count
+  // changed (the focused active board is seen immediately). While the
+  // integration is off events are ignored and local counts stay cleared.
+  const handleAgentAttention = useCallback(
+    (payload: AgentAttentionEventPayload) => {
+      attentionEventSeq.current += 1;
+      if (!integration.enabled) return;
+      setAttentionCounts(attentionCountsFrom(payload.counts));
+      if (payload.chime) playAttentionChime();
+    },
+    [integration.enabled],
+  );
+
+  useEffect(() => onAgentAttention(handleAgentAttention), [handleAgentAttention]);
+
+  // Subscribe first, then read the initial runtime snapshot; an event that
+  // arrived before the read resolves makes the stale snapshot a no-op.
+  useEffect(() => {
+    const seq = attentionEventSeq.current;
+    void api
+      .agentAttentionState()
+      .then((snapshot) => {
+        if (attentionEventSeq.current !== seq) return;
+        setAttentionCounts(attentionCountsFrom(snapshot.counts));
+      })
+      .catch((error: unknown) => {
+        console.error("agent attention state unavailable", error);
+      });
+  }, []);
+
+  // Every active-project or view change reports to the backend, which owns
+  // the focus-aware clearing decision.
+  useEffect(() => {
+    void api
+      .agentAttentionSetView(activeProjectId, view === "board")
+      .catch((error: unknown) => {
+        console.error("agent attention view update failed", error);
+      });
+  }, [activeProjectId, view]);
+
+  // The taskbar overlay gets the summed total and its localized accessible
+  // description whenever the total or the UI language changes.
+  useEffect(() => {
+    const description =
+      attentionTotal > 0 ? t("taskbar.attentionBadge", String(attentionTotal)) : "";
+    void api
+      .agentAttentionSetTaskbarBadge(attentionTotal, description)
+      .catch((error: unknown) => {
+        console.error("taskbar badge update failed", error);
+      });
+  }, [attentionTotal, language, t]);
+
   // The card's dispatch button: render the dispatch template (Board owns the
   // template and the project name) and send it; a second activation while
   // the request is in flight is ignored.
@@ -528,6 +607,14 @@ export default function App() {
       themeExplicit.current = false;
       setTheme(matchMedia("(prefers-color-scheme: dark)").matches ? "dark" : "light");
     }
+    // Runtime attention state belongs to the database just left: reset the
+    // backend tracker and local counts before the new active project lands.
+    try {
+      await api.agentAttentionReset();
+    } catch (error) {
+      console.error("agent attention reset failed", error);
+    }
+    setAttentionCounts({});
     const stored = list.find((p) => p.id === Number(lastActive));
     const initial = stored ?? list[0] ?? null;
     setActiveProjectId(initial ? initial.id : null);
@@ -738,6 +825,7 @@ export default function App() {
       <Rail
         projects={projects}
         activeProjectId={activeProjectId}
+        attentionCounts={attentionCounts}
         theme={theme}
         settingsActive={view === "settings"}
         onSelectProject={selectProject}

@@ -12,6 +12,8 @@
 // the scripted transitions window.__tpMock.agent drives.
 
 import type {
+  AgentAttentionEventPayload,
+  AgentAttentionSnapshotDto,
   AgentConnectionDto,
   AgentEventPayload,
   AgentIntegrationDto,
@@ -179,6 +181,55 @@ interface MockState {
   settings: Record<string, string>;
 }
 
+// Runtime-only attention state mirroring the Rust tracker: counts, per-task
+// transition observations, suppressed sessions and the view/focus context.
+// It is module memory, never part of the persisted localStorage state.
+interface AttentionObserved {
+  sessionId: string;
+  outcome: string | null;
+  permissionIds: Set<string>;
+  pendingQuestion: boolean;
+}
+
+interface AttentionRuntime {
+  counts: Record<number, number>;
+  observed: Map<number, AttentionObserved>;
+  suppressedSessions: Set<string>;
+  activeProject: number | null;
+  boardVisible: boolean;
+  focused: boolean;
+}
+
+function buildAttentionBaseline(): Map<number, AttentionObserved> {
+  const observed = new Map<number, AttentionObserved>();
+  const latestRuns = new Map<number, AgentRunRow>();
+  for (const run of state.agent.runs) latestRuns.set(run.taskId, run);
+  for (const [taskId, run] of latestRuns) {
+    const session = state.agent.sessions.find((s) => s.id === run.sessionId);
+    const pendingQuestion = state.agent.messages.some(
+      (m) => m.taskId === taskId && m.kind === "ask_question" && m.answeredAt === null,
+    );
+    observed.set(taskId, {
+      sessionId: run.sessionId,
+      outcome: session?.outcome ?? null,
+      permissionIds: new Set(session?.permissions.map((p) => p.id) ?? []),
+      pendingQuestion,
+    });
+  }
+  return observed;
+}
+
+function createAttentionRuntime(): AttentionRuntime {
+  return {
+    counts: {},
+    observed: buildAttentionBaseline(),
+    suppressedSessions: new Set(),
+    activeProject: null,
+    boardVisible: false,
+    focused: true,
+  };
+}
+
 function emptyState(): MockState {
   return {
     projects: [],
@@ -245,6 +296,8 @@ function hydrate(): MockState {
 }
 
 let state: MockState = hydrate();
+let attention: AttentionRuntime = createAttentionRuntime();
+let lastTaskbarBadge: { count: number; description: string } | null = null;
 
 // Rewrite the storage entry after every mutation. A very large harness image
 // set can exceed the localStorage quota: the in-memory state stays the truth
@@ -261,6 +314,8 @@ function persist(): void {
 function reset(): void {
   localStorage.removeItem(STORAGE_KEY);
   state = emptyState();
+  attention = createAttentionRuntime();
+  lastTaskbarBadge = null;
   serviceActionLog = [];
   openedUrlLog = [];
   failNextUpdateFlag = false;
@@ -321,6 +376,13 @@ declare global {
         // question row plus the change notification, so the card flips to
         // waiting-for-answer and the thread carries the question.
         ask(taskId: number, question: string): TaskMessageDto;
+        // Scripts the main window focus (default focused) so the focus-aware
+        // attention clearing and unfocused accumulation can be walked.
+        setWindowFocused(focused: boolean): void;
+        // The runtime attention snapshot and the last taskbar-badge handoff
+        // recorded by the mock for harness assertions.
+        attentionState(): AgentAttentionSnapshotDto;
+        taskbarBadge(): { count: number; description: string } | null;
         // A snapshot of the fake service for assertions.
         state(): AgentServiceState;
       };
@@ -347,6 +409,9 @@ window.__tpMock = {
     dropSession,
     moveTaskAsAgent,
     ask,
+    setWindowFocused,
+    attentionState: agentAttentionState,
+    taskbarBadge: () => (lastTaskbarBadge ? { ...lastTaskbarBadge } : null),
     state: agentStateSnapshot,
   },
 };
@@ -364,6 +429,9 @@ window.__tpMock = {
 // the surviving subscription still needs. A per-call entry keeps each
 // subscription independent.
 const agentListeners = new Set<{ handler: (payload: AgentEventPayload) => void }>();
+const attentionListeners = new Set<{
+  handler: (payload: AgentAttentionEventPayload) => void;
+}>();
 const mcpListeners = new Set<{ handler: (event: McpChangedEvent) => void }>();
 
 export function onAgentEvent(handler: (payload: AgentEventPayload) => void): () => void {
@@ -372,6 +440,33 @@ export function onAgentEvent(handler: (payload: AgentEventPayload) => void): () 
   return () => {
     agentListeners.delete(entry);
   };
+}
+
+export function onAgentAttention(
+  handler: (payload: AgentAttentionEventPayload) => void,
+): () => void {
+  const entry = { handler };
+  attentionListeners.add(entry);
+  return () => {
+    attentionListeners.delete(entry);
+  };
+}
+
+function attentionSnapshot(): AgentAttentionSnapshotDto {
+  const counts: Record<string, number> = {};
+  let total = 0;
+  for (const [projectId, count] of Object.entries(attention.counts)) {
+    if (count > 0) {
+      counts[projectId] = count;
+      total += count;
+    }
+  }
+  return { counts, total };
+}
+
+function emitAttention(chime: boolean): void {
+  const payload: AgentAttentionEventPayload = { ...attentionSnapshot(), chime };
+  for (const entry of [...attentionListeners]) entry.handler(payload);
 }
 
 export function onMcpChanged(handler: (event: McpChangedEvent) => void): () => void {
@@ -388,6 +483,141 @@ function emitAgentEvent(payload: AgentEventPayload): void {
 
 function emitMcpChanged(event: McpChangedEvent): void {
   for (const entry of [...mcpListeners]) entry.handler(event);
+}
+
+// ---- runtime attention transition logic (mirror of the Rust tracker) ----
+
+function attentionRecording(): boolean {
+  return agentIntegrationStatus().enabled;
+}
+
+function attentionObservedFor(taskId: number, sessionId: string): AttentionObserved {
+  let observed = attention.observed.get(taskId);
+  if (!observed || observed.sessionId !== sessionId) {
+    const pendingQuestion = observed?.pendingQuestion ?? false;
+    observed = {
+      sessionId,
+      outcome: null,
+      permissionIds: new Set(),
+      pendingQuestion,
+    };
+    attention.observed.set(taskId, observed);
+  }
+  return observed;
+}
+
+function attentionTakeCount(projectId: number): boolean {
+  const count = attention.counts[projectId] ?? 0;
+  if (count <= 0) return false;
+  delete attention.counts[projectId];
+  return true;
+}
+
+function attentionQualify(projectId: number): void {
+  const seenImmediately =
+    attention.focused && attention.boardVisible && attention.activeProject === projectId;
+  if (!seenImmediately) {
+    attention.counts[projectId] = (attention.counts[projectId] ?? 0) + 1;
+  }
+  emitAttention(true);
+}
+
+function attentionStarted(taskId: number, sessionId: string): void {
+  if (!attentionRecording()) return;
+  const observed = attentionObservedFor(taskId, sessionId);
+  observed.outcome = null;
+  observed.permissionIds.clear();
+}
+
+function attentionTerminal(
+  taskId: number,
+  projectId: number,
+  sessionId: string,
+  outcome: "succeeded" | "failed" | "interrupted",
+): void {
+  if (!attentionRecording()) return;
+  const observed = attentionObservedFor(taskId, sessionId);
+  if (observed.outcome === outcome) return;
+  observed.outcome = outcome;
+  if (outcome === "interrupted" && attention.suppressedSessions.delete(sessionId)) {
+    return;
+  }
+  attentionQualify(projectId);
+}
+
+function attentionPermissionAsked(
+  taskId: number,
+  projectId: number,
+  sessionId: string,
+  requestId: string,
+): void {
+  if (!attentionRecording()) return;
+  const observed = attentionObservedFor(taskId, sessionId);
+  const wasEmpty = observed.permissionIds.size === 0;
+  observed.permissionIds.add(requestId);
+  if (wasEmpty) attentionQualify(projectId);
+}
+
+function attentionPermissionReplied(taskId: number, sessionId: string, requestId: string): void {
+  if (!attentionRecording()) return;
+  const observed = attention.observed.get(taskId);
+  if (observed && observed.sessionId === sessionId) {
+    observed.permissionIds.delete(requestId);
+  }
+}
+
+function attentionSuppressSession(sessionId: string): void {
+  attention.suppressedSessions.add(sessionId);
+}
+
+function attentionAskPending(taskId: number): void {
+  if (!attentionRecording()) return;
+  const run = latestRun(taskId);
+  if (!run) return;
+  const task = state.tasks.find((t) => t.id === taskId);
+  if (!task) return;
+  const observed = attentionObservedFor(taskId, run.sessionId);
+  if (observed.pendingQuestion) return;
+  observed.pendingQuestion = true;
+  attentionQualify(task.projectId);
+}
+
+function attentionQuestionAnswered(taskId: number): void {
+  const observed = attention.observed.get(taskId);
+  if (observed) observed.pendingQuestion = false;
+}
+
+export function agentAttentionState(): AgentAttentionSnapshotDto {
+  return attentionSnapshot();
+}
+
+export function agentAttentionSetView(
+  activeProjectId: number | null,
+  boardVisible: boolean,
+): void {
+  attention.activeProject = activeProjectId;
+  attention.boardVisible = boardVisible;
+  if (attention.focused && boardVisible && activeProjectId !== null) {
+    if (attentionTakeCount(activeProjectId)) emitAttention(false);
+  }
+}
+
+export function agentAttentionReset(): void {
+  attention.counts = {};
+  attention.suppressedSessions = new Set();
+  attention.observed = buildAttentionBaseline();
+  emitAttention(false);
+}
+
+export function agentAttentionSetTaskbarBadge(count: number, description: string): void {
+  lastTaskbarBadge = { count, description };
+}
+
+function setWindowFocused(focused: boolean): void {
+  attention.focused = focused;
+  if (focused && attention.activeProject !== null) {
+    if (attentionTakeCount(attention.activeProject)) emitAttention(false);
+  }
 }
 
 // Port of projects.rs::validate_name.
@@ -560,6 +790,10 @@ export function deleteProject(id: number): void {
   state.attachments = state.attachments.filter((a) => !taskIds.includes(a.taskId));
   state.agent.runs = state.agent.runs.filter((r) => !taskIds.includes(r.taskId));
   persist();
+  const hadAttention = (attention.counts[id] ?? 0) > 0;
+  delete attention.counts[id];
+  for (const taskId of taskIds) attention.observed.delete(taskId);
+  if (hadAttention) emitAttention(false);
 }
 
 // Port of projects.rs::move_project: drop the project from the ordering,
@@ -809,6 +1043,7 @@ export function deleteTask(id: number): void {
   state.attachments = state.attachments.filter((a) => a.taskId !== id);
   state.agent.runs = state.agent.runs.filter((r) => r.taskId !== id);
   persist();
+  attention.observed.delete(id);
 }
 
 export function getBoard(projectId: number): BoardDto {
@@ -1008,6 +1243,17 @@ export function agentIntegrationStatus(): AgentIntegrationDto {
 export function agentSetIntegrationEnabled(enabled: boolean): AgentIntegrationDto {
   state.settings[INTEGRATION_ENABLED_KEY] = enabled ? "1" : "0";
   persist();
+  if (enabled) {
+    // Turning on baselines silently from the persisted fake state: finished
+    // runs already on record never notify on enable.
+    attention.observed = buildAttentionBaseline();
+    attention.suppressedSessions = new Set();
+  } else {
+    attention.counts = {};
+    attention.observed = new Map();
+    attention.suppressedSessions = new Set();
+    emitAttention(false);
+  }
   return agentIntegrationStatus();
 }
 
@@ -1143,6 +1389,7 @@ export async function agentDispatch(taskId: number, promptText: string): Promise
     session.running = true;
     session.outcome = null;
     persist();
+    attentionStarted(taskId, session.id);
     emitSessionEvent(taskId, session.id, "session.execution.started", {});
     pushStatus(taskId);
   } finally {
@@ -1164,6 +1411,12 @@ export function agentInterrupt(taskId: number): void {
   if (!session || !session.running) return;
   session.running = false;
   session.outcome = "interrupted";
+  const task = state.tasks.find((t) => t.id === taskId);
+  if (task) {
+    // The user's STOP stays silent: suppression is keyed by session id.
+    attentionSuppressSession(session.id);
+    attentionTerminal(task.id, task.projectId, session.id, "interrupted");
+  }
   persist();
   emitSessionEvent(taskId, session.id, "session.execution.interrupted", {});
   pushStatus(taskId);
@@ -1256,6 +1509,7 @@ export function agentReplyPermission(
     );
     persist();
     if (run) {
+      attentionPermissionReplied(run.taskId, session.id, requestId);
       emitSessionEvent(run.taskId, session.id, "permission.replied", {
         id: requestId,
         decision,
@@ -1361,6 +1615,7 @@ export async function agentAnswerQuestion(questionId: string, text: string): Pro
   await agentSendFollowUp(question.taskId, text);
   question.answeredAt = Date.now();
   persist();
+  attentionQuestionAnswered(question.taskId);
 }
 
 // ---- the scripted transitions (window.__tpMock.agent) ----
@@ -1397,6 +1652,10 @@ function raisePermission(
   };
   session.permissions.push(permission);
   persist();
+  const task = state.tasks.find((t) => t.id === taskId);
+  if (task) {
+    attentionPermissionAsked(taskId, task.projectId, session.id, permission.id);
+  }
   // mappedSession resolved a run, so the task is mapped and the status push
   // reaches a card.
   emitSessionEvent(taskId, session.id, "permission.asked", { id: permission.id });
@@ -1434,6 +1693,10 @@ function finishRun(taskId: number, outcome: "succeeded" | "failed"): void {
   session.running = false;
   session.outcome = outcome;
   persist();
+  const task = state.tasks.find((t) => t.id === taskId);
+  if (task) {
+    attentionTerminal(taskId, task.projectId, session.id, outcome);
+  }
   emitSessionEvent(taskId, session.id, `session.execution.${outcome}`, {});
   pushStatus(taskId);
 }
@@ -1478,6 +1741,7 @@ function ask(taskId: number, question: string): TaskMessageDto {
   };
   appendThreadMessage(message);
   persist();
+  attentionAskPending(taskId);
   emitMcpChanged({ kind: "project", projectId: task.projectId });
   return { ...message };
 }
