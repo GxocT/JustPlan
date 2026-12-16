@@ -17,6 +17,7 @@ import { ProjectAvatar } from "./ProjectAvatar";
 interface RailProps {
   projects: ProjectDto[];
   activeProjectId: number | null;
+  attentionCounts: Record<number, number>;
   theme: "light" | "dark";
   settingsActive: boolean;
   onSelectProject(id: number): void;
@@ -30,6 +31,7 @@ interface RailProps {
 export function Rail({
   projects,
   activeProjectId,
+  attentionCounts,
   theme,
   settingsActive,
   onSelectProject,
@@ -104,6 +106,7 @@ export function Rail({
                 key={project.id}
                 project={project}
                 active={project.id === activeProjectId}
+                attentionCount={attentionCounts[project.id] ?? 0}
                 onSelect={() => {
                   // The click a finished drag leaves behind is consumed here;
                   // a plain click still selects the project.
@@ -148,12 +151,17 @@ export function Rail({
 interface ChipProps {
   project: ProjectDto;
   active: boolean;
+  attentionCount: number;
   onSelect(): void;
   onOpenSettings(): void;
 }
 
-function ProjectChip({ project, active, onSelect, onOpenSettings }: ChipProps) {
+function ProjectChip({ project, active, attentionCount, onSelect, onOpenSettings }: ChipProps) {
   const t = useT();
+  const chipLabel =
+    attentionCount > 0
+      ? t("rail.chipAttention", project.name, String(attentionCount))
+      : project.name;
   const menuId = useId();
   const anchorRef = useRef<HTMLSpanElement>(null);
   const popoverRef = useRef<HTMLDivElement>(null);
@@ -186,7 +194,7 @@ function ProjectChip({ project, active, onSelect, onOpenSettings }: ChipProps) {
       <button
         type="button"
         title={project.name}
-        aria-label={project.name}
+        aria-label={chipLabel}
         {...attributes}
         {...listeners}
         onClick={onSelect}
@@ -197,7 +205,7 @@ function ProjectChip({ project, active, onSelect, onOpenSettings }: ChipProps) {
         className={cn(
           // The whole chip is the drag source, like the board's card: grab
           // cursors, and no touch scrolling trapped over the 44px chip.
-          "cursor-grab touch-none rounded-full active:cursor-grabbing",
+          "relative cursor-grab touch-none rounded-full active:cursor-grabbing",
           isDragging && "opacity-40",
         )}
       >
@@ -211,6 +219,14 @@ function ProjectChip({ project, active, onSelect, onOpenSettings }: ChipProps) {
             active && "outline-2 -outline-offset-2 outline-accent",
           )}
         />
+        {attentionCount > 0 && (
+          <span
+            aria-hidden="true"
+            className="pointer-events-none absolute top-0 right-0 z-10 grid h-[18px] min-w-[18px] place-items-center rounded-full bg-attention px-1 text-[10px] font-semibold leading-none text-white tabular-nums"
+          >
+            {attentionCount}
+          </span>
+        )}
       </button>
       <div
         // The popover attribute is native in recent Chromium/React 19.

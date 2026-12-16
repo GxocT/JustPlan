@@ -5,6 +5,9 @@ export const ru: Catalog = {
   "rail.addProject": "Добавить проект",
   "rail.settings": "Настройки",
   "rail.themeToggle": "Переключить светлую/тёмную тему",
+  "rail.chipAttention": (name: string, count: string) =>
+    `${name}, уведомлений агента: ${count}`,
+  "taskbar.attentionBadge": (count: string) => `Уведомления агента: ${count}`,
   "chip.menu.settings": "Настройки",
   "chip.menu.label": (name: string) => `Действия для проекта ${name}`,
   "column.backlog": "Бэклог",

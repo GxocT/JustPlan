@@ -194,6 +194,7 @@ pub struct AgentConnectionDto {
 #[serde(rename_all = "camelCase")]
 pub struct AgentMappingDto {
     pub task_id: i64,
+    pub project_id: i64,
     pub session_id: String,
     pub directory: String,
 }
@@ -398,6 +399,28 @@ mod tests {
         );
         let back: TaskMessageHistoryDto = serde_json::from_value(value).unwrap();
         assert_eq!(back, history);
+    }
+
+    #[test]
+    fn the_agent_mapping_travels_as_camel_case_with_its_project() {
+        let mapping = AgentMappingDto {
+            task_id: 3,
+            project_id: 7,
+            session_id: "ses_1".to_string(),
+            directory: "C:\\work".to_string(),
+        };
+        let value = serde_json::to_value(&mapping).unwrap();
+        assert_eq!(
+            value,
+            serde_json::json!({
+                "taskId": 3,
+                "projectId": 7,
+                "sessionId": "ses_1",
+                "directory": "C:\\work",
+            })
+        );
+        let back: AgentMappingDto = serde_json::from_value(value).unwrap();
+        assert_eq!(back, mapping);
     }
 
     #[test]

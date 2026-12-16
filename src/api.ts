@@ -3,6 +3,8 @@ import { invoke } from "@tauri-apps/api/core";
 import { listen } from "@tauri-apps/api/event";
 import { downscaleImage, pickAttachmentFiles, pickImageFile, prepareAttachment } from "./image";
 import type {
+  AgentAttentionEventPayload,
+  AgentAttentionSnapshotDto,
   AgentConnectionDto,
   AgentEventPayload,
   AgentIntegrationDto,
@@ -246,6 +248,25 @@ export const api = {
     hasTauriIpc
       ? invoke<AgentStatusDto[]>("agent_statuses")
       : (mock(m => m.agentStatuses()) as Promise<AgentStatusDto[]>),
+  // Runtime-only attention counts: the state read after subscribing, the
+  // active view/focus clearing report, the database-switch reset and the
+  // taskbar overlay handoff (no-op in the browser harness).
+  agentAttentionState: () =>
+    hasTauriIpc
+      ? invoke<AgentAttentionSnapshotDto>("agent_attention_state")
+      : (mock(m => m.agentAttentionState()) as Promise<AgentAttentionSnapshotDto>),
+  agentAttentionSetView: (activeProjectId: number | null, boardVisible: boolean) =>
+    hasTauriIpc
+      ? invoke<void>("agent_attention_set_view", { activeProjectId, boardVisible })
+      : (mock(m => m.agentAttentionSetView(activeProjectId, boardVisible)) as Promise<void>),
+  agentAttentionReset: () =>
+    hasTauriIpc
+      ? invoke<void>("agent_attention_reset")
+      : (mock(m => m.agentAttentionReset()) as Promise<void>),
+  agentAttentionSetTaskbarBadge: (count: number, description: string) =>
+    hasTauriIpc
+      ? invoke<void>("agent_attention_set_taskbar_badge", { count, description })
+      : (mock(m => m.agentAttentionSetTaskbarBadge(count, description)) as Promise<void>),
   // The approval overlay's decision: `allow` maps to `once`/`reject`. A
   // request already resolved elsewhere resolves silently (stale, not an
   // error); the status resync tells the card what happened.
@@ -322,6 +343,25 @@ export function onMcpChanged(handler: (event: McpChangedEvent) => void): () => v
   const subscribe: Promise<() => void> = hasTauriIpc
     ? listen<McpChangedEvent>("mcp:changed", (event) => handler(event.payload))
     : (mock(m => m.onMcpChanged(handler)) as Promise<() => void>);
+  void subscribe.then((fn) => {
+    // The subscription may resolve after an immediate unmount.
+    if (cancelled) fn();
+    else unlisten = fn;
+  });
+  return () => {
+    cancelled = true;
+    unlisten?.();
+  };
+}
+
+// Subscribes to the runtime attention channel — snapshot updates and
+// chime-qualified transitions — and returns the unsubscribe function.
+export function onAgentAttention(handler: (payload: AgentAttentionEventPayload) => void): () => void {
+  let cancelled = false;
+  let unlisten: (() => void) | undefined;
+  const subscribe: Promise<() => void> = hasTauriIpc
+    ? listen<AgentAttentionEventPayload>("agent-attention", (event) => handler(event.payload))
+    : (mock(m => m.onAgentAttention(handler)) as Promise<() => void>);
   void subscribe.then((fn) => {
     // The subscription may resolve after an immediate unmount.
     if (cancelled) fn();

@@ -11,18 +11,20 @@
 
 use std::collections::HashSet;
 use std::path::{Path, PathBuf};
-use std::sync::Mutex;
+use std::sync::{Arc, Mutex};
 use std::sync::mpsc;
 
 use serde_json::{Value, json};
 use tauri::{AppHandle, Emitter, Manager};
 
 use justplan_protocol::{
-    AgentConnectionDto, AgentMappingDto, AgentPermissionDto, AgentStatusDto, BoardDto,
+    AgentConnectionDto, AgentMappingDto, AgentPermissionDto, AgentStatusDto, BoardDto, ProjectDto,
     TaskMessageDto,
 };
+use crate::agent_attention::AttentionTracker;
 use crate::opencode::client::{self, ClientError, EventFrame};
 use crate::opencode::events::{EventHandle, StreamMessage};
+use crate::revision_poll::SyncMode;
 use crate::server_client::ServerClient;
 use crate::AppState;
 
@@ -419,10 +421,15 @@ pub(crate) fn interrupt(
     server: &ServerClient,
     registration_path: &Path,
     task_id: i64,
+    attention: &AttentionTracker,
 ) -> Result<(), String> {
     let mapping = read_mapping(server, task_id)?
         .ok_or_else(|| "this task has no OpenCode session to interrupt".to_string())?;
-    client::interrupt_session(registration_path, &mapping.session_id).map_err(describe)
+    client::interrupt_session(registration_path, &mapping.session_id).map_err(describe)?;
+    // The user's own STOP must not raise an attention event when the
+    // interrupted frame arrives.
+    attention.suppress_session(&mapping.session_id);
+    Ok(())
 }
 
 /// Sends the user's decision for one of a task's pending permission requests.
@@ -534,6 +541,7 @@ pub(crate) fn answer_question(
     registration_path: &Path,
     question_id: &str,
     text: &str,
+    attention: &AttentionTracker,
 ) -> Result<(), String> {
     let body = server
         .call("task_message_get", json!({ "id": question_id }))
@@ -553,6 +561,10 @@ pub(crate) fn answer_question(
             json!({ "id": question_id }),
         )
         .map_err(|failure| failure.to_string())?;
+    // The marking does not bump the revision, so the next sync may not run
+    // before a new ask arrives: clear the observation here so the next ask is
+    // a fresh transition into waiting.
+    attention.question_answered(question.task_id);
     Ok(())
 }
 
@@ -629,18 +641,21 @@ pub(crate) fn before_task_delete(
     server: &ServerClient,
     registration_path: &Path,
     task_id: i64,
+    attention: &AttentionTracker,
 ) {
     match read_mapping(server, task_id) {
         Ok(Some(mapping)) => {
-            if let Err(error) = client::interrupt_session(registration_path, &mapping.session_id)
-            {
-                // A session gone from the service has nothing to interrupt;
-                // anything else is worth a line, but never the delete.
-                if !matches!(error, ClientError::Http(404)) {
-                    eprintln!(
-                        "agent_dispatch: could not interrupt the run of task {task_id}: {}",
-                        describe(error)
-                    );
+            match client::interrupt_session(registration_path, &mapping.session_id) {
+                Ok(()) => attention.suppress_session(&mapping.session_id),
+                Err(error) => {
+                    // A session gone from the service has nothing to interrupt;
+                    // anything else is worth a line, but never the delete.
+                    if !matches!(error, ClientError::Http(404)) {
+                        eprintln!(
+                            "agent_dispatch: could not interrupt the run of task {task_id}: {}",
+                            describe(error)
+                        );
+                    }
                 }
             }
         }
@@ -683,6 +698,7 @@ pub(crate) fn before_project_delete(
     server: &ServerClient,
     registration_path: &Path,
     project_id: i64,
+    attention: &AttentionTracker,
 ) {
     let task_ids = match mapped_task_ids_of_project(server, project_id) {
         Ok(task_ids) => task_ids,
@@ -694,7 +710,7 @@ pub(crate) fn before_project_delete(
         }
     };
     for task_id in task_ids {
-        before_task_delete(server, registration_path, task_id);
+        before_task_delete(server, registration_path, task_id, attention);
     }
 }
 
@@ -724,33 +740,39 @@ impl EventSink for AppSink {
     }
 }
 
-/// The task a session is mapped to: the reverse side of the mapping table,
-/// read from the server's list of mappings.
-fn task_id_of_session(server: &ServerClient, session_id: &str) -> Result<Option<i64>, String> {
+/// The mapping a session belongs to: the reverse side of the run log, read
+/// from the server's list of mappings.
+fn mapping_of_session(
+    server: &ServerClient,
+    session_id: &str,
+) -> Result<Option<AgentMappingDto>, String> {
     Ok(list_mappings(server)?
         .into_iter()
-        .find(|mapping| mapping.session_id == session_id)
-        .map(|mapping| mapping.task_id))
+        .find(|mapping| mapping.session_id == session_id))
 }
 
 /// Forwards one stream frame to the frontend when it belongs to a mapped
-/// session. Events of unmapped sessions are dropped: they belong to the
-/// user's other OpenCode clients, not to a JustPlan card. The lookup is a
-/// server read: with the server away nothing resolves, and the failure
-/// travels to the pipeline's log line — the state recovers with the next
-/// resync once the server answers again.
+/// session, and feeds the attention tracker before the fan-out. Events of
+/// unmapped sessions are dropped: they belong to the user's other OpenCode
+/// clients, not to a JustPlan card. The lookup is a server read: with the
+/// server away nothing resolves, and the failure travels to the pipeline's
+/// log line — the state recovers with the next resync once the server
+/// answers again.
 pub(crate) fn forward_event(
     sink: &dyn EventSink,
     server: &ServerClient,
     registration_path: &Path,
     frame: &EventFrame,
+    attention: &AttentionTracker,
 ) -> Result<(), String> {
     let Some(session_id) = frame.data.get("sessionID").and_then(Value::as_str) else {
         return Ok(());
     };
-    let Some(task_id) = task_id_of_session(server, session_id)? else {
+    let Some(mapping) = mapping_of_session(server, session_id)? else {
         return Ok(());
     };
+    let task_id = mapping.task_id;
+    attention.apply_frame(&mapping, frame);
     sink.emit(json!({
         "kind": "event",
         "taskId": task_id,
@@ -788,9 +810,13 @@ pub(crate) fn resync_statuses(
     sink: &dyn EventSink,
     server: &ServerClient,
     registration_path: &Path,
+    attention: &AttentionTracker,
 ) {
     match agent_statuses(server, registration_path) {
         Ok(statuses) => {
+            // Startup and reconnect snapshots only baseline the tracker;
+            // they never create attention events or chime.
+            attention.apply_snapshots(&statuses);
             for status in statuses {
                 sink.emit(json!({ "kind": "status", "status": status }));
             }
@@ -799,6 +825,65 @@ pub(crate) fn resync_statuses(
             eprintln!("agent_dispatch: could not resync agent statuses: {error}");
         }
     }
+}
+
+/// Applies one revision-poll sync round: reads pending asks, mappings and the
+/// project list outside the tracker lock, then hands them to the tracker.
+/// Any read failure leaves counts and observations untouched for the next
+/// round. While the integration is off nothing is recorded at all.
+pub(crate) fn sync_attention(
+    server: &ServerClient,
+    attention: &AttentionTracker,
+    mode: SyncMode,
+) {
+    if matches!(mode, SyncMode::None) {
+        return;
+    }
+    match read_integration(server) {
+        Ok((true, _)) => {}
+        Ok((false, _)) => return,
+        Err(error) => {
+            eprintln!("agent_dispatch: could not read the integration preference for attention sync: {error}");
+            return;
+        }
+    }
+    let pending_tasks: Vec<i64> = match server.call("task_message_pending_ask_tasks", json!({})) {
+        Ok(body) => match serde_json::from_value(body) {
+            Ok(pending) => pending,
+            Err(error) => {
+                eprintln!(
+                    "agent_dispatch: task_message_pending_ask_tasks returned an unexpected payload: {error}"
+                );
+                return;
+            }
+        },
+        Err(failure) => {
+            eprintln!("agent_dispatch: could not read the pending asks for attention sync: {failure}");
+            return;
+        }
+    };
+    let mappings = match list_mappings(server) {
+        Ok(mappings) => mappings,
+        Err(error) => {
+            eprintln!("agent_dispatch: could not list the mappings for attention sync: {error}");
+            return;
+        }
+    };
+    let projects: Vec<ProjectDto> = match server.call("project_list", json!({})) {
+        Ok(body) => match serde_json::from_value(body) {
+            Ok(projects) => projects,
+            Err(error) => {
+                eprintln!("agent_dispatch: project_list returned an unexpected payload: {error}");
+                return;
+            }
+        },
+        Err(failure) => {
+            eprintln!("agent_dispatch: could not read the projects for attention sync: {failure}");
+            return;
+        }
+    };
+    let project_ids: Vec<i64> = projects.iter().map(|project| project.id).collect();
+    attention.apply_sync(mode, &mappings, &pending_tasks, &project_ids);
 }
 
 // ---- the thread backfill ----
@@ -917,22 +1002,23 @@ pub(crate) fn spawn_event_pipeline(app: AppHandle) -> Option<EventHandle> {
     std::thread::spawn(move || {
         let sink = AppSink(app.clone());
         let state = app.state::<AppState>();
+        let attention = Arc::clone(state.attention());
         // The initial push: the frontend also fetches statuses on board
         // load; this covers windows and late listeners. A pipeline already
         // stopped before its first message pushes nothing — off stops
         // tracking, even here (design D1). The thread backfill runs with
         // it: the startup pass over every mapped session.
         if !stopper.is_stopped() {
-            resync_statuses(&sink, state.server(), &registration_path);
+            resync_statuses(&sink, state.server(), &registration_path, &attention);
             backfill_threads(state.server(), &registration_path);
         }
         drain_until_stopped(&receiver, &stopper, |message| {
             let outcome = match message {
                 StreamMessage::Event(frame) => {
-                    forward_event(&sink, state.server(), &registration_path, &frame)
+                    forward_event(&sink, state.server(), &registration_path, &frame, &attention)
                 }
                 StreamMessage::Gap => {
-                    resync_statuses(&sink, state.server(), &registration_path);
+                    resync_statuses(&sink, state.server(), &registration_path, &attention);
                     backfill_threads(state.server(), &registration_path);
                     Ok(())
                 }
@@ -1018,6 +1104,15 @@ mod tests {
     use std::sync::Arc;
     use std::sync::atomic::{AtomicBool, Ordering};
     use std::sync::mpsc::RecvTimeoutError;
+
+    fn test_attention() -> AttentionTracker {
+        AttentionTracker::new(Arc::new(crate::agent_attention::RecordingSink::new()))
+    }
+
+    fn attention_with_sink() -> (AttentionTracker, Arc<crate::agent_attention::RecordingSink>) {
+        let sink = Arc::new(crate::agent_attention::RecordingSink::new());
+        (AttentionTracker::new(sink.clone()), sink)
+    }
 
     /// A real directory to point a project at.
     fn real_dir(tag: &str) -> String {
@@ -1259,7 +1354,7 @@ mod tests {
 
         // The restart: the startup push resolves every task's current state.
         let recorder = RecorderSink::default();
-        resync_statuses(&recorder, &server.client, &temp.path);
+        resync_statuses(&recorder, &server.client, &temp.path, &test_attention());
 
         let payloads = recorder.0.lock().unwrap();
         assert_eq!(payloads.len(), 1);
@@ -1590,7 +1685,7 @@ mod tests {
         let temp =
             TempRegistration::new("dispatch-interrupt", &registration_json(&stub.url, "pw"));
 
-        interrupt(&server.client, &temp.path, task_id).unwrap();
+        interrupt(&server.client, &temp.path, task_id, &test_attention()).unwrap();
 
         let requests = stub.requests();
         assert_eq!(requests.len(), 1);
@@ -1608,7 +1703,7 @@ mod tests {
             &registration_json(&stub.url, "pw"),
         );
 
-        let error = interrupt(&server.client, &temp.path, 7).unwrap_err();
+        let error = interrupt(&server.client, &temp.path, 7, &test_attention()).unwrap_err();
         assert!(error.contains("no OpenCode session"), "unexpected error: {error}");
         assert_eq!(stub.request_count(), 0);
         stub.stop();
@@ -1834,7 +1929,7 @@ mod tests {
             &registration_json(&stub.url, "pw"),
         );
 
-        before_task_delete(&server.client, &temp.path, task_id);
+        before_task_delete(&server.client, &temp.path, task_id, &test_attention());
 
         let requests = stub.requests();
         assert_eq!(requests.len(), 1);
@@ -1867,7 +1962,7 @@ mod tests {
             &registration_json(&stub.url, "pw"),
         );
 
-        before_project_delete(&server.client, &temp.path, project_id);
+        before_project_delete(&server.client, &temp.path, project_id, &test_attention());
 
         // Only the project's two runs are interrupted; the other project's
         // session is untouched.
@@ -1898,7 +1993,7 @@ mod tests {
             ),
         );
 
-        before_task_delete(&server.client, &temp.path, task_id);
+        before_task_delete(&server.client, &temp.path, task_id, &test_attention());
 
         server.client
             .call("task_delete", json!({ "id": task_id }))
@@ -2063,9 +2158,12 @@ mod tests {
             match message {
                 StreamMessage::Event(frame) => {
                     events += 1;
-                    forward_event(&recorder, &server.client, &temp.path, frame).unwrap();
+                    forward_event(&recorder, &server.client, &temp.path, frame, &test_attention())
+                        .unwrap();
                 }
-                StreamMessage::Gap => resync_statuses(&recorder, &server.client, &temp.path),
+                StreamMessage::Gap => {
+                    resync_statuses(&recorder, &server.client, &temp.path, &test_attention())
+                }
             }
         }
         assert_eq!(events, 2);
@@ -2121,7 +2219,7 @@ mod tests {
             TempRegistration::new("events-startup", &registration_json(&stub.url, "pw"));
         let recorder = RecorderSink::default();
 
-        resync_statuses(&recorder, &server.client, &temp.path);
+        resync_statuses(&recorder, &server.client, &temp.path, &test_attention());
 
         let payloads = recorder.0.lock().unwrap();
         assert_eq!(payloads.len(), 1);
@@ -2147,10 +2245,11 @@ mod tests {
             r#"{"id":"evt_1","type":"session.execution.succeeded","data":{"sessionID":"ses_other"}}"#,
         )
         .unwrap();
-        forward_event(&recorder, &server.client, unused, &foreign).unwrap();
+        let attention = test_attention();
+        forward_event(&recorder, &server.client, unused, &foreign, &attention).unwrap();
         let anonymous =
             EventFrame::parse(r#"{"id":"evt_2","type":"global.disposed"}"#).unwrap();
-        forward_event(&recorder, &server.client, unused, &anonymous).unwrap();
+        forward_event(&recorder, &server.client, unused, &anonymous, &attention).unwrap();
         assert!(recorder.0.lock().unwrap().is_empty());
 
         // The mapped session's frame gets through, tagged with its task.
@@ -2158,7 +2257,7 @@ mod tests {
             r#"{"id":"evt_3","type":"permission.asked","data":{"id":"pr_1","sessionID":"ses_x","permission":"bash"}}"#,
         )
         .unwrap();
-        forward_event(&recorder, &server.client, unused, &mapped).unwrap();
+        forward_event(&recorder, &server.client, unused, &mapped, &attention).unwrap();
         let payloads = recorder.0.lock().unwrap();
         assert_eq!(payloads.len(), 1);
         assert_eq!(payloads[0]["kind"], json!("event"));
@@ -2296,10 +2395,11 @@ mod tests {
         for message in &messages {
             match message {
                 StreamMessage::Event(frame) => {
-                    forward_event(&recorder, &server.client, &temp.path, frame).unwrap();
+                    forward_event(&recorder, &server.client, &temp.path, frame, &test_attention())
+                        .unwrap();
                 }
                 StreamMessage::Gap => {
-                    resync_statuses(&recorder, &server.client, &temp.path);
+                    resync_statuses(&recorder, &server.client, &temp.path, &test_attention());
                     backfill_threads(&server.client, &temp.path);
                 }
             }
@@ -2478,7 +2578,14 @@ mod tests {
         let stub = Stub::start(vec![status_response(200, PROMPTED)]);
         let temp = TempRegistration::new("answer", &registration_json(&stub.url, "pw"));
 
-        answer_question(&server.client, &temp.path, &question_id, "the red ones").unwrap();
+        answer_question(
+            &server.client,
+            &temp.path,
+            &question_id,
+            "the red ones",
+            &test_attention(),
+        )
+        .unwrap();
 
         // The answer went to the latest mapped session as a follow-up...
         let requests = stub.requests();
@@ -2511,8 +2618,14 @@ mod tests {
 
         // The send fails: the error surfaces and the marking never ran —
         // the question stays pending for a retry.
-        let error = answer_question(&server.client, &temp.path, &question_id, "the red ones")
-            .unwrap_err();
+        let error = answer_question(
+            &server.client,
+            &temp.path,
+            &question_id,
+            "the red ones",
+            &test_attention(),
+        )
+        .unwrap_err();
         assert!(!error.is_empty());
         let thread = thread_of(&server, task_id);
         assert_eq!(thread.len(), 1);
@@ -2533,7 +2646,14 @@ mod tests {
         server.client
             .call("task_message_mark_answered", json!({ "id": question_id }))
             .unwrap();
-        let error = answer_question(&server.client, &temp.path, &question_id, "late").unwrap_err();
+        let error = answer_question(
+            &server.client,
+            &temp.path,
+            &question_id,
+            "late",
+            &test_attention(),
+        )
+        .unwrap_err();
         assert!(error.contains("not awaiting"), "unexpected error: {error}");
         // ...a row that never was a question...
         let prompt: TaskMessageDto = serde_json::from_value(
@@ -2546,10 +2666,24 @@ mod tests {
                 .unwrap(),
         )
         .unwrap();
-        let error = answer_question(&server.client, &temp.path, &prompt.id, "go").unwrap_err();
+        let error = answer_question(
+            &server.client,
+            &temp.path,
+            &prompt.id,
+            "go",
+            &test_attention(),
+        )
+        .unwrap_err();
         assert!(error.contains("not awaiting"), "unexpected error: {error}");
         // ...and an unknown id.
-        let error = answer_question(&server.client, &temp.path, "nope", "x").unwrap_err();
+        let error = answer_question(
+            &server.client,
+            &temp.path,
+            "nope",
+            "x",
+            &test_attention(),
+        )
+        .unwrap_err();
         assert!(error.contains("no longer exists"), "unexpected error: {error}");
         // Nothing was sent: the service was never called.
         assert_eq!(stub.request_count(), 0);
@@ -3054,5 +3188,312 @@ mod tests {
         // Reaching the assertion at all is the proof: the re-entered hook
         // found the mutex free and the decision ran without a deadlock.
         assert!(slot.lock().unwrap().is_none());
+    }
+
+    // ---- attention tracking wiring ----
+
+    #[test]
+    fn manual_stop_interruption_is_silent_while_service_interruption_counts() {
+        let server = TestServer::start("attention-stop-server");
+        let (project_id, task_id) = server_twin(&server);
+        let second = server_task(&server, project_id);
+        write_mapping(&server.client, task_id, "ses_stop", "C:\\work").unwrap();
+        write_mapping(&server.client, second, "ses_svc", "C:\\work").unwrap();
+        let stub = Stub::start(vec![
+            status_response(200, INTERRUPTED),
+            status_response(200, r#"{"data":[]}"#),
+            status_response(200, r#"{"data":[]}"#),
+        ]);
+        let temp = TempRegistration::new(
+            "attention-stop",
+            &registration_json(&stub.url, "pw"),
+        );
+        let (attention, sink) = attention_with_sink();
+        let recorder = RecorderSink::default();
+
+        interrupt(&server.client, &temp.path, task_id, &attention).unwrap();
+        let stopped = EventFrame::parse(
+            r#"{"id":"evt_1","type":"session.execution.interrupted","data":{"sessionID":"ses_stop"}}"#,
+        )
+        .unwrap();
+        forward_event(&recorder, &server.client, &temp.path, &stopped, &attention).unwrap();
+        assert_eq!(attention.snapshot().total, 0);
+        assert!(sink.events().is_empty(), "manual STOP must not chime");
+
+        // A service-initiated interruption of another session counts.
+        let service = EventFrame::parse(
+            r#"{"id":"evt_2","type":"session.execution.interrupted","data":{"sessionID":"ses_svc"}}"#,
+        )
+        .unwrap();
+        forward_event(&recorder, &server.client, &temp.path, &service, &attention).unwrap();
+        let snapshot = attention.snapshot();
+        assert_eq!(snapshot.total, 1);
+        assert_eq!(snapshot.counts.get(&project_id.to_string()), Some(&1));
+        let events = sink.events();
+        assert_eq!(events.len(), 1);
+        assert!(events[0].chime);
+        stub.stop();
+    }
+
+    #[test]
+    fn delete_cleanup_interruptions_do_not_add_attention() {
+        let server = TestServer::start("attention-delete-task-server");
+        let (_project_id, task_id) = server_twin(&server);
+        write_mapping(&server.client, task_id, "ses_del", "C:\\work").unwrap();
+        let stub = Stub::start(vec![
+            status_response(200, INTERRUPTED),
+            status_response(200, r#"{"data":[]}"#),
+        ]);
+        let temp = TempRegistration::new(
+            "attention-delete-task",
+            &registration_json(&stub.url, "pw"),
+        );
+        let (attention, sink) = attention_with_sink();
+        let recorder = RecorderSink::default();
+        before_task_delete(&server.client, &temp.path, task_id, &attention);
+        let frame = EventFrame::parse(
+            r#"{"id":"evt_1","type":"session.execution.interrupted","data":{"sessionID":"ses_del"}}"#,
+        )
+        .unwrap();
+        forward_event(&recorder, &server.client, &temp.path, &frame, &attention).unwrap();
+        assert_eq!(attention.snapshot().total, 0);
+        assert!(sink.events().is_empty());
+        stub.stop();
+    }
+
+    #[test]
+    fn delete_cleanup_of_a_project_does_not_add_attention() {
+        let server = TestServer::start("attention-delete-project-server");
+        let (project_id, first) = server_twin(&server);
+        let second = server_task(&server, project_id);
+        write_mapping(&server.client, first, "ses_a", "C:\\work").unwrap();
+        write_mapping(&server.client, second, "ses_b", "C:\\work").unwrap();
+        let stub = Stub::start(vec![
+            status_response(200, INTERRUPTED),
+            status_response(200, INTERRUPTED),
+            status_response(200, r#"{"data":[]}"#),
+            status_response(200, r#"{"data":[]}"#),
+        ]);
+        let temp = TempRegistration::new(
+            "attention-delete-project",
+            &registration_json(&stub.url, "pw"),
+        );
+        let (attention, sink) = attention_with_sink();
+        let recorder = RecorderSink::default();
+        before_project_delete(&server.client, &temp.path, project_id, &attention);
+        for (event_id, session) in [("evt_a", "ses_a"), ("evt_b", "ses_b")] {
+            let frame = EventFrame::parse(&format!(
+                r#"{{"id":"{event_id}","type":"session.execution.interrupted","data":{{"sessionID":"{session}"}}}}"#
+            ))
+            .unwrap();
+            forward_event(&recorder, &server.client, &temp.path, &frame, &attention).unwrap();
+        }
+        assert_eq!(attention.snapshot().total, 0);
+        assert!(sink.events().is_empty());
+        stub.stop();
+    }
+
+    #[test]
+    fn live_terminal_frame_chimes_once_and_duplicate_frames_are_silent() {
+        let server = TestServer::start("attention-live-server");
+        let (project_id, task_id) = server_twin(&server);
+        write_mapping(&server.client, task_id, "ses_x", "C:\\work").unwrap();
+        let stub = Stub::start(vec![
+            status_response(200, r#"{"data":[]}"#),
+            status_response(200, r#"{"data":[]}"#),
+        ]);
+        let temp = TempRegistration::new(
+            "attention-live",
+            &registration_json(&stub.url, "pw"),
+        );
+        let (attention, sink) = attention_with_sink();
+        let recorder = RecorderSink::default();
+        let succeeded = EventFrame::parse(
+            r#"{"id":"evt_1","type":"session.execution.succeeded","data":{"sessionID":"ses_x"}}"#,
+        )
+        .unwrap();
+        forward_event(&recorder, &server.client, &temp.path, &succeeded, &attention).unwrap();
+        forward_event(&recorder, &server.client, &temp.path, &succeeded, &attention).unwrap();
+        let snapshot = attention.snapshot();
+        assert_eq!(snapshot.total, 1);
+        assert_eq!(snapshot.counts.get(&project_id.to_string()), Some(&1));
+        let events = sink.events();
+        assert_eq!(events.len(), 1, "a repeated terminal frame adds nothing");
+        assert!(events[0].chime);
+        assert_eq!(recorder.0.lock().unwrap().len(), 2, "fan-out is unchanged");
+
+        // A frame of an unmapped session is ignored by the tracker.
+        let foreign = EventFrame::parse(
+            r#"{"id":"evt_2","type":"session.execution.succeeded","data":{"sessionID":"ses_other"}}"#,
+        )
+        .unwrap();
+        forward_event(&recorder, &server.client, &temp.path, &foreign, &attention).unwrap();
+        assert_eq!(attention.snapshot().total, 1);
+        assert_eq!(sink.events().len(), 1);
+        stub.stop();
+    }
+
+    #[test]
+    fn startup_resync_with_succeeded_waiting_and_pending_ask_is_silent() {
+        let server = TestServer::start("attention-resync-server");
+        let (_, task_id) = server_twin(&server);
+        write_mapping(&server.client, task_id, "ses_y", "C:\\work").unwrap();
+        let _: TaskMessageDto = serde_json::from_value(
+            server
+                .client
+                .call(
+                    "task_message_append",
+                    json!({
+                        "task_id": task_id,
+                        "role": "agent",
+                        "kind": "ask_question",
+                        "text": "Which roses?",
+                    }),
+                )
+                .unwrap(),
+        )
+        .unwrap();
+        let stub = Stub::start(vec![
+            status_response(200, r#"{"data":{"id":"ses_y"}}"#),
+            status_response(
+                200,
+                r#"{"data":[{"id":"perm_1","sessionID":"ses_y","action":"bash","resources":["git push"],"message":null}]}"#,
+            ),
+            status_response(200, r#"{"data":{"id":"ses_y"}}"#),
+            status_response(
+                200,
+                r#"{"data":[{"id":"perm_1","sessionID":"ses_y","action":"bash","resources":["git push"],"message":null}]}"#,
+            ),
+        ]);
+        let temp = TempRegistration::new(
+            "attention-resync",
+            &registration_json(&stub.url, "pw"),
+        );
+        let (attention, sink) = attention_with_sink();
+        let recorder = RecorderSink::default();
+
+        resync_statuses(&recorder, &server.client, &temp.path, &attention);
+        assert_eq!(attention.snapshot().total, 0);
+        assert!(sink.events().is_empty());
+
+        // A duplicate waiting frame and a repeat status push add nothing.
+        let permission = EventFrame::parse(
+            r#"{"id":"evt_p","type":"permission.asked","data":{"id":"perm_1","sessionID":"ses_y"}}"#,
+        )
+        .unwrap();
+        forward_event(&recorder, &server.client, &temp.path, &permission, &attention).unwrap();
+        resync_statuses(&recorder, &server.client, &temp.path, &attention);
+        assert_eq!(attention.snapshot().total, 0);
+        assert!(sink.events().is_empty());
+        stub.stop();
+
+        // A succeeded snapshot recorded at startup also stays silent when the
+        // same terminal frame repeats.
+        let server = TestServer::start("attention-resync-succeeded-server");
+        let (_, task_id) = server_twin(&server);
+        write_mapping(&server.client, task_id, "ses_z", "C:\\work").unwrap();
+        let stub = Stub::start(vec![
+            status_response(200, r#"{"data":{"id":"ses_z","outcome":"succeeded"}}"#),
+            status_response(200, r#"{"data":[]}"#),
+            status_response(200, r#"{"data":[]}"#),
+        ]);
+        let temp = TempRegistration::new(
+            "attention-resync-succeeded",
+            &registration_json(&stub.url, "pw"),
+        );
+        let (attention, sink) = attention_with_sink();
+        let recorder = RecorderSink::default();
+        resync_statuses(&recorder, &server.client, &temp.path, &attention);
+        assert_eq!(attention.snapshot().total, 0);
+        let repeated = EventFrame::parse(
+            r#"{"id":"evt_z","type":"session.execution.succeeded","data":{"sessionID":"ses_z"}}"#,
+        )
+        .unwrap();
+        forward_event(&recorder, &server.client, &temp.path, &repeated, &attention).unwrap();
+        assert_eq!(attention.snapshot().total, 0);
+        assert!(sink.events().is_empty());
+        stub.stop();
+    }
+
+    #[test]
+    fn attention_sync_handles_ask_lifecycle_and_project_pruning() {
+        let server = TestServer::start("attention-sync-server");
+        let project_id = server_project(&server, "Garden");
+        let task_id = server_task(&server, project_id);
+        let unmapped_task = server_task(&server, project_id);
+        write_mapping(&server.client, task_id, "ses_1", "C:\\work").unwrap();
+        set_integration_enabled(&server.client, true).unwrap();
+        let (attention, sink) = attention_with_sink();
+
+        // An ask already pending at baseline is silent.
+        let first_question = ask_question_of(&server, task_id, "Which roses?");
+        sync_attention(&server.client, &attention, SyncMode::Baseline);
+        assert_eq!(attention.snapshot().total, 0);
+        assert!(sink.events().is_empty());
+
+        // Steady live round with the same pending ask: silent.
+        sync_attention(&server.client, &attention, SyncMode::Live);
+        assert!(sink.events().is_empty());
+
+        // Answering clears the observation flag even though marking the
+        // question answered leaves the revision alone.
+        let stub = Stub::start(vec![status_response(200, PROMPTED)]);
+        let temp = TempRegistration::new(
+            "attention-sync-answer",
+            &registration_json(&stub.url, "pw"),
+        );
+        answer_question(
+            &server.client,
+            &temp.path,
+            &first_question,
+            "The red ones",
+            &attention,
+        )
+        .unwrap();
+        stub.stop();
+
+        // An ask on an unmapped task is ignored.
+        let _ = ask_question_of(&server, unmapped_task, "Unmapped?");
+        sync_attention(&server.client, &attention, SyncMode::Live);
+        assert_eq!(attention.snapshot().total, 0);
+        assert!(sink.events().is_empty());
+
+        // A new ask after the answer counts once.
+        let _ = ask_question_of(&server, task_id, "Which pot?");
+        sync_attention(&server.client, &attention, SyncMode::Live);
+        let snapshot = attention.snapshot();
+        assert_eq!(snapshot.total, 1);
+        assert_eq!(snapshot.counts.get(&project_id.to_string()), Some(&1));
+        let events = sink.events();
+        assert_eq!(events.len(), 1);
+        assert!(events[0].chime);
+
+        // A second pending ask while the task is already waiting adds nothing.
+        let _ = ask_question_of(&server, task_id, "And the soil?");
+        sync_attention(&server.client, &attention, SyncMode::Live);
+        assert_eq!(attention.snapshot().total, 1);
+        assert_eq!(sink.events().len(), 1);
+
+        // While the integration is off the sync records nothing.
+        let second_task = server_task(&server, project_id);
+        write_mapping(&server.client, second_task, "ses_2", "C:\\work").unwrap();
+        set_integration_enabled(&server.client, false).unwrap();
+        let _ = ask_question_of(&server, second_task, "Off?");
+        sync_attention(&server.client, &attention, SyncMode::Live);
+        assert_eq!(attention.snapshot(), snapshot);
+        assert_eq!(sink.events().len(), 1);
+
+        // A project deleted elsewhere prunes its count silently.
+        set_integration_enabled(&server.client, true).unwrap();
+        server
+            .client
+            .call("project_delete", json!({ "id": project_id }))
+            .unwrap();
+        sync_attention(&server.client, &attention, SyncMode::Live);
+        assert_eq!(attention.snapshot().total, 0);
+        let events = sink.events();
+        assert_eq!(events.len(), 2);
+        assert!(!events[1].chime);
+        assert_eq!(events[1].total, 0);
     }
 }

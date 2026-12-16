@@ -17,6 +17,9 @@
   --color-accent: light-dark(#3d5f56, #6ba093);
   --color-on-accent: light-dark(#ffffff, #15171c);
   --color-danger: light-dark(#b3261e, #ef7167);
+  /* Fixed attention red (red in both themes) for rail badges; the white count
+     text clears AA contrast on it and it matches the Windows overlay badge. */
+  --color-attention: #c62828;
   /* Agent execution status tones: the card's status dot carries the colour;
      the light theme keeps AA-dark values, the dark theme brightens them. */
   --color-success: light-dark(#257a46, #7fc9a2);

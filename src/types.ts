@@ -150,6 +150,19 @@ export type AgentEventPayload =
   | { kind: "event"; taskId: number; event: string; data: Record<string, unknown> }
   | { kind: "status"; status: AgentStatusDto };
 
+// Runtime-only unseen attention counts: non-zero per-project counts keyed by
+// project id and their sum (the Windows taskbar total).
+export interface AgentAttentionSnapshotDto {
+  counts: Record<string, number>;
+  total: number;
+}
+
+// Payload of the `agent-attention` event. `chime` means a qualifying
+// attention transition occurred, not that a count changed.
+export type AgentAttentionEventPayload = AgentAttentionSnapshotDto & {
+  chime: boolean;
+};
+
 // One row of a task's agent-chat thread, as the server stores and the Agents
 // tab renders it: the role and the optional kind, the text and the creation
 // time. `sessionId` names the session a message came from; local-only rows
