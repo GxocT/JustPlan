@@ -262,6 +262,24 @@ dialog[open] {
   display: none;
 }
 
+/* The board viewport is focusable only for native arrow-key scrolling; the
+   viewport itself never draws a frame around the dashboard. */
+.board-scroller:focus-visible {
+  outline: none;
+}
+
+/* Active drag-scroll: live panning drives scrollLeft directly with snapping
+   and smooth scrolling off, text selection suppressed and a grabbing cursor. */
+.board-scroller.board-dragging {
+  scroll-snap-type: none;
+  scroll-behavior: auto;
+  user-select: none;
+  cursor: grabbing;
+}
+.board-scroller.board-dragging * {
+  cursor: grabbing;
+}
+
 /* The board carousel scrolls its control jumps smoothly; reduced motion
    keeps every scroll instant. The initial target and the column-only reveal
    set their scroll properties with behavior "instant" and stay unaffected. */
