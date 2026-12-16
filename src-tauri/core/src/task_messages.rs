@@ -33,8 +33,10 @@ const ROW_COLUMNS: &str =
     "id, task_id, session_id, role, kind, text, answered_at, created_at";
 
 /// The task's thread in order: creation time first, the row id breaking
-/// ties within a millisecond.
+/// ties within a millisecond. Stale pending ask questions are repaired first,
+/// so the listing and its DTOs always agree with the status derivation.
 pub fn list(conn: &Connection, task_id: i64) -> Result<Vec<TaskMessageDto>, String> {
+    repair_stale_asks(conn, Some(task_id))?;
     let mut stmt = conn
         .prepare(&format!(
             "SELECT {ROW_COLUMNS} FROM task_messages WHERE task_id = ?1
@@ -75,10 +77,73 @@ pub fn mark_answered(conn: &Connection, id: &str) -> Result<bool, String> {
     Ok(changed > 0)
 }
 
+/// Resolves every pending ask question of one task in one statement: a
+/// delivered reply closes all open questions of the task, so an older
+/// question cannot outlive a later answer. Returns the number of rows
+/// resolved; a repeat finds none pending.
+pub fn resolve_pending_asks(conn: &Connection, task_id: i64) -> Result<usize, String> {
+    let changed = conn
+        .execute(
+            "UPDATE task_messages SET answered_at = ?2
+             WHERE task_id = ?1 AND kind = 'ask_question' AND answered_at IS NULL",
+            params![task_id.to_string(), chrono::Local::now().timestamp_millis()],
+        )
+        .map_err(|e| e.to_string())?;
+    Ok(changed)
+}
+
+/// Repairs stale pending ask questions from stored thread history: a pending
+/// ask is resolved when the task's thread contains a user prompt ordered after
+/// it by the thread's own order (`created_at`, then `id`). `task_id` scopes
+/// the repair to one task; `None` repairs every task. Idempotent — a repeat
+/// finds no stale rows.
+pub fn repair_stale_asks(conn: &Connection, task_id: Option<i64>) -> Result<usize, String> {
+    let now = chrono::Local::now().timestamp_millis();
+    let changed = match task_id {
+        Some(task_id) => conn.execute(
+            "UPDATE task_messages AS question
+             SET answered_at = ?2
+             WHERE question.task_id = ?1
+               AND question.kind = 'ask_question'
+               AND question.answered_at IS NULL
+               AND EXISTS (
+                   SELECT 1 FROM task_messages AS prompt
+                   WHERE prompt.task_id = question.task_id
+                     AND prompt.role = 'user'
+                     AND prompt.kind = 'prompt'
+                     AND (prompt.created_at > question.created_at
+                          OR (prompt.created_at = question.created_at
+                              AND prompt.id > question.id))
+               )",
+            params![task_id.to_string(), now],
+        ),
+        None => conn.execute(
+            "UPDATE task_messages AS question
+             SET answered_at = ?1
+             WHERE question.kind = 'ask_question'
+               AND question.answered_at IS NULL
+               AND EXISTS (
+                   SELECT 1 FROM task_messages AS prompt
+                   WHERE prompt.task_id = question.task_id
+                     AND prompt.role = 'user'
+                     AND prompt.kind = 'prompt'
+                     AND (prompt.created_at > question.created_at
+                          OR (prompt.created_at = question.created_at
+                              AND prompt.id > question.id))
+               )",
+            params![now],
+        ),
+    }
+    .map_err(|e| e.to_string())?;
+    Ok(changed)
+}
+
 /// The task ids that carry a pending ask question — `kind = 'ask_question'`
-/// with `answered_at` NULL — for the execution-status derivation. Legacy
-/// `question` rows are permission rows and never match.
+/// with `answered_at` NULL — for the execution-status derivation. Stale rows
+/// with a later delivered prompt are repaired first. Legacy `question` rows
+/// are permission rows and never match.
 pub fn pending_ask_task_ids(conn: &Connection) -> Result<Vec<i64>, String> {
+    repair_stale_asks(conn, None)?;
     let mut stmt = conn
         .prepare(
             "SELECT DISTINCT task_id FROM task_messages
@@ -381,5 +446,140 @@ mod tests {
     fn get_answers_none_for_an_unknown_id() {
         let (conn, _task_id) = seeded("thread-ask-unknown");
         assert!(get(&conn, "nope").unwrap().is_none());
+    }
+
+    fn second_task(conn: &Connection, name: &str) -> i64 {
+        let project = projects::add_project(conn, name).unwrap();
+        tasks::add_task(conn, project.id, "propose", "Task", "Description", &[])
+            .unwrap()
+            .id
+    }
+
+    fn insert_at(
+        conn: &Connection,
+        id: &str,
+        task_id: i64,
+        role: &str,
+        kind: &str,
+        created_at: i64,
+    ) {
+        conn.execute(
+            "INSERT INTO task_messages
+                (id, task_id, session_id, role, kind, text, oc_message_id, created_at)
+             VALUES (?1, ?2, NULL, ?3, ?4, ?5, NULL, ?6)",
+            params![id, task_id.to_string(), role, kind, id, created_at],
+        )
+        .unwrap();
+    }
+
+    #[test]
+    fn resolve_pending_asks_is_task_scoped_and_only_touches_pending_questions() {
+        let (conn, task_id) = seeded("thread-resolve-asks");
+        let other_task = second_task(&conn, "Other");
+        let first = append(&conn, task_id, None, "agent", Some("ask_question"), "First?", None)
+            .unwrap();
+        let second =
+            append(&conn, task_id, None, "agent", Some("ask_question"), "Second?", None)
+                .unwrap();
+        let other = append(&conn, other_task, None, "agent", Some("ask_question"), "Other?", None)
+            .unwrap();
+        let prompt = append(&conn, task_id, None, "user", Some("prompt"), "go", None).unwrap();
+        let permission =
+            append(&conn, task_id, None, "system", Some("question"), "allow?", None).unwrap();
+        assert!(mark_answered(&conn, &first.id).unwrap());
+        let first_answered_at = get(&conn, &first.id).unwrap().unwrap().answered_at;
+
+        // One statement resolves the task's remaining pending ask only.
+        assert_eq!(resolve_pending_asks(&conn, task_id).unwrap(), 1);
+        assert!(get(&conn, &second.id).unwrap().unwrap().answered_at.is_some());
+        assert_eq!(
+            get(&conn, &first.id).unwrap().unwrap().answered_at,
+            first_answered_at
+        );
+        assert_eq!(get(&conn, &other.id).unwrap().unwrap().answered_at, None);
+        assert_eq!(get(&conn, &prompt.id).unwrap().unwrap().answered_at, None);
+        assert_eq!(get(&conn, &permission.id).unwrap().unwrap().answered_at, None);
+        // A repeat finds nothing left to resolve.
+        assert_eq!(resolve_pending_asks(&conn, task_id).unwrap(), 0);
+    }
+
+    #[test]
+    fn thread_listing_repairs_stale_asks_and_keeps_latest_questions_pending() {
+        let (conn, task_a) = seeded("thread-repair-list");
+        let task_b = second_task(&conn, "Project B");
+        let task_c = second_task(&conn, "Project C");
+        let task_d = second_task(&conn, "Project D");
+        let task_e = second_task(&conn, "Project E");
+
+        // Ask followed by a later delivered prompt: stale.
+        insert_at(&conn, "q_a", task_a, "agent", "ask_question", 100);
+        insert_at(&conn, "p_a", task_a, "user", "prompt", 200);
+        // Same-millisecond tie with a smaller prompt id: the prompt is ordered
+        // before the question, so the question stays pending.
+        insert_at(&conn, "q_b", task_b, "agent", "ask_question", 100);
+        insert_at(&conn, "p_b0", task_b, "user", "prompt", 100);
+        // Same-millisecond tie with a greater prompt id: later, so repaired.
+        insert_at(&conn, "q_c", task_c, "agent", "ask_question", 100);
+        insert_at(&conn, "q_c1", task_c, "user", "prompt", 100);
+        // Latest unanswered question with an earlier prompt: stays pending.
+        insert_at(&conn, "p_d", task_d, "user", "prompt", 100);
+        insert_at(&conn, "q_d", task_d, "agent", "ask_question", 200);
+        // A later agent reply is not a delivered user prompt.
+        insert_at(&conn, "q_e", task_e, "agent", "ask_question", 100);
+        insert_at(&conn, "r_e", task_e, "agent", "reply", 200);
+
+        let thread_a = list(&conn, task_a).unwrap();
+        let question_a = thread_a.iter().find(|m| m.id == "q_a").unwrap();
+        let repaired_at = question_a.answered_at.expect("stale ask must be answered");
+        assert!(repaired_at > 0);
+        // Repeat repair is idempotent and the timestamp does not move.
+        assert_eq!(repair_stale_asks(&conn, Some(task_a)).unwrap(), 0);
+        let thread_a = list(&conn, task_a).unwrap();
+        assert_eq!(
+            thread_a.iter().find(|m| m.id == "q_a").unwrap().answered_at,
+            Some(repaired_at)
+        );
+
+        let thread_c = list(&conn, task_c).unwrap();
+        assert!(thread_c.iter().find(|m| m.id == "q_c").unwrap().answered_at.is_some());
+
+        let thread_b = list(&conn, task_b).unwrap();
+        assert_eq!(thread_b.iter().find(|m| m.id == "q_b").unwrap().answered_at, None);
+        let thread_d = list(&conn, task_d).unwrap();
+        assert_eq!(thread_d.iter().find(|m| m.id == "q_d").unwrap().answered_at, None);
+        let thread_e = list(&conn, task_e).unwrap();
+        assert_eq!(thread_e.iter().find(|m| m.id == "q_e").unwrap().answered_at, None);
+    }
+
+    #[test]
+    fn pending_derivation_repairs_stale_asks_and_stays_repaired() {
+        let (conn, stale_task) = seeded("thread-repair-pending");
+        let waiting_task = second_task(&conn, "Waiting");
+        insert_at(&conn, "q_stale", stale_task, "agent", "ask_question", 100);
+        insert_at(&conn, "p_later", stale_task, "user", "prompt", 200);
+        insert_at(&conn, "q_waiting", waiting_task, "agent", "ask_question", 300);
+
+        assert_eq!(pending_ask_task_ids(&conn).unwrap(), vec![waiting_task]);
+        let repaired = get(&conn, "q_stale").unwrap().unwrap();
+        assert!(repaired.answered_at.is_some());
+        // Repeat reads keep the repaired row resolved and the question pending.
+        assert_eq!(pending_ask_task_ids(&conn).unwrap(), vec![waiting_task]);
+        assert_eq!(repair_stale_asks(&conn, None).unwrap(), 0);
+        assert!(list(&conn, stale_task)
+            .unwrap()
+            .iter()
+            .find(|m| m.id == "q_stale")
+            .unwrap()
+            .answered_at
+            .is_some());
+        assert_eq!(
+            list(&conn, waiting_task)
+                .unwrap()
+                .iter()
+                .find(|m| m.id == "q_waiting")
+                .unwrap()
+                .answered_at,
+            None
+        );
     }
 }

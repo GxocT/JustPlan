@@ -201,6 +201,7 @@ interface AttentionRuntime {
 }
 
 function buildAttentionBaseline(): Map<number, AttentionObserved> {
+  repairStaleAsks();
   const observed = new Map<number, AttentionObserved>();
   const latestRuns = new Map<number, AgentRunRow>();
   for (const run of state.agent.runs) latestRuns.set(run.taskId, run);
@@ -1388,6 +1389,8 @@ export async function agentDispatch(taskId: number, promptText: string): Promise
     });
     session.running = true;
     session.outcome = null;
+    // A new run closes every abandoned pending question of the task.
+    resolvePendingAsksAfterDelivery(taskId);
     persist();
     attentionStarted(taskId, session.id);
     emitSessionEvent(taskId, session.id, "session.execution.started", {});
@@ -1407,8 +1410,12 @@ export function agentInterrupt(taskId: number): void {
     throw new Error("this task has no OpenCode session to interrupt");
   }
   const session = state.agent.sessions.find((s) => s.id === run.sessionId);
-  // Interrupting an idle or gone session cancels nothing, like the service.
-  if (!session || !session.running) return;
+  // Interrupting an idle or gone session cancels nothing, like the service —
+  // but the accepted interrupt still closes any pending ask question.
+  if (!session || !session.running) {
+    resolvePendingAsksAfterDelivery(taskId);
+    return;
+  }
   session.running = false;
   session.outcome = "interrupted";
   const task = state.tasks.find((t) => t.id === taskId);
@@ -1417,6 +1424,7 @@ export function agentInterrupt(taskId: number): void {
     attentionSuppressSession(session.id);
     attentionTerminal(task.id, task.projectId, session.id, "interrupted");
   }
+  resolvePendingAsksAfterDelivery(taskId);
   persist();
   emitSessionEvent(taskId, session.id, "session.execution.interrupted", {});
   pushStatus(taskId);
@@ -1443,6 +1451,7 @@ export function agentStatuses(): AgentStatusDto[] {
 // service surfaces as the row's error, mirroring the backend's HTTP 404
 // describe.
 function pendingAskFor(taskId: number): boolean {
+  repairStaleAsks(taskId);
   return state.agent.messages.some(
     (m) => m.taskId === taskId && m.kind === "ask_question" && m.answeredAt === null,
   );
@@ -1531,12 +1540,70 @@ function appendThreadMessage(row: AgentMessageRow): void {
   state.agent.messages.push(row);
 }
 
+// The thread's total order: creation time first, the row id breaking ties
+// within a millisecond — shared by the listing and stale-ask repair.
+function compareThreadOrder(a: AgentMessageRow, b: AgentMessageRow): number {
+  return a.createdAt - b.createdAt || a.id.localeCompare(b.id);
+}
+
+// Port of task_messages::repair_stale_asks: a pending ask with a user prompt
+// ordered after it in the same task's thread is stale and resolved. Scoped
+// to one task when given; idempotent; persisted like other mock state.
+function repairStaleAsks(taskId?: number): number {
+  const now = Date.now();
+  let changed = 0;
+  for (const question of state.agent.messages) {
+    if (question.kind !== "ask_question" || question.answeredAt !== null) continue;
+    if (taskId !== undefined && question.taskId !== taskId) continue;
+    const hasLaterPrompt = state.agent.messages.some(
+      (message) =>
+        message.taskId === question.taskId &&
+        message.role === "user" &&
+        message.kind === "prompt" &&
+        compareThreadOrder(message, question) > 0,
+    );
+    if (hasLaterPrompt) {
+      question.answeredAt = now;
+      changed += 1;
+    }
+  }
+  if (changed > 0) persist();
+  return changed;
+}
+
+// Port of task_messages::resolve_pending_asks: one task-scoped statement
+// closes every pending ask question, including any older open one.
+function resolvePendingAsks(taskId: number): number {
+  const now = Date.now();
+  let resolved = 0;
+  for (const message of state.agent.messages) {
+    if (
+      message.taskId === taskId &&
+      message.kind === "ask_question" &&
+      message.answeredAt === null
+    ) {
+      message.answeredAt = now;
+      resolved += 1;
+    }
+  }
+  return resolved;
+}
+
+// The shared post-delivery helper: resolve the task's pending asks and clear
+// the attention observation so the next ask is a fresh transition.
+function resolvePendingAsksAfterDelivery(taskId: number): void {
+  resolvePendingAsks(taskId);
+  attentionQuestionAnswered(taskId);
+  persist();
+}
+
 // Port of the `task_message_list` command: the task's thread in order —
 // creation time first, the row id breaking ties within a millisecond.
 export function taskMessageList(taskId: number): TaskMessageDto[] {
+  repairStaleAsks(taskId);
   return state.agent.messages
     .filter((m) => m.taskId === taskId)
-    .toSorted((a, b) => a.createdAt - b.createdAt || a.id.localeCompare(b.id))
+    .toSorted(compareThreadOrder)
     .map((m) => ({ ...m }));
 }
 
@@ -1595,14 +1662,17 @@ export async function agentSendFollowUp(taskId: number, text: string): Promise<v
     answeredAt: null,
     createdAt: Date.now(),
   });
+  // Any delivered reply closes every pending question of the task.
+  resolvePendingAsksAfterDelivery(taskId);
   persist();
 }
 
-// Port of agent_dispatch::answer_question: resolve the question, send the
-// text through the follow-up route (send first, persist second) and mark
-// the question answered only once the delivery succeeded — an undeliverable
-// answer leaves it pending with its error, and a question that is not
-// pending anymore is refused before anything is sent.
+// Port of agent_dispatch::answer_question: validate the question, send the
+// text through the follow-up route (send first, persist second) — the
+// follow-up's shared resolution closes every pending ask question only once
+// delivery succeeded. An undeliverable answer leaves them pending with its
+// error, and a question that is not pending anymore is refused before
+// anything is sent.
 export async function agentAnswerQuestion(questionId: string, text: string): Promise<void> {
   requireIntegrationEnabled();
   await new Promise((resolve) => setTimeout(resolve, 40));
@@ -1613,9 +1683,6 @@ export async function agentAnswerQuestion(questionId: string, text: string): Pro
     throw new Error("this question is not awaiting an answer");
   }
   await agentSendFollowUp(question.taskId, text);
-  question.answeredAt = Date.now();
-  persist();
-  attentionQuestionAnswered(question.taskId);
 }
 
 // ---- the scripted transitions (window.__tpMock.agent) ----

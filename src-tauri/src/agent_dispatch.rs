@@ -365,6 +365,7 @@ pub(crate) fn dispatch(
     registration_path: &Path,
     task_id: i64,
     prompt_text: &str,
+    attention: &AttentionTracker,
     registry: &InFlight,
 ) -> Result<(), String> {
     // Single-flight: one dispatch in flight per task; a second activation
@@ -411,7 +412,9 @@ pub(crate) fn dispatch(
         "prompt",
         prompt_text,
         &message_id,
-    )
+    )?;
+    // A new run abandons any question left open by the previous one.
+    resolve_pending_asks_after_delivery(server, task_id, attention)
 }
 
 /// Interrupts the mapped session's active run. Interrupting never moves the
@@ -429,7 +432,8 @@ pub(crate) fn interrupt(
     // The user's own STOP must not raise an attention event when the
     // interrupted frame arrives.
     attention.suppress_session(&mapping.session_id);
-    Ok(())
+    // An abandoned question does not outlive the interrupted session.
+    resolve_pending_asks_after_delivery(server, task_id, attention)
 }
 
 /// Sends the user's decision for one of a task's pending permission requests.
@@ -486,17 +490,35 @@ fn append_message(
     Ok(())
 }
 
+/// Resolves the task's pending ask questions after a user action was
+/// delivered, and clears the attention observation so the next ask is a
+/// fresh transition into waiting. Only called once delivery succeeded: a
+/// failed action leaves every question pending with its error.
+fn resolve_pending_asks_after_delivery(
+    server: &ServerClient,
+    task_id: i64,
+    attention: &AttentionTracker,
+) -> Result<(), String> {
+    server
+        .call("task_message_resolve_asks", json!({ "task_id": task_id }))
+        .map_err(|failure| failure.to_string())?;
+    attention.question_answered(task_id);
+    Ok(())
+}
+
 /// Sends a follow-up to the task's latest session and appends it to the
 /// thread — send first, persist second: an undeliverable send enters
 /// nothing and shows its error, and the fresh idempotency id makes the
 /// send itself retry-safe. A 404 — the session is gone — creates a fresh
 /// unseeded session in the project's working directory and sends there;
 /// the thread keeps its old messages under their old session ids (spec).
+/// Once delivered, every pending ask question of the task is resolved.
 pub(crate) fn send_follow_up(
     server: &ServerClient,
     registration_path: &Path,
     task_id: i64,
     text: &str,
+    attention: &AttentionTracker,
 ) -> Result<(), String> {
     let mapping = read_mapping(server, task_id)?
         .ok_or_else(|| "this task has no OpenCode session".to_string())?;
@@ -527,13 +549,15 @@ pub(crate) fn send_follow_up(
         "prompt",
         text,
         &message_id,
-    )
+    )?;
+    // Any delivered reply closes every pending question of the task.
+    resolve_pending_asks_after_delivery(server, task_id, attention)
 }
 
 /// Answers one pending ask question: resolves the question's task, sends
 /// the answer through the follow-up route (latest session, fresh unseeded
-/// session on 404, send-first-persist-second) and marks the question
-/// answered only once the delivery succeeded — an undeliverable answer
+/// session on 404, send-first-persist-second) and resolves every pending
+/// question only once the delivery succeeded — an undeliverable answer
 /// leaves it pending with its error visible, and a question that is not
 /// pending anymore is refused before anything is sent (design D4).
 pub(crate) fn answer_question(
@@ -553,14 +577,9 @@ pub(crate) fn answer_question(
     if question.kind.as_deref() != Some("ask_question") || question.answered_at.is_some() {
         return Err("this question is not awaiting an answer".to_string());
     }
-    send_follow_up(server, registration_path, question.task_id, text)?;
-    // Marked only after the delivery: the marking cannot drift from it.
-    server
-        .call(
-            "task_message_mark_answered",
-            json!({ "id": question_id }),
-        )
-        .map_err(|failure| failure.to_string())?;
+    // The delegated follow-up resolves every pending ask question of the
+    // task and clears the attention observation after delivery.
+    send_follow_up(server, registration_path, question.task_id, text, attention)?;
     // The marking does not bump the revision, so the next sync may not run
     // before a new ask arrives: clear the observation here so the next ask is
     // a fresh transition into waiting.
@@ -1225,7 +1244,7 @@ mod tests {
             TempRegistration::new("dispatch-create", &registration_json(&stub.url, "pw"));
         let registry = Mutex::new(HashSet::new());
 
-        dispatch(&server.client, &temp.path, task_id, "Apply task T-42", &registry)
+        dispatch(&server.client, &temp.path, task_id, "Apply task T-42", &test_attention(), &registry)
             .unwrap();
 
         let requests = stub.requests();
@@ -1259,7 +1278,7 @@ mod tests {
             TempRegistration::new("dispatch-noworkdir", &registration_json(&stub.url, "pw"));
         let registry = Mutex::new(HashSet::new());
 
-        let error = dispatch(&server.client, &temp.path, task_id, "text", &registry)
+        let error = dispatch(&server.client, &temp.path, task_id, "text", &test_attention(), &registry)
             .unwrap_err();
         assert!(error.contains("working directory"), "unexpected error: {error}");
         // No session was created: the service was never called.
@@ -1282,7 +1301,7 @@ mod tests {
             TempRegistration::new("dispatch-stale", &registration_json(&stub.url, "pw"));
         let registry = Mutex::new(HashSet::new());
 
-        let error = dispatch(&server.client, &temp.path, task_id, "text", &registry)
+        let error = dispatch(&server.client, &temp.path, task_id, "text", &test_attention(), &registry)
             .unwrap_err();
         assert!(
             error.contains("does not exist or is not a directory"),
@@ -1302,7 +1321,7 @@ mod tests {
                 }),
             )
             .unwrap();
-        let error = dispatch(&server.client, &temp.path, task_id, "text", &registry)
+        let error = dispatch(&server.client, &temp.path, task_id, "text", &test_attention(), &registry)
             .unwrap_err();
         assert!(
             error.contains("does not exist or is not a directory"),
@@ -1349,8 +1368,8 @@ mod tests {
             TempRegistration::new("dispatch-reattach", &registration_json(&stub.url, "pw"));
         let registry = Mutex::new(HashSet::new());
 
-        dispatch(&server.client, &temp.path, task_id, "first", &registry).unwrap();
-        dispatch(&server.client, &temp.path, task_id, "second", &registry).unwrap();
+        dispatch(&server.client, &temp.path, task_id, "first", &test_attention(), &registry).unwrap();
+        dispatch(&server.client, &temp.path, task_id, "second", &test_attention(), &registry).unwrap();
 
         // The restart: the startup push resolves every task's current state.
         let recorder = RecorderSink::default();
@@ -1438,7 +1457,7 @@ mod tests {
 
         for task_id in [backlog, done, custom] {
             let error =
-                dispatch(&server.client, &temp.path, task_id, "go", &registry).unwrap_err();
+                dispatch(&server.client, &temp.path, task_id, "go", &test_attention(), &registry).unwrap_err();
             assert!(
                 error.contains("no dispatch contract"),
                 "unexpected error: {error}"
@@ -1449,7 +1468,7 @@ mod tests {
         assert_eq!(stub.request_count(), 0);
 
         // A phase status dispatches with its contract prompt.
-        dispatch(&server.client, &temp.path, phase, "go", &registry).unwrap();
+        dispatch(&server.client, &temp.path, phase, "go", &test_attention(), &registry).unwrap();
         let requests = stub.requests();
         assert_eq!(requests.len(), 2);
         assert_eq!(requests[0].path, "/api/session");
@@ -1474,8 +1493,8 @@ mod tests {
             TempRegistration::new("dispatch-fresh", &registration_json(&stub.url, "pw"));
         let registry = Mutex::new(HashSet::new());
 
-        dispatch(&server.client, &temp.path, task_id, "first", &registry).unwrap();
-        dispatch(&server.client, &temp.path, task_id, "second", &registry).unwrap();
+        dispatch(&server.client, &temp.path, task_id, "first", &test_attention(), &registry).unwrap();
+        dispatch(&server.client, &temp.path, task_id, "second", &test_attention(), &registry).unwrap();
 
         let requests = stub.requests();
         assert_eq!(requests.len(), 4);
@@ -1541,7 +1560,7 @@ mod tests {
         );
         let registry = Mutex::new(HashSet::new());
 
-        dispatch(&server.client, &temp.path, task_id, "new directory", &registry)
+        dispatch(&server.client, &temp.path, task_id, "new directory", &test_attention(), &registry)
             .unwrap();
 
         let requests = stub.requests();
@@ -1581,8 +1600,8 @@ mod tests {
             TempRegistration::new("dispatch-fresh-id", &registration_json(&stub.url, "pw"));
         let registry = Mutex::new(HashSet::new());
 
-        dispatch(&server.client, &temp.path, task_id, "first", &registry).unwrap();
-        dispatch(&server.client, &temp.path, task_id, "second", &registry).unwrap();
+        dispatch(&server.client, &temp.path, task_id, "first", &test_attention(), &registry).unwrap();
+        dispatch(&server.client, &temp.path, task_id, "second", &test_attention(), &registry).unwrap();
 
         let ids: Vec<String> = stub
             .requests()
@@ -1632,6 +1651,7 @@ mod tests {
                     &registration_path,
                     task_id,
                     "double",
+                    &test_attention(),
                     &registry,
                 );
                 result_tx.send(result).unwrap();
@@ -1650,7 +1670,7 @@ mod tests {
 
         // The second activation is rejected, never queued into a prompt.
         let error =
-            dispatch(&server.client, &temp.path, task_id, "double", &registry).unwrap_err();
+            dispatch(&server.client, &temp.path, task_id, "double", &test_attention(), &registry).unwrap_err();
         assert!(
             error.contains("already in progress"),
             "unexpected error: {error}"
@@ -2447,7 +2467,7 @@ mod tests {
         let temp =
             TempRegistration::new("follow-up", &registration_json(&stub.url, "pw"));
 
-        send_follow_up(&server.client, &temp.path, task_id, "next step").unwrap();
+        send_follow_up(&server.client, &temp.path, task_id, "next step", &test_attention()).unwrap();
 
         // The send went to the latest mapped session with a fresh id...
         let requests = stub.requests();
@@ -2482,7 +2502,7 @@ mod tests {
 
         // The send fails: the error surfaces and nothing enters the thread —
         // send first, persist second.
-        let error = send_follow_up(&server.client, &temp.path, task_id, "next step").unwrap_err();
+        let error = send_follow_up(&server.client, &temp.path, task_id, "next step", &test_attention()).unwrap_err();
         assert!(!error.is_empty());
         assert!(thread_of(&server, task_id).is_empty());
         assert_eq!(stub.request_count(), 1);
@@ -2505,7 +2525,7 @@ mod tests {
         let temp =
             TempRegistration::new("follow-up-lost", &registration_json(&stub.url, "pw"));
 
-        send_follow_up(&server.client, &temp.path, task_id, "next step").unwrap();
+        send_follow_up(&server.client, &temp.path, task_id, "next step", &test_attention()).unwrap();
 
         let requests = stub.requests();
         assert_eq!(requests.len(), 3);
@@ -2538,7 +2558,7 @@ mod tests {
         let temp =
             TempRegistration::new("follow-up-nosession", &registration_json(&stub.url, "pw"));
 
-        let error = send_follow_up(&server.client, &temp.path, task_id, "next step").unwrap_err();
+        let error = send_follow_up(&server.client, &temp.path, task_id, "next step", &test_attention()).unwrap_err();
         assert_eq!(error, "this task has no OpenCode session");
         // Nothing was sent: the service was never called.
         assert_eq!(stub.request_count(), 0);
@@ -2566,6 +2586,26 @@ mod tests {
         )
         .unwrap();
         created.id
+    }
+
+    fn question_row(server: &TestServer, id: &str) -> TaskMessageDto {
+        serde_json::from_value(
+            server
+                .client
+                .call("task_message_get", json!({ "id": id }))
+                .unwrap(),
+        )
+        .unwrap()
+    }
+
+    fn append_prompt_of(server: &TestServer, task_id: i64, text: &str) {
+        server
+            .client
+            .call(
+                "task_message_append",
+                json!({ "task_id": task_id, "role": "user", "kind": "prompt", "text": text }),
+            )
+            .unwrap();
     }
 
     #[test]
@@ -2691,6 +2731,257 @@ mod tests {
     }
 
     #[test]
+    fn a_delivered_composer_follow_up_resolves_all_pending_asks() {
+        let workdir = real_dir("follow-up-asks-dir");
+        let server = TestServer::start("follow-up-asks-server");
+        let (_project_id, task_id) = server_task_with(&server, &workdir);
+        write_mapping(&server.client, task_id, "ses_idle", &workdir).unwrap();
+        let first = ask_question_of(&server, task_id, "Which roses?");
+        let second = ask_question_of(&server, task_id, "Which pot?");
+        let stub = Stub::start(vec![status_response(200, PROMPTED)]);
+        let temp =
+            TempRegistration::new("follow-up-asks", &registration_json(&stub.url, "pw"));
+
+        send_follow_up(
+            &server.client,
+            &temp.path,
+            task_id,
+            "the red ones",
+            &test_attention(),
+        )
+        .unwrap();
+
+        assert!(question_row(&server, &first).answered_at.is_some());
+        assert!(question_row(&server, &second).answered_at.is_some());
+        stub.stop();
+    }
+
+    #[test]
+    fn a_fresh_session_follow_up_resolves_pending_asks() {
+        let workdir = real_dir("follow-up-fresh-asks-dir");
+        let server = TestServer::start("follow-up-fresh-asks-server");
+        let (_project_id, task_id) = server_task_with(&server, &workdir);
+        write_mapping(&server.client, task_id, "ses_gone", &workdir).unwrap();
+        let question = ask_question_of(&server, task_id, "Which roses?");
+        let stub = Stub::start(vec![
+            status_response(404, ""),
+            status_response(200, CREATED),
+            status_response(200, PROMPTED),
+        ]);
+        let temp = TempRegistration::new(
+            "follow-up-fresh-asks",
+            &registration_json(&stub.url, "pw"),
+        );
+
+        send_follow_up(
+            &server.client,
+            &temp.path,
+            task_id,
+            "the red ones",
+            &test_attention(),
+        )
+        .unwrap();
+
+        assert!(question_row(&server, &question).answered_at.is_some());
+        stub.stop();
+    }
+
+    #[test]
+    fn an_undeliverable_composer_follow_up_keeps_pending_asks() {
+        let workdir = real_dir("follow-up-fail-asks-dir");
+        let server = TestServer::start("follow-up-fail-asks-server");
+        let (_project_id, task_id) = server_task_with(&server, &workdir);
+        write_mapping(&server.client, task_id, "ses_idle", &workdir).unwrap();
+        let question = ask_question_of(&server, task_id, "Which roses?");
+        let stub = Stub::start(vec![status_response(500, "")]);
+        let temp = TempRegistration::new(
+            "follow-up-fail-asks",
+            &registration_json(&stub.url, "pw"),
+        );
+
+        let error = send_follow_up(
+            &server.client,
+            &temp.path,
+            task_id,
+            "the red ones",
+            &test_attention(),
+        )
+        .unwrap_err();
+        assert!(!error.is_empty());
+        assert_eq!(question_row(&server, &question).answered_at, None);
+        stub.stop();
+    }
+
+    #[test]
+    fn an_answer_control_resolves_every_pending_question() {
+        let workdir = real_dir("answer-all-dir");
+        let server = TestServer::start("answer-all-server");
+        let (_project_id, task_id) = server_task_with(&server, &workdir);
+        write_mapping(&server.client, task_id, "ses_x", &workdir).unwrap();
+        let older = ask_question_of(&server, task_id, "Which roses?");
+        let newer = ask_question_of(&server, task_id, "Which pot?");
+        let stub = Stub::start(vec![status_response(200, PROMPTED)]);
+        let temp = TempRegistration::new("answer-all", &registration_json(&stub.url, "pw"));
+
+        answer_question(
+            &server.client,
+            &temp.path,
+            &newer,
+            "the big one",
+            &test_attention(),
+        )
+        .unwrap();
+
+        assert!(question_row(&server, &older).answered_at.is_some());
+        assert!(question_row(&server, &newer).answered_at.is_some());
+        stub.stop();
+    }
+
+    #[test]
+    fn a_successful_dispatch_resolves_pending_asks() {
+        let workdir = real_dir("dispatch-asks-dir");
+        let server = TestServer::start("dispatch-asks-server");
+        let (_project_id, task_id) = server_task_with(&server, &workdir);
+        let question = ask_question_of(&server, task_id, "Which roses?");
+        let stub = Stub::start(vec![
+            status_response(200, CREATED),
+            status_response(200, PROMPTED),
+        ]);
+        let temp = TempRegistration::new("dispatch-asks", &registration_json(&stub.url, "pw"));
+        let registry = Mutex::new(HashSet::new());
+
+        dispatch(
+            &server.client,
+            &temp.path,
+            task_id,
+            "Apply task T-7",
+            &test_attention(),
+            &registry,
+        )
+        .unwrap();
+
+        assert!(question_row(&server, &question).answered_at.is_some());
+        stub.stop();
+    }
+
+    #[test]
+    fn a_failed_dispatch_keeps_pending_asks() {
+        let server = TestServer::start("dispatch-fail-asks-server");
+        let (_project_id, task_id) = server_task_with(&server, "");
+        let question = ask_question_of(&server, task_id, "Which roses?");
+        let stub = Stub::start(vec![]);
+        let temp =
+            TempRegistration::new("dispatch-fail-asks", &registration_json(&stub.url, "pw"));
+        let registry = Mutex::new(HashSet::new());
+
+        let error = dispatch(
+            &server.client,
+            &temp.path,
+            task_id,
+            "text",
+            &test_attention(),
+            &registry,
+        )
+        .unwrap_err();
+        assert!(error.contains("working directory"), "unexpected error: {error}");
+        assert_eq!(question_row(&server, &question).answered_at, None);
+        assert_eq!(stub.request_count(), 0);
+        stub.stop();
+    }
+
+    #[test]
+    fn interrupt_resolves_pending_asks_and_clears_the_attention_observation() {
+        let server = TestServer::start("interrupt-asks-server");
+        let (project_id, task_id) = server_twin(&server);
+        write_mapping(&server.client, task_id, "ses_run", "C:\\work").unwrap();
+        set_integration_enabled(&server.client, true).unwrap();
+        let (attention, sink) = attention_with_sink();
+        let first = ask_question_of(&server, task_id, "Which roses?");
+        sync_attention(&server.client, &attention, SyncMode::Baseline);
+        assert_eq!(attention.snapshot().total, 0);
+        assert!(sink.events().is_empty());
+        let stub = Stub::start(vec![status_response(200, INTERRUPTED)]);
+        let temp =
+            TempRegistration::new("interrupt-asks", &registration_json(&stub.url, "pw"));
+
+        interrupt(&server.client, &temp.path, task_id, &attention).unwrap();
+
+        assert!(question_row(&server, &first).answered_at.is_some());
+        // The observation was cleared: a new ask qualifies as a fresh
+        // transition into waiting instead of looking already pending.
+        let _ = ask_question_of(&server, task_id, "Which pot?");
+        sync_attention(&server.client, &attention, SyncMode::Live);
+        let snapshot = attention.snapshot();
+        assert_eq!(snapshot.total, 1);
+        assert_eq!(snapshot.counts.get(&project_id.to_string()), Some(&1));
+        assert_eq!(sink.events().len(), 1);
+        stub.stop();
+    }
+
+    #[test]
+    fn a_failed_interrupt_keeps_pending_asks() {
+        let server = TestServer::start("interrupt-fail-asks-server");
+        let (_project_id, task_id) = server_twin(&server);
+        write_mapping(&server.client, task_id, "ses_run", "C:\\work").unwrap();
+        let question = ask_question_of(&server, task_id, "Which roses?");
+        let stub = Stub::start(vec![status_response(500, "")]);
+        let temp =
+            TempRegistration::new("interrupt-fail-asks", &registration_json(&stub.url, "pw"));
+
+        let error = interrupt(&server.client, &temp.path, task_id, &test_attention())
+            .unwrap_err();
+        assert!(!error.is_empty());
+        assert_eq!(question_row(&server, &question).answered_at, None);
+        stub.stop();
+    }
+
+    #[test]
+    fn agent_statuses_heals_stale_asks_and_keeps_latest_waiting() {
+        let server = TestServer::start("dispatch-statuses-heal-server");
+        let (_project_id, task_id) = server_twin(&server);
+        write_mapping(&server.client, task_id, "ses_run", "C:\\work").unwrap();
+        let stale = ask_question_of(&server, task_id, "Which roses?");
+        append_prompt_of(&server, task_id, "follow-up");
+        let stub = Stub::start(vec![
+            status_response(200, r#"{"data":{"id":"ses_run"}}"#),
+            status_response(200, r#"{"data":[]}"#),
+            status_response(200, r#"{"data":{"id":"ses_run"}}"#),
+            status_response(200, r#"{"data":[]}"#),
+            status_response(200, r#"{"data":{"id":"ses_run"}}"#),
+            status_response(200, r#"{"data":[]}"#),
+        ]);
+        let temp = TempRegistration::new(
+            "dispatch-statuses-heal",
+            &registration_json(&stub.url, "pw"),
+        );
+
+        // A stale ask followed by a delivered prompt no longer keeps the task
+        // waiting after a status read.
+        let statuses = agent_statuses(&server.client, &temp.path).unwrap();
+        assert!(!statuses[0].pending_question);
+        assert!(question_row(&server, &stale).answered_at.is_some());
+
+        // A genuinely latest unanswered question still keeps it waiting.
+        let latest = ask_question_of(&server, task_id, "Which pot?");
+        let statuses = agent_statuses(&server.client, &temp.path).unwrap();
+        assert!(statuses[0].pending_question);
+        assert_eq!(question_row(&server, &latest).answered_at, None);
+
+        // The task-scoped operation resolves the genuinely latest question.
+        let resolved: usize = serde_json::from_value(
+            server
+                .client
+                .call("task_message_resolve_asks", json!({ "task_id": task_id }))
+                .unwrap(),
+        )
+        .unwrap();
+        assert_eq!(resolved, 1);
+        let statuses = agent_statuses(&server.client, &temp.path).unwrap();
+        assert!(!statuses[0].pending_question);
+        stub.stop();
+    }
+
+    #[test]
     fn a_twice_dispatched_thread_starts_with_the_first_prompt_and_carries_both_ids() {
         let workdir = real_dir("dispatch-thread-dir");
         let server = TestServer::start("dispatch-thread-server");
@@ -2709,8 +3000,8 @@ mod tests {
         // The two executes land in two different sessions: the thread's
         // message zero is the first execute's prompt, the second appends its
         // own under the second session.
-        dispatch(&server.client, &temp.path, task_id, "first", &registry).unwrap();
-        dispatch(&server.client, &temp.path, task_id, "second", &registry).unwrap();
+        dispatch(&server.client, &temp.path, task_id, "first", &test_attention(), &registry).unwrap();
+        dispatch(&server.client, &temp.path, task_id, "second", &test_attention(), &registry).unwrap();
 
         let prompt_ids: Vec<String> = stub
             .requests()
