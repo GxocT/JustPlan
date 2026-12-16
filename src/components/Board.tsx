@@ -172,6 +172,165 @@ const collisionDetection: CollisionDetection = (args) => {
   return pointerWithin(args);
 };
 
+// Board carousel geometry and gesture constants. The gap mirrors the column
+// track's `gap-3`; five columns fill the viewport exactly.
+const BOARD_COLUMN_GAP = 12;
+const BOARD_VISIBLE_COLUMNS = 5;
+const DRAG_ACTIVATION_DISTANCE = 6;
+const WHEEL_STEP_THRESHOLD = 40;
+const WHEEL_QUIET_MS = 120;
+const SCROLL_SETTLE_TIMEOUT_MS = 800;
+
+// Anything interactive keeps its own pointer sequence; only presses that miss
+// every control and card on the board may start a board drag.
+const INTERACTIVE_TARGET_SELECTOR = [
+  "article",
+  "button",
+  "a",
+  "input",
+  "textarea",
+  "select",
+  "label",
+  "summary",
+  "[role='button']",
+  "[role='menuitem']",
+  "[role='menu']",
+  "[role='link']",
+  "[role='textbox']",
+  "[role='option']",
+  "[role='tab']",
+  "[contenteditable='']",
+  "[contenteditable='true']",
+  "[contenteditable='plaintext-only']",
+].join(", ");
+
+function clamp(value: number, min: number, max: number): number {
+  return Math.min(Math.max(value, min), max);
+}
+
+interface BoardGeometry {
+  pitch: number;
+  maxIndex: number;
+  maxScrollLeft: number;
+}
+
+// Measure the live layout rather than recomputing it: the rendered column
+// wrappers carry the viewport-derived width the layout effect assigned.
+function measureBoardGeometry(scroller: HTMLElement): BoardGeometry {
+  const wrappers = Array.from(scroller.children).filter(
+    (child): child is HTMLElement =>
+      child instanceof HTMLElement && child.hasAttribute("data-board-column"),
+  );
+  const columnCount = wrappers.length;
+  let pitch = 0;
+  if (wrappers.length >= 2) {
+    pitch =
+      wrappers[1].getBoundingClientRect().left -
+      wrappers[0].getBoundingClientRect().left;
+  }
+  if (!(pitch > 0)) {
+    pitch =
+      wrappers.length > 0
+        ? wrappers[0].getBoundingClientRect().width + BOARD_COLUMN_GAP
+        : (scroller.clientWidth - (BOARD_VISIBLE_COLUMNS - 1) * BOARD_COLUMN_GAP) /
+            BOARD_VISIBLE_COLUMNS +
+          BOARD_COLUMN_GAP;
+  }
+  return {
+    pitch,
+    maxIndex: Math.max(0, columnCount - BOARD_VISIBLE_COLUMNS),
+    maxScrollLeft: Math.max(0, scroller.scrollWidth - scroller.clientWidth),
+  };
+}
+
+function alignedIndexFor(scroller: HTMLElement, geometry: BoardGeometry): number {
+  return clamp(Math.round(scroller.scrollLeft / geometry.pitch), 0, geometry.maxIndex);
+}
+
+// One aligned target for drag and wheel steps; explicit behavior overrides the
+// CSS smooth-scroll preference when reduced motion is requested.
+function scrollToAlignedIndex(
+  scroller: HTMLElement,
+  index: number,
+): { behavior: ScrollBehavior; targetLeft: number } {
+  const geometry = measureBoardGeometry(scroller);
+  const targetIndex = clamp(index, 0, geometry.maxIndex);
+  const targetLeft = clamp(targetIndex * geometry.pitch, 0, geometry.maxScrollLeft);
+  const reducedMotion = window.matchMedia("(prefers-reduced-motion: reduce)").matches;
+  const behavior: ScrollBehavior = reducedMotion ? "instant" : "smooth";
+  scroller.scrollTo({ left: targetLeft, behavior });
+  return { behavior, targetLeft };
+}
+
+// Resolve once the programmatic scroll reports scrollend, with a timeout
+// fallback for engines/operations that never emit it.
+function waitForScrollSettle(
+  scroller: HTMLElement,
+  timeoutMs: number,
+  onDone: () => void,
+): () => void {
+  let finished = false;
+  let timer: number | undefined;
+  const cleanup = () => {
+    scroller.removeEventListener("scrollend", handleScrollEnd);
+    if (timer !== undefined) window.clearTimeout(timer);
+  };
+  const finish = () => {
+    if (finished) return;
+    finished = true;
+    cleanup();
+    onDone();
+  };
+  const handleScrollEnd = () => finish();
+  scroller.addEventListener("scrollend", handleScrollEnd);
+  timer = window.setTimeout(finish, timeoutMs);
+  return () => {
+    if (finished) return;
+    finished = true;
+    cleanup();
+  };
+}
+
+function isInteractiveBoardTarget(target: EventTarget | null, scroller: HTMLElement): boolean {
+  if (!(target instanceof Element)) return false;
+  const interactive = target.closest(INTERACTIVE_TARGET_SELECTOR);
+  return interactive !== null && scroller.contains(interactive);
+}
+
+// A vertically overflowing column consumes the wheel before the board steps.
+function canConsumeVerticalScroll(
+  target: EventTarget | null,
+  deltaY: number,
+  scroller: HTMLElement,
+): boolean {
+  if (deltaY === 0 || !(target instanceof Element)) return false;
+  let node: Element | null = target;
+  while (node && node !== scroller) {
+    if (node instanceof HTMLElement) {
+      const overflowY = window.getComputedStyle(node).overflowY;
+      if (overflowY === "auto" || overflowY === "scroll" || overflowY === "overlay") {
+        const maxScrollTop = node.scrollHeight - node.clientHeight;
+        if (maxScrollTop > 0) {
+          if (deltaY > 0 && node.scrollTop < maxScrollTop - 0.5) return true;
+          if (deltaY < 0 && node.scrollTop > 0.5) return true;
+        }
+      }
+    }
+    node = node.parentElement;
+  }
+  return false;
+}
+
+interface BoardDragGesture {
+  pointerId: number;
+  startX: number;
+  startY: number;
+  startScrollLeft: number;
+  startIndex: number;
+  maxScrollLeft: number;
+  active: boolean;
+}
+
 // The open board context menu: which column it belongs to and, for the card
 // variant, which card. Null while closed; the popover itself stays mounted.
 // `agent` marks the card robot-button variant: one popover, two item sets —
@@ -223,6 +382,13 @@ export function Board({
   const [copiedTaskId, setCopiedTaskId] = useState<number | null>(null);
   const copyTimer = useRef<number | undefined>(undefined);
   useEffect(() => () => window.clearTimeout(copyTimer.current), []);
+  useEffect(
+    () => () => {
+      settleRef.current?.();
+      settleRef.current = null;
+    },
+    [],
+  );
 
   // ---- carousel: the fixed-width columns live in one natively scrolling,
   // snap-aligned container; arrows and markers drive it, keys scroll natively
@@ -232,6 +398,12 @@ export function Board({
   const rightArrowRef = useRef<HTMLButtonElement>(null);
   // Which end of the board the viewport touches; the arrow on that end hides.
   const [edges, setEdges] = useState({ atStart: true, atEnd: false });
+  // Board drag-scroll state: the armed/active pointer gesture, the pending
+  // settle cleanup, and the CSS dragging class flag.
+  const cardDragActiveRef = useRef(false);
+  const dragRef = useRef<BoardDragGesture | null>(null);
+  const settleRef = useRef<(() => void) | null>(null);
+  const [boardDragging, setBoardDragging] = useState(false);
 
   // Arrow visibility derives from the scroll geometry. A focused arrow that
   // is about to hide passes focus to the opposite control before React
@@ -302,6 +474,125 @@ export function Board({
     syncEdges();
   }, [columnOrder, board.columns, syncEdges]);
 
+  // Native non-passive wheel listener: React's delegated wheel handling is
+  // passive, so only this one can cancel the arbitrary native scroll. Deltas
+  // accumulate to one column step, then lock through settle plus a quiet
+  // window so a burst or trackpad momentum cannot skip columns.
+  useEffect(() => {
+    const el = scrollerRef.current;
+    if (!el) return;
+
+    let accumulator = 0;
+    let locked = false;
+    let settled = true;
+    let quiet = true;
+    let quietTimer: number | undefined;
+    let settleTimer: number | undefined;
+    let scrollEndHandler: (() => void) | undefined;
+
+    const clearSettleListeners = () => {
+      if (scrollEndHandler) {
+        el.removeEventListener("scrollend", scrollEndHandler);
+        scrollEndHandler = undefined;
+      }
+      if (settleTimer !== undefined) {
+        window.clearTimeout(settleTimer);
+        settleTimer = undefined;
+      }
+    };
+
+    const tryUnlock = () => {
+      if (!locked || !settled || !quiet) return;
+      locked = false;
+      accumulator = 0;
+      clearSettleListeners();
+    };
+
+    const markQuiet = () => {
+      quiet = false;
+      if (quietTimer !== undefined) window.clearTimeout(quietTimer);
+      quietTimer = window.setTimeout(() => {
+        quietTimer = undefined;
+        quiet = true;
+        tryUnlock();
+      }, WHEEL_QUIET_MS);
+    };
+
+    const markSettled = () => {
+      settled = true;
+      clearSettleListeners();
+      tryUnlock();
+    };
+
+    const startStepLock = () => {
+      clearSettleListeners();
+      locked = true;
+      settled = false;
+      accumulator = 0;
+      scrollEndHandler = markSettled;
+      el.addEventListener("scrollend", scrollEndHandler);
+      settleTimer = window.setTimeout(markSettled, SCROLL_SETTLE_TIMEOUT_MS);
+      markQuiet();
+    };
+
+    const onWheel = (event: WheelEvent) => {
+      if (dragRef.current?.active) {
+        event.preventDefault();
+        accumulator = 0;
+        return;
+      }
+      const lineHeight = 16;
+      const dx =
+        event.deltaX *
+        (event.deltaMode === 1 ? lineHeight : event.deltaMode === 2 ? el.clientWidth : 1);
+      const dy =
+        event.deltaY *
+        (event.deltaMode === 1 ? lineHeight : event.deltaMode === 2 ? el.clientHeight : 1);
+      if (canConsumeVerticalScroll(event.target, dy, el)) {
+        accumulator = 0;
+        return;
+      }
+      let delta: number;
+      if (Math.abs(dx) > Math.abs(dy)) {
+        delta = dx;
+      } else {
+        // Shift+wheel carries horizontal intent in deltaY; plain vertical
+        // wheel over non-scrollable board surface advances for positive delta.
+        delta = dy;
+      }
+      if (delta === 0) return;
+      event.preventDefault();
+      if (locked) {
+        accumulator = 0;
+        markQuiet();
+        return;
+      }
+      if (accumulator !== 0 && Math.sign(accumulator) !== Math.sign(delta)) {
+        accumulator = 0;
+      }
+      accumulator += delta;
+      if (Math.abs(accumulator) < WHEEL_STEP_THRESHOLD) return;
+      const direction = accumulator > 0 ? 1 : -1;
+      accumulator = 0;
+      const geometry = measureBoardGeometry(el);
+      const currentIndex = alignedIndexFor(el, geometry);
+      const targetIndex = clamp(currentIndex + direction, 0, geometry.maxIndex);
+      startStepLock();
+      const before = el.scrollLeft;
+      const result = scrollToAlignedIndex(el, targetIndex);
+      if (result.behavior === "instant" || Math.abs(before - result.targetLeft) < 0.5) {
+        markSettled();
+      }
+    };
+
+    el.addEventListener("wheel", onWheel, { passive: false });
+    return () => {
+      el.removeEventListener("wheel", onWheel);
+      clearSettleListeners();
+      if (quietTimer !== undefined) window.clearTimeout(quietTimer);
+    };
+  }, []);
+
   // A marker brings its column into alignment, off-screen or not.
   function jumpToColumn(status: string) {
     columnRefs.current.get(status)?.scrollIntoView({ inline: "start", block: "nearest" });
@@ -311,6 +602,122 @@ export function Board({
     const el = scrollerRef.current;
     if (!el) return;
     el.scrollBy({ left: direction * el.clientWidth });
+  }
+
+  // Settle to an aligned column while the dragging class keeps snap and CSS
+  // smooth scrolling off; restore it once the scroll finishes.
+  function settleBoardDrag(el: HTMLDivElement, targetIndex: number) {
+    settleRef.current?.();
+    settleRef.current = null;
+    const before = el.scrollLeft;
+    const result = scrollToAlignedIndex(el, targetIndex);
+    if (result.behavior === "instant" || Math.abs(before - result.targetLeft) < 0.5) {
+      setBoardDragging(false);
+      return;
+    }
+    settleRef.current = waitForScrollSettle(el, SCROLL_SETTLE_TIMEOUT_MS, () => {
+      settleRef.current = null;
+      setBoardDragging(false);
+    });
+  }
+
+  function handleBoardPointerDown(e: React.PointerEvent<HTMLDivElement>) {
+    const el = scrollerRef.current;
+    if (!el) return;
+    if (e.button !== 0 || !e.isPrimary) return;
+    if (dragRef.current?.active) return;
+    if (cardDragActiveRef.current) return;
+    if (isInteractiveBoardTarget(e.target, el)) return;
+    if (settleRef.current) {
+      settleRef.current();
+      settleRef.current = null;
+      setBoardDragging(false);
+      el.scrollTo({ left: el.scrollLeft, behavior: "instant" });
+    }
+    const geometry = measureBoardGeometry(el);
+    dragRef.current = {
+      pointerId: e.pointerId,
+      startX: e.clientX,
+      startY: e.clientY,
+      startScrollLeft: el.scrollLeft,
+      startIndex: alignedIndexFor(el, geometry),
+      maxScrollLeft: geometry.maxScrollLeft,
+      active: false,
+    };
+  }
+
+  function handleBoardPointerMove(e: React.PointerEvent<HTMLDivElement>) {
+    const gesture = dragRef.current;
+    const el = scrollerRef.current;
+    if (!el || !gesture || gesture.pointerId !== e.pointerId) return;
+    const dx = e.clientX - gesture.startX;
+    const dy = e.clientY - gesture.startY;
+    if (!gesture.active) {
+      if (
+        Math.abs(dx) < DRAG_ACTIVATION_DISTANCE ||
+        Math.abs(dx) <= Math.abs(dy)
+      ) {
+        return;
+      }
+      gesture.active = true;
+      setBoardDragging(true);
+      try {
+        el.setPointerCapture(e.pointerId);
+      } catch {
+        // The pointer was released before capture.
+      }
+    }
+    el.scrollLeft = clamp(gesture.startScrollLeft - dx, 0, gesture.maxScrollLeft);
+  }
+
+  function handleBoardPointerUp(e: React.PointerEvent<HTMLDivElement>) {
+    const gesture = dragRef.current;
+    if (!gesture || gesture.pointerId !== e.pointerId) return;
+    dragRef.current = null;
+    if (!gesture.active) return;
+    const el = scrollerRef.current;
+    if (!el) {
+      setBoardDragging(false);
+      return;
+    }
+    if (el.hasPointerCapture(e.pointerId)) {
+      try {
+        el.releasePointerCapture(e.pointerId);
+      } catch {
+        // Capture was already released.
+      }
+    }
+    const dx = e.clientX - gesture.startX;
+    const direction = dx < 0 ? 1 : dx > 0 ? -1 : 0;
+    const geometry = measureBoardGeometry(el);
+    const targetIndex = clamp(gesture.startIndex + direction, 0, geometry.maxIndex);
+    settleBoardDrag(el, targetIndex);
+  }
+
+  function handleBoardPointerCancel(e: React.PointerEvent<HTMLDivElement>) {
+    const gesture = dragRef.current;
+    if (!gesture || gesture.pointerId !== e.pointerId) return;
+    dragRef.current = null;
+    if (!gesture.active) return;
+    const el = scrollerRef.current;
+    if (!el) {
+      setBoardDragging(false);
+      return;
+    }
+    settleBoardDrag(el, gesture.startIndex);
+  }
+
+  function handleBoardLostPointerCapture(e: React.PointerEvent<HTMLDivElement>) {
+    const gesture = dragRef.current;
+    if (!gesture || gesture.pointerId !== e.pointerId) return;
+    dragRef.current = null;
+    if (!gesture.active) return;
+    const el = scrollerRef.current;
+    if (!el) {
+      setBoardDragging(false);
+      return;
+    }
+    settleBoardDrag(el, gesture.startIndex);
   }
 
   function copyAgentPrompt(task: TaskDto) {
@@ -413,6 +820,7 @@ export function Board({
   }
 
   function handleDragStart(e: DragStartEvent) {
+    cardDragActiveRef.current = true;
     suppressClick.current = true;
     const id = Number(e.active.id);
     const task = board.columns
@@ -422,6 +830,7 @@ export function Board({
   }
 
   function handleDragEnd(e: DragEndEvent) {
+    cardDragActiveRef.current = false;
     // The overlay is deliberately NOT cleared here: it stays mounted until the
     // drop animation ends (DragOverlay dropAnimation.sideEffects cleanup below),
     // so the preview flies from the release point into the landing slot. The
@@ -486,6 +895,7 @@ export function Board({
       }}
       onDragEnd={handleDragEnd}
       onDragCancel={() => {
+        cardDragActiveRef.current = false;
         suppressClick.current = false;
         setActiveTask(null);
         setLandingId(null);
@@ -518,11 +928,20 @@ export function Board({
             ref={scrollerRef}
             onScroll={syncEdges}
             tabIndex={0}
-            className="board-scroller flex h-full min-h-0 snap-x snap-mandatory gap-3 overflow-x-auto overscroll-x-contain rounded-lg focus-visible:outline-2 focus-visible:outline-accent"
+            onPointerDown={handleBoardPointerDown}
+            onPointerMove={handleBoardPointerMove}
+            onPointerUp={handleBoardPointerUp}
+            onPointerCancel={handleBoardPointerCancel}
+            onLostPointerCapture={handleBoardLostPointerCapture}
+            className={cn(
+              "board-scroller flex h-full min-h-0 snap-x snap-mandatory gap-3 overflow-x-auto overscroll-x-contain rounded-lg",
+              boardDragging && "board-dragging",
+            )}
           >
             {board.columns.map((column, index) => (
               <div
                 key={column.status}
+                data-board-column
                 ref={(el) => {
                   if (el) columnRefs.current.set(column.status, el);
                   else columnRefs.current.delete(column.status);
