@@ -1274,7 +1274,7 @@ function TaskCardSurface({
       <div className="-mx-3 -mt-3 flex items-center gap-2 border-b border-line bg-sunken px-3 py-1.5 text-sm font-semibold text-ink">
         <span className="min-w-0 flex-1 break-words">{task.title}</span>
       </div>
-      <div className="-mx-3 flex h-[26px] items-center gap-1.5 px-3">
+      <div className="-mx-3 flex h-9 items-center gap-1.5 px-3">
         <span
           aria-hidden="true"
           className={cn("size-1.5 shrink-0 rounded-full", AGENT_DOT_CLASSES[view.state])}
