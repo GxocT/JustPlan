@@ -187,9 +187,12 @@ const collisionDetection: CollisionDetection = (args) => {
 };
 
 // Board carousel geometry and gesture constants. The gap mirrors the column
-// track's `gap-3`; five columns fill the viewport exactly.
+// track's `gap-3`; five full columns fill the viewport between two peek lanes,
+// each a 16px neighbor slice plus the normal column gap.
 const BOARD_COLUMN_GAP = 12;
 const BOARD_VISIBLE_COLUMNS = 5;
+const BOARD_PEEK_SLICE = 16;
+const BOARD_VIEWPORT_RESERVE = BOARD_PEEK_SLICE + BOARD_COLUMN_GAP;
 const DRAG_ACTIVATION_DISTANCE = 6;
 const WHEEL_STEP_THRESHOLD = 40;
 const WHEEL_QUIET_MS = 120;
@@ -237,6 +240,17 @@ interface BoardGeometry {
   maxScrollLeft: number;
 }
 
+// Five full columns share the viewport left over after both peek lanes and the
+// four inter-column gaps. Shared by the column sizing and the geometry fallback.
+function boardColumnWidth(viewportWidth: number): number {
+  return (
+    (viewportWidth -
+      2 * BOARD_VIEWPORT_RESERVE -
+      (BOARD_VISIBLE_COLUMNS - 1) * BOARD_COLUMN_GAP) /
+    BOARD_VISIBLE_COLUMNS
+  );
+}
+
 // Measure the live layout rather than recomputing it: the rendered column
 // wrappers carry the viewport-derived width the layout effect assigned.
 function measureBoardGeometry(scroller: HTMLElement): BoardGeometry {
@@ -255,9 +269,7 @@ function measureBoardGeometry(scroller: HTMLElement): BoardGeometry {
     pitch =
       wrappers.length > 0
         ? wrappers[0].getBoundingClientRect().width + BOARD_COLUMN_GAP
-        : (scroller.clientWidth - (BOARD_VISIBLE_COLUMNS - 1) * BOARD_COLUMN_GAP) /
-            BOARD_VISIBLE_COLUMNS +
-          BOARD_COLUMN_GAP;
+        : boardColumnWidth(scroller.clientWidth) + BOARD_COLUMN_GAP;
   }
   return {
     pitch,
@@ -550,27 +562,44 @@ export function Board({
     setVisibleColumns(new Set(visible));
   }, [board.columns]);
 
-  // The column width is set in px from the scroller's own width: five columns
-  // plus the four 12px gaps (gap-3) fill the viewport exactly, the remaining
-  // two columns stay off-screen. Assigning it from JS keeps the geometry
-  // independent of how percentage resolution behaves inside the scroll
-  // container on each platform.
+  // The column width is set in px from the scroller's own width: five full
+  // columns plus the four 12px gaps (gap-3) fill the space between the two peek
+  // lanes, the remaining columns stay off-screen. Assigning it from JS keeps
+  // the geometry independent of how percentage resolution behaves inside the
+  // scroll container on each platform.
   const layoutColumns = useCallback(() => {
     const el = scrollerRef.current;
     if (!el) return;
-    const width = (el.clientWidth - 4 * 12) / 5;
+    const width = boardColumnWidth(el.clientWidth);
     for (const node of columnRefs.current.values()) {
       node.style.width = `${width}px`;
     }
   }, []);
 
   // Resize listener: the window (and the content inside it) can change the
-  // geometry without a scroll event.
+  // geometry without a scroll event. A previously aligned viewport re-anchors
+  // instantly to the same aligned index under the new pitch; a mid-drag or
+  // mid-settle viewport is only relaid out and left to the gesture settle.
   useEffect(() => {
     const el = scrollerRef.current;
     if (!el) return;
     const observer = new ResizeObserver(() => {
+      const geometry = measureBoardGeometry(el);
+      const alignedIndex = alignedIndexFor(el, geometry);
+      const wasAligned =
+        Math.abs(el.scrollLeft - alignedIndex * geometry.pitch) <= 1;
+      const wasInteracting =
+        dragRef.current?.active === true || settleRef.current !== null;
       layoutColumns();
+      if (wasAligned && !wasInteracting) {
+        const nextGeometry = measureBoardGeometry(el);
+        const targetLeft = clamp(
+          alignedIndex * nextGeometry.pitch,
+          0,
+          nextGeometry.maxScrollLeft,
+        );
+        el.scrollTo({ left: targetLeft, behavior: "instant" });
+      }
       syncEdges();
       syncVisibleColumns();
     });
@@ -585,20 +614,21 @@ export function Board({
     syncVisibleColumns();
   }, [layoutColumns, syncVisibleColumns]);
 
-  // The initial scroll target: the second stored column aligns to the start,
-  // so the seeded window shows Explore through Archive. Derived from the
-  // stored order, and re-applied when the order changes — never on plain
-  // board updates, which must not move the viewport.
+  // The initial scroll target: the second stored column aligns after the left
+  // peek lane, so the seeded window shows Backlog's right slice, Explore
+  // through Archive in full and Done's left slice. Derived from the stored
+  // order, and re-applied when the order changes — never on plain board
+  // updates, which must not move the viewport.
   const columnOrder = board.columns.map((column) => column.status).join(",");
   const appliedOrderRef = useRef<string | null>(null);
   useLayoutEffect(() => {
     if (appliedOrderRef.current === columnOrder) return;
     appliedOrderRef.current = columnOrder;
     const scroller = scrollerRef.current;
-    const target = columnRefs.current.get(board.columns[1]?.status ?? "");
-    if (!scroller || !target) return;
-    const delta = target.getBoundingClientRect().left - scroller.getBoundingClientRect().left;
-    scroller.scrollTo({ left: scroller.scrollLeft + delta, behavior: "instant" });
+    if (!scroller || board.columns.length < 2) return;
+    const geometry = measureBoardGeometry(scroller);
+    const targetLeft = clamp(geometry.pitch, 0, geometry.maxScrollLeft);
+    scroller.scrollTo({ left: targetLeft, behavior: "instant" });
     syncEdges();
     syncVisibleColumns();
   }, [columnOrder, board.columns, syncEdges, syncVisibleColumns]);
@@ -1017,6 +1047,12 @@ export function Board({
         <div className="min-h-0 flex-1 p-3">
           <div
             ref={scrollerRef}
+            style={
+              {
+                "--board-peek-slice": `${BOARD_PEEK_SLICE}px`,
+                "--board-viewport-reserve": `${BOARD_VIEWPORT_RESERVE}px`,
+              } as React.CSSProperties
+            }
             onScroll={() => {
               syncEdges();
               syncVisibleColumns();
