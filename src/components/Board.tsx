@@ -1308,14 +1308,14 @@ function TaskCardSurface({
               else onAgentPlay?.();
             }}
             className={cn(
-              "ml-auto grid size-6 shrink-0 cursor-pointer place-items-center rounded-lg hover:bg-sunken",
-              control === "stop" ? "text-danger" : "text-muted hover:text-ink",
+              "agent-control ml-auto grid size-6 shrink-0 cursor-pointer place-items-center rounded-lg",
+              control === "stop" && "is-stop",
             )}
           >
             {control === "stop" ? (
-              <StopIcon className="size-5" />
+              <StopIcon className="size-4" />
             ) : (
-              <PlayIcon className="size-5" />
+              <PlayIcon className="size-4" />
             )}
           </button>
         )}
