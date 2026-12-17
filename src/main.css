@@ -258,18 +258,13 @@ dialog[open] {
 
 /* The carousel keeps native scrolling but hides the scrollbar visual:
    position is communicated by the marker row, the edge arrows and the peek
-   slices. Two flex pseudo-spacers each add a 16px slice plus the normal 12px
-   gap, so columns snap 28px from the scrollport edge; scroll-padding makes
-   snap-start and scrollIntoView honor that same lane. */
+   slices. scroll-padding makes snap-start and scrollIntoView align an interior
+   column 28px (a 16px neighbor slice plus the normal 12px gap) from the
+   scrollport edge; the scroll range clamps the outer columns flush with the
+   board ends, so no empty gutter is shown there. */
 .board-scroller {
   scrollbar-width: none;
   scroll-padding-inline: var(--board-viewport-reserve);
-}
-.board-scroller::before,
-.board-scroller::after {
-  content: "";
-  flex: none;
-  inline-size: var(--board-peek-slice);
 }
 .board-scroller::-webkit-scrollbar {
   display: none;
