@@ -31,6 +31,7 @@ import type {
 } from "./types";
 import { chipLabel, graphemeCount } from "./utils";
 import { phaseContract } from "./phaseContracts";
+import { renderAgentPrompt } from "./agentPrompt";
 
 const PALETTE_LEN = 16;
 const STORAGE_KEY = "tp.mock.v1";
@@ -111,6 +112,9 @@ interface AgentRunRow {
   taskId: number;
   sessionId: string;
   directory: string;
+  // The phase status the run was dispatched from; null for legacy rows and
+  // follow-up-created sessions (no automatic continuation).
+  dispatchStatus: string | null;
 }
 
 interface AgentPromptEcho {
@@ -280,6 +284,14 @@ function hydrate(): MockState {
       if (!Array.isArray(parsed.agent.messages)) {
         parsed.agent.messages = [];
       }
+      // Harness state written before the dispatch origin existed: legacy
+      // runs normalize to null, so they never auto-continue.
+      if (Array.isArray(parsed.agent.runs)) {
+        for (const run of parsed.agent.runs) {
+          const row = run as AgentRunRow & { dispatchStatus?: string | null };
+          if (row.dispatchStatus === undefined) row.dispatchStatus = null;
+        }
+      }
       // Harness state written before the project position existed: backfill
       // it from the array index — the stored order is the insertion order —
       // like the migration backfills the id order.
@@ -299,6 +311,10 @@ function hydrate(): MockState {
 let state: MockState = hydrate();
 let attention: AttentionRuntime = createAttentionRuntime();
 let lastTaskbarBadge: { count: number; description: string } | null = null;
+// Runtime-only automatic-continuation deduplication: session ids whose live
+// successful completion was already consumed. Cleared by reset(), never
+// persisted — loaded state and status pushes never trigger continuation.
+const autoFollowConsumed = new Set<string>();
 
 // Rewrite the storage entry after every mutation. A very large harness image
 // set can exceed the localStorage quota: the in-memory state stays the truth
@@ -316,6 +332,7 @@ function reset(): void {
   localStorage.removeItem(STORAGE_KEY);
   state = emptyState();
   attention = createAttentionRuntime();
+  autoFollowConsumed.clear();
   lastTaskbarBadge = null;
   serviceActionLog = [];
   openedUrlLog = [];
@@ -1314,6 +1331,18 @@ function requireService(): void {
 // mock's dispatch holds the flight across its short simulated round trip, so
 // an overlapping activation is rejected just like the backend's.
 const dispatchInFlight = new Set<number>();
+const IN_FLIGHT_ERROR = "a dispatch for this task is already in progress";
+
+// The fixed forward phase map: each phase status resolves the next status a
+// successful run continues into. `archive -> done` resolves a status without
+// a contract, so it dispatches nothing.
+const FORWARD_TARGETS: Record<string, string> = {
+  explore: "propose",
+  propose: "apply",
+  apply: "verify",
+  verify: "archive",
+  archive: "done",
+};
 
 // The task's current run: the most recent run record (insertion order),
 // mirroring the backend's most-recent-run resolution.
@@ -1330,13 +1359,14 @@ function latestRun(taskId: number): AgentRunRow | undefined {
 // no filesystem, so the path-existence check stays the backend's; the
 // set/unset rule is mirrored. The run starts here: the started event and
 // the status push follow the prompt, like the real pipeline's first frames.
+// Shared by the public PLAY command and automatic continuation so both open
+// the same session and emit the same events.
 // The small delay mirrors the real command's IPC+HTTP round trip: a second
 // activation inside the flight window hits the single-flight guard, the same
 // window the backend's registry holds.
-export async function agentDispatch(taskId: number, promptText: string): Promise<void> {
-  requireIntegrationEnabled();
+async function dispatchFlight(taskId: number, promptText: string): Promise<void> {
   if (dispatchInFlight.has(taskId)) {
-    throw new Error("a dispatch for this task is already in progress");
+    throw new Error(IN_FLIGHT_ERROR);
   }
   dispatchInFlight.add(taskId);
   try {
@@ -1369,7 +1399,12 @@ export async function agentDispatch(taskId: number, promptText: string): Promise
       permissions: [],
     };
     state.agent.sessions.push(session);
-    state.agent.runs.push({ taskId, sessionId: session.id, directory: workdir });
+    state.agent.runs.push({
+      taskId,
+      sessionId: session.id,
+      directory: workdir,
+      dispatchStatus: task.status,
+    });
     const messageId = `msg_${String(state.agent.nextMessageId++).padStart(16, "0")}`;
     // Idempotent by message id: a retry never echoes twice.
     if (!state.agent.prompts.some((p) => p.messageId === messageId)) {
@@ -1398,6 +1433,11 @@ export async function agentDispatch(taskId: number, promptText: string): Promise
   } finally {
     dispatchInFlight.delete(taskId);
   }
+}
+
+export async function agentDispatch(taskId: number, promptText: string): Promise<void> {
+  requireIntegrationEnabled();
+  await dispatchFlight(taskId, promptText);
 }
 
 // Port of agent_dispatch::interrupt: the current run stops, the interrupted
@@ -1487,6 +1527,62 @@ function statusForTask(taskId: number): AgentStatusDto {
 
 function pushStatus(taskId: number): void {
   emitAgentEvent({ kind: "status", status: statusForTask(taskId) });
+}
+
+function emitAutoDispatchError(
+  taskId: number,
+  completedSessionId: string,
+  message: string,
+): void {
+  emitAgentEvent({
+    kind: "status",
+    status: {
+      taskId,
+      sessionId: completedSessionId,
+      outcome: "succeeded",
+      permissions: [],
+      pendingQuestion: false,
+      error: message,
+    },
+  });
+}
+
+// Port of the backend's automatic continuation: evaluated only on a live
+// successful finishRun; status pushes, resync reads, loaded state, failed or
+// interrupted outcomes and manual moves never call it. The completed session
+// id is consumed before any gate, so duplicate live success frames can never
+// retry a skipped or failed attempt.
+async function attemptAutoFollow(taskId: number, completedSessionId: string): Promise<void> {
+  if (autoFollowConsumed.has(completedSessionId)) return;
+  autoFollowConsumed.add(completedSessionId);
+  const run = latestRun(taskId);
+  if (!run || run.sessionId !== completedSessionId) return;
+  const origin = run.dispatchStatus;
+  if (origin === null) return;
+  const target = FORWARD_TARGETS[origin];
+  if (target === undefined) return;
+  if (phaseContract(target) === undefined) return;
+  const task = state.tasks.find((t) => t.id === taskId);
+  if (!task || task.status !== target) return;
+  if (pendingAskFor(taskId)) return;
+  const integration = agentIntegrationStatus();
+  if (!integration.enabled || integration.provider !== DEFAULT_PROVIDER) return;
+  if (dispatchInFlight.has(taskId)) return;
+  const project = state.projects.find((p) => p.id === task.projectId);
+  if (!project) {
+    emitAutoDispatchError(taskId, completedSessionId, `project ${task.projectId} not found`);
+    return;
+  }
+  const contract = phaseContract(target);
+  if (contract === undefined) return;
+  const prompt = renderAgentPrompt(contract, task, project.name);
+  try {
+    await dispatchFlight(taskId, prompt);
+  } catch (error) {
+    if (error instanceof Error && error.message === IN_FLIGHT_ERROR) return;
+    const message = error instanceof Error ? error.message : String(error);
+    emitAutoDispatchError(taskId, completedSessionId, message);
+  }
 }
 
 function emitSessionEvent(
@@ -1648,7 +1744,12 @@ export async function agentSendFollowUp(taskId: number, text: string): Promise<v
       permissions: [],
     };
     state.agent.sessions.push(session);
-    state.agent.runs.push({ taskId, sessionId: session.id, directory: workdir });
+    state.agent.runs.push({
+      taskId,
+      sessionId: session.id,
+      directory: workdir,
+      dispatchStatus: null,
+    });
   }
   const messageId = `msg_${String(state.agent.nextMessageId++).padStart(16, "0")}`;
   state.agent.prompts.push({ sessionId: session.id, text, messageId });
@@ -1766,6 +1867,9 @@ function finishRun(taskId: number, outcome: "succeeded" | "failed"): void {
   }
   emitSessionEvent(taskId, session.id, `session.execution.${outcome}`, {});
   pushStatus(taskId);
+  if (outcome === "succeeded") {
+    void attemptAutoFollow(taskId, session.id);
+  }
 }
 
 function dropSession(taskId: number): void {

@@ -1,6 +1,7 @@
 mod agent_attention;
 mod agent_dispatch;
 mod opencode;
+mod phase_contracts;
 mod revision_poll;
 pub mod server_client;
 mod server_http;
@@ -55,6 +56,10 @@ impl AppState {
 
     pub(crate) fn attention(&self) -> &Arc<AttentionTracker> {
         &self.attention
+    }
+
+    pub(crate) fn agent_in_flight(&self) -> &agent_dispatch::InFlight {
+        &self.agent_in_flight
     }
 
     fn agent_attention_state(&self) -> AgentAttentionSnapshotDto {
@@ -1619,6 +1624,7 @@ mod tests {
             project_id,
             session_id: session.to_string(),
             directory: "C:\\work".to_string(),
+            dispatch_status: None,
         };
         let frame = crate::opencode::client::EventFrame {
             id: "evt_1".to_string(),

@@ -5,8 +5,9 @@
 //! `tasks.id` for the join and the cascade: deleting a task removes all its
 //! runs. Every dispatch appends a row; the task's current session is its
 //! most recent run, ordered by `created_at` then rowid. Only the OpenCode
-//! session id and its directory are stored; the execution state is derived
-//! from the service and never persisted.
+//! session id, its directory and the phase status it was dispatched from are
+//! stored; the execution state is derived from the service and never
+//! persisted.
 
 use rusqlite::{Connection, OptionalExtension, params};
 
@@ -16,7 +17,7 @@ use justplan_protocol::AgentMappingDto;
 pub fn get(conn: &Connection, task_id: i64) -> Result<Option<AgentMappingDto>, String> {
     conn.query_row(
         "SELECT agent_runs.task_id, tasks.project_id, agent_runs.session_id,
-                agent_runs.directory
+                agent_runs.directory, agent_runs.dispatch_status
          FROM agent_runs
          JOIN tasks ON tasks.id = CAST(agent_runs.task_id AS INTEGER)
          WHERE agent_runs.task_id = ?1
@@ -29,6 +30,7 @@ pub fn get(conn: &Connection, task_id: i64) -> Result<Option<AgentMappingDto>, S
                 project_id: row.get(1)?,
                 session_id: row.get(2)?,
                 directory: row.get(3)?,
+                dispatch_status: row.get(4)?,
             })
         },
     )
@@ -43,15 +45,17 @@ pub fn set(
     task_id: i64,
     session_id: &str,
     directory: &str,
+    dispatch_status: Option<&str>,
 ) -> Result<AgentMappingDto, String> {
     conn.execute(
-        "INSERT INTO agent_runs (task_id, session_id, directory, created_at)
-         VALUES (?1, ?2, ?3, ?4)",
+        "INSERT INTO agent_runs (task_id, session_id, directory, created_at, dispatch_status)
+         VALUES (?1, ?2, ?3, ?4, ?5)",
         params![
             task_id.to_string(),
             session_id,
             directory,
-            chrono::Local::now().timestamp_millis()
+            chrono::Local::now().timestamp_millis(),
+            dispatch_status
         ],
     )
     .map_err(|e| e.to_string())?;
@@ -61,6 +65,7 @@ pub fn set(
         project_id,
         session_id: session_id.to_string(),
         directory: directory.to_string(),
+        dispatch_status: dispatch_status.map(str::to_string),
     })
 }
 
@@ -70,9 +75,9 @@ pub fn list(conn: &Connection) -> Result<Vec<AgentMappingDto>, String> {
     let mut stmt = conn
         .prepare(
             "SELECT agent_runs.task_id, tasks.project_id, agent_runs.session_id,
-                    agent_runs.directory
+                    agent_runs.directory, agent_runs.dispatch_status
              FROM (
-                 SELECT task_id, session_id, directory,
+                 SELECT task_id, session_id, directory, dispatch_status,
                      ROW_NUMBER() OVER (
                          PARTITION BY task_id
                          ORDER BY created_at DESC, rowid DESC
@@ -92,6 +97,7 @@ pub fn list(conn: &Connection) -> Result<Vec<AgentMappingDto>, String> {
                 project_id: row.get(1)?,
                 session_id: row.get(2)?,
                 directory: row.get(3)?,
+                dispatch_status: row.get(4)?,
             })
         })
         .map_err(|e| e.to_string())?;
@@ -128,10 +134,12 @@ mod tests {
         let (conn, project_id, task_id) = seeded_with_project("agent-runs-append");
         assert_eq!(get(&conn, task_id).unwrap(), None);
 
-        let first = set(&conn, task_id, "ses_one", "C:\\work").unwrap();
-        let second = set(&conn, task_id, "ses_two", "D:\\other").unwrap();
+        let first = set(&conn, task_id, "ses_one", "C:\\work", None).unwrap();
+        let second = set(&conn, task_id, "ses_two", "D:\\other", Some("apply")).unwrap();
         assert_eq!(first.session_id, "ses_one");
+        assert_eq!(first.dispatch_status, None);
         assert_eq!(second.session_id, "ses_two");
+        assert_eq!(second.dispatch_status.as_deref(), Some("apply"));
         // Every mapping carries the owning task's project.
         assert_eq!(first.project_id, project_id);
         assert_eq!(second.project_id, project_id);
@@ -151,12 +159,14 @@ mod tests {
         assert_eq!(current.session_id, "ses_two");
         assert_eq!(current.directory, "D:\\other");
         assert_eq!(current.project_id, project_id);
+        assert_eq!(current.dispatch_status.as_deref(), Some("apply"));
 
         // `list` returns one row per task — the most recent run.
         let listed = list(&conn).unwrap();
         assert_eq!(listed.len(), 1);
         assert_eq!(listed[0].session_id, "ses_two");
         assert_eq!(listed[0].project_id, project_id);
+        assert_eq!(listed[0].dispatch_status.as_deref(), Some("apply"));
     }
 
     #[test]
@@ -170,15 +180,17 @@ mod tests {
             tasks::add_task(&conn, first.id, "propose", "Task A", "Description", &[]).unwrap();
         let second_task =
             tasks::add_task(&conn, second.id, "propose", "Task B", "Description", &[]).unwrap();
-        set(&conn, first_task.id, "ses_a", "C:\\a").unwrap();
-        set(&conn, second_task.id, "ses_b", "C:\\b").unwrap();
+        set(&conn, first_task.id, "ses_a", "C:\\a", Some("explore")).unwrap();
+        set(&conn, second_task.id, "ses_b", "C:\\b", None).unwrap();
 
         let listed = list(&conn).unwrap();
         assert_eq!(listed.len(), 2);
         assert_eq!(listed[0].task_id, first_task.id);
         assert_eq!(listed[0].project_id, first.id);
+        assert_eq!(listed[0].dispatch_status.as_deref(), Some("explore"));
         assert_eq!(listed[1].task_id, second_task.id);
         assert_eq!(listed[1].project_id, second.id);
+        assert_eq!(listed[1].dispatch_status, None);
         assert_eq!(
             get(&conn, second_task.id).unwrap().unwrap().project_id,
             second.id
@@ -188,15 +200,15 @@ mod tests {
     #[test]
     fn a_run_requires_an_existing_task() {
         let (conn, _) = seeded("agent-runs-missing-task");
-        let error = set(&conn, 9999, "ses_x", "C:\\work").unwrap_err();
+        let error = set(&conn, 9999, "ses_x", "C:\\work", None).unwrap_err();
         assert!(error.contains("FOREIGN KEY"), "unexpected error: {error}");
     }
 
     #[test]
     fn deleting_the_task_cascades_all_its_runs_away() {
         let (conn, task_id) = seeded("agent-runs-cascade");
-        set(&conn, task_id, "ses_one", "C:\\work").unwrap();
-        set(&conn, task_id, "ses_two", "D:\\other").unwrap();
+        set(&conn, task_id, "ses_one", "C:\\work", None).unwrap();
+        set(&conn, task_id, "ses_two", "D:\\other", Some("verify")).unwrap();
 
         tasks::delete_task(&conn, task_id).unwrap();
 

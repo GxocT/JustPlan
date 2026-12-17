@@ -9,7 +9,7 @@ pub const LOG_FILE_NAME: &str = "planner.log";
 
 /// Highest schema version this build understands. Databases above it are
 /// rejected instead of being opened by an older build.
-pub const CURRENT_SCHEMA_VERSION: i64 = 11;
+pub const CURRENT_SCHEMA_VERSION: i64 = 12;
 
 #[derive(Debug)]
 pub struct DbHandle {
@@ -403,6 +403,14 @@ ALTER TABLE projects ADD COLUMN position INTEGER NOT NULL DEFAULT 0;
 UPDATE projects SET position = (SELECT COUNT(*) FROM projects p2 WHERE p2.id < projects.id);
 ";
 
+/// V11 → V12: the dispatch origin of a run. `agent_runs` records the phase
+/// status a dispatch was started from so a live successful completion can
+/// continue into the next phase status; nullable and additive — existing rows
+/// stay NULL and never auto-continue.
+pub(crate) const SCHEMA_V11_TO_V12: &str = "
+ALTER TABLE agent_runs ADD COLUMN dispatch_status TEXT;
+";
+
 pub fn current_version(conn: &Connection) -> rusqlite::Result<i64> {
     conn.execute_batch("CREATE TABLE IF NOT EXISTS schema_version (version INTEGER NOT NULL);")?;
     let mut stmt = conn.prepare("SELECT version FROM schema_version")?;
@@ -536,6 +544,13 @@ pub fn migrate(conn: &Connection) -> Result<(), String> {
         // all-zeros column.
         conn.execute_batch(SCHEMA_V10_TO_V11).map_err(|e| e.to_string())?;
         conn.execute("INSERT INTO schema_version (version) VALUES (11)", [])
+            .map_err(|e| e.to_string())?;
+    }
+    if version < 12 {
+        // Additive step: the dispatch origin on each run record. Existing
+        // rows stay NULL and never auto-continue.
+        conn.execute_batch(SCHEMA_V11_TO_V12).map_err(|e| e.to_string())?;
+        conn.execute("INSERT INTO schema_version (version) VALUES (12)", [])
             .map_err(|e| e.to_string())?;
     }
     Ok(())

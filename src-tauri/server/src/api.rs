@@ -198,12 +198,14 @@ fn call(state: &ServerState, operation: &str, args: &Map<String, Value>) -> Resu
             let task_id = arg_id(args, "task_id")?;
             let session_id = arg_str(args, "session_id")?;
             let directory = arg_str(args, "directory")?;
+            let dispatch_status = arg_opt_str(args, "dispatch_status")?;
             db.with(|conn| {
                 json(agent_mappings::set(
                     conn,
                     task_id,
                     &session_id,
                     &directory,
+                    dispatch_status.as_deref(),
                 )?)
             })
         }
@@ -222,6 +224,14 @@ fn call(state: &ServerState, operation: &str, args: &Map<String, Value>) -> Resu
             // alone; an unknown task is the task-not-found error.
             let task_id = arg_id(args, "task_id")?;
             db.with(|conn| json(tasks::task_status(conn, task_id)?))
+        }
+        "agent_follow_context" => {
+            // The narrow context automatic continuation reads for one task:
+            // task fields, project name and pending-ask state. A read, so the
+            // revision stays alone; an unknown task is the task-not-found
+            // error.
+            let task_id = arg_id(args, "task_id")?;
+            db.with(|conn| json(tasks::follow_context(conn, task_id)?))
         }
         // The task chat thread: a listing and the backfill's reconcile.
         // Chat rows are not planner changes — like the agent mappings they
@@ -576,7 +586,12 @@ mod tests {
         let (status, _) = post(
             addr,
             "agent_mapping_set",
-            json!({ "task_id": task_id, "session_id": "ses_2", "directory": "D:\\other" }),
+            json!({
+                "task_id": task_id,
+                "session_id": "ses_2",
+                "directory": "D:\\other",
+                "dispatch_status": "verify",
+            }),
         );
         assert!(status.starts_with("HTTP/1.1 200"), "{status}");
         let (status, mapping) = post(addr, "agent_mapping_get", json!({ "task_id": task_id }));
@@ -584,10 +599,25 @@ mod tests {
         assert_eq!(mapping["sessionId"], json!("ses_2"));
         assert_eq!(mapping["directory"], json!("D:\\other"));
         assert_eq!(mapping["projectId"], json!(project_id));
+        assert_eq!(mapping["dispatchStatus"], json!("verify"));
         let (status, all) = post(addr, "agent_mapping_list", json!({}));
         assert!(status.starts_with("HTTP/1.1 200"), "{status}: {all}");
         assert_eq!(all.as_array().unwrap().len(), 1);
         assert_eq!(all[0]["projectId"], json!(project_id));
+        assert_eq!(all[0]["dispatchStatus"], json!("verify"));
+
+        // A set without a dispatch status stores null.
+        let (status, legacy) = post(
+            addr,
+            "agent_mapping_set",
+            json!({ "task_id": task_id, "session_id": "ses_3", "directory": "E:\\legacy" }),
+        );
+        assert!(status.starts_with("HTTP/1.1 200"), "{status}: {legacy}");
+        assert_eq!(legacy["dispatchStatus"], json!(null));
+        let (status, mapping) = post(addr, "agent_mapping_get", json!({ "task_id": task_id }));
+        assert!(status.starts_with("HTTP/1.1 200"), "{status}: {mapping}");
+        assert_eq!(mapping["sessionId"], json!("ses_3"));
+        assert_eq!(mapping["dispatchStatus"], json!(null));
 
         // Every planner mutation advanced the revision; the reads and the
         // mapping writes did not.
@@ -604,6 +634,97 @@ mod tests {
         assert!(status.starts_with("HTTP/1.1 200"), "{status}");
         assert_eq!(state.db.with(revision::current).unwrap(), revision_after + 2);
 
+        handle.stop();
+    }
+
+    #[test]
+    fn agent_follow_context_returns_task_project_pending_and_bumps_nothing() {
+        let (handle, state) = serve("api-follow-context");
+        let addr = handle.addr();
+        let (_, project) = post(addr, "project_add", json!({ "name": "Garden" }));
+        let project_id = project["id"].as_i64().unwrap();
+        let (_, task) = post(
+            addr,
+            "task_add",
+            json!({
+                "project_id": project_id,
+                "status": "propose",
+                "title": "Water plants",
+                "description": "Morning routine",
+            }),
+        );
+        let task_id = task["id"].as_i64().unwrap();
+        let (_, other_task) = post(
+            addr,
+            "task_add",
+            json!({
+                "project_id": project_id,
+                "status": "propose",
+                "title": "Mow lawn",
+                "description": "Edges too",
+            }),
+        );
+        let other_id = other_task["id"].as_i64().unwrap();
+        let revision_before = state.db.with(revision::current).unwrap();
+
+        // An existing task with no pending ask: full fields and project name.
+        let (status, context) =
+            post(addr, "agent_follow_context", json!({ "task_id": task_id }));
+        assert!(status.starts_with("HTTP/1.1 200"), "{status}: {context}");
+        assert_eq!(context["task"]["id"], json!(task_id));
+        assert_eq!(context["task"]["projectId"], json!(project_id));
+        assert_eq!(context["task"]["title"], json!("Water plants"));
+        assert_eq!(context["task"]["description"], json!("Morning routine"));
+        assert_eq!(context["task"]["status"], json!("propose"));
+        assert_eq!(context["projectName"], json!("Garden"));
+        assert_eq!(context["pendingQuestion"], json!(false));
+
+        // A genuinely pending ask flips the flag.
+        let (status, _) = post(
+            addr,
+            "task_message_append",
+            json!({
+                "task_id": task_id,
+                "role": "agent",
+                "kind": "ask_question",
+                "text": "Which roses?",
+            }),
+        );
+        assert!(status.starts_with("HTTP/1.1 200"), "{status}");
+        let (_, context) = post(addr, "agent_follow_context", json!({ "task_id": task_id }));
+        assert_eq!(context["pendingQuestion"], json!(true));
+
+        // A stale ask (a later user prompt exists) is repaired and reported
+        // as not pending.
+        state
+            .db
+            .with(|conn| {
+                conn.execute_batch(&format!(
+                    "INSERT INTO task_messages
+                        (id, task_id, session_id, role, kind, text, oc_message_id, created_at)
+                     VALUES ('q_stale', '{}', NULL, 'agent', 'ask_question', 'Old?', NULL, 100);
+                     INSERT INTO task_messages
+                        (id, task_id, session_id, role, kind, text, oc_message_id, created_at)
+                     VALUES ('p_later', '{}', NULL, 'user', 'prompt', 'go', 'msg_go', 200);",
+                    other_id, other_id
+                ))
+                .map(|_| ())
+                .map_err(|e| e.to_string())
+            })
+            .unwrap();
+        let (_, context) = post(addr, "agent_follow_context", json!({ "task_id": other_id }));
+        assert_eq!(context["pendingQuestion"], json!(false));
+        let (_, stale) = post(addr, "task_message_get", json!({ "id": "q_stale" }));
+        assert!(stale["answeredAt"].as_i64().is_some());
+
+        // An unknown task is the task-not-found error.
+        let (status, missing) = post(addr, "agent_follow_context", json!({ "task_id": 9999 }));
+        assert!(status.starts_with("HTTP/1.1 400"), "{status}: {missing}");
+        assert_eq!(missing["error"], json!("task 9999 not found"));
+
+        // Every read leaves the revision alone (chat rows are not planner
+        // changes either).
+        assert_eq!(state.db.with(revision::current).unwrap(), revision_before);
         handle.stop();
     }
 

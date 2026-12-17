@@ -197,6 +197,20 @@ pub struct AgentMappingDto {
     pub project_id: i64,
     pub session_id: String,
     pub directory: String,
+    /// The phase status the run was dispatched from; `None` for legacy rows
+    /// and follow-up-created sessions (no automatic continuation).
+    pub dispatch_status: Option<String>,
+}
+
+/// The narrow context automatic continuation reads for one task: the task's
+/// current fields, its project's name and whether the thread carries a pending
+/// ask question. A read: it never bumps the revision.
+#[derive(Serialize, Deserialize, Clone, Debug, PartialEq)]
+#[serde(rename_all = "camelCase")]
+pub struct AgentFollowContextDto {
+    pub task: TaskDto,
+    pub project_name: String,
+    pub pending_question: bool,
 }
 
 /// One row of the task chat thread (`task_messages`) as the client API
@@ -408,6 +422,7 @@ mod tests {
             project_id: 7,
             session_id: "ses_1".to_string(),
             directory: "C:\\work".to_string(),
+            dispatch_status: Some("propose".to_string()),
         };
         let value = serde_json::to_value(&mapping).unwrap();
         assert_eq!(
@@ -417,10 +432,54 @@ mod tests {
                 "projectId": 7,
                 "sessionId": "ses_1",
                 "directory": "C:\\work",
+                "dispatchStatus": "propose",
             })
         );
         let back: AgentMappingDto = serde_json::from_value(value).unwrap();
         assert_eq!(back, mapping);
+
+        let legacy = AgentMappingDto {
+            dispatch_status: None,
+            ..mapping
+        };
+        let value = serde_json::to_value(&legacy).unwrap();
+        assert_eq!(value["dispatchStatus"], serde_json::json!(null));
+        let back: AgentMappingDto = serde_json::from_value(value).unwrap();
+        assert_eq!(back, legacy);
+    }
+
+    #[test]
+    fn the_follow_context_travels_as_camel_case_and_round_trips() {
+        let context = AgentFollowContextDto {
+            task: TaskDto {
+                id: 4,
+                project_id: 2,
+                title: "Write".to_string(),
+                description: Some("Updated".to_string()),
+                status: "apply".to_string(),
+                position: 1,
+            },
+            project_name: "Garden".to_string(),
+            pending_question: true,
+        };
+        let value = serde_json::to_value(&context).unwrap();
+        assert_eq!(
+            value,
+            serde_json::json!({
+                "task": {
+                    "id": 4,
+                    "projectId": 2,
+                    "title": "Write",
+                    "description": "Updated",
+                    "status": "apply",
+                    "position": 1,
+                },
+                "projectName": "Garden",
+                "pendingQuestion": true,
+            })
+        );
+        let back: AgentFollowContextDto = serde_json::from_value(value).unwrap();
+        assert_eq!(back, context);
     }
 
     #[test]

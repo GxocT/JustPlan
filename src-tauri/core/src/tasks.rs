@@ -1,7 +1,7 @@
 use rusqlite::{Connection, OptionalExtension, params};
 
 use crate::db::now_iso;
-use crate::dto::{BoardColumnDto, BoardDto, StatusDto, TaskDto};
+use crate::dto::{AgentFollowContextDto, BoardColumnDto, BoardDto, StatusDto, TaskDto};
 
 /// Checks a status against the `statuses` table before any write; the
 /// friendly error comes first, and the foreign key is the backstop.
@@ -186,6 +186,51 @@ pub fn dispatch_target(conn: &Connection, task_id: i64) -> Result<Option<String>
         Some(workdir) => Ok(workdir),
         None => Err(format!("task {task_id} not found")),
     }
+}
+
+/// The narrow context automatic continuation reads for one task: its current
+/// fields, its project's name and whether the thread carries a genuinely
+/// pending ask question (stale asks are repaired first through the shared
+/// pending-ask derivation). An unknown task fails with the task-not-found
+/// error the task reads produce.
+pub fn follow_context(
+    conn: &Connection,
+    task_id: i64,
+) -> Result<AgentFollowContextDto, String> {
+    let row = conn
+        .query_row(
+            "SELECT tasks.id, tasks.project_id, tasks.title, tasks.description,
+                    tasks.status, tasks.position, projects.name
+             FROM tasks
+             JOIN projects ON projects.id = tasks.project_id
+             WHERE tasks.id = ?1",
+            params![task_id],
+            |row| {
+                Ok((
+                    TaskDto {
+                        id: row.get(0)?,
+                        project_id: row.get(1)?,
+                        title: row.get(2)?,
+                        description: row.get(3)?,
+                        status: row.get(4)?,
+                        position: row.get(5)?,
+                    },
+                    row.get::<_, String>(6)?,
+                ))
+            },
+        )
+        .optional()
+        .map_err(|e| e.to_string())?;
+    let Some((task, project_name)) = row else {
+        return Err(format!("task {task_id} not found"));
+    };
+    let pending_question = crate::task_messages::pending_ask_task_ids(conn)?
+        .contains(&task_id);
+    Ok(AgentFollowContextDto {
+        task,
+        project_name,
+        pending_question,
+    })
 }
 
 /// The stored status key of a task: what the dispatch gate resolves before
@@ -678,6 +723,65 @@ mod tests {
         // An unknown task fails with the task-not-found error.
         let error = dispatch_target(&conn, 9999).unwrap_err();
         assert_eq!(error, "task 9999 not found");
+    }
+
+    #[test]
+    fn follow_context_reads_task_project_name_and_pending_ask_state() {
+        let (conn, project_id) = seeded_db("tasks-follow-context");
+        let task = add_task(&conn, project_id, "propose", "Water plants", "Morning routine", &[]).unwrap();
+
+        let context = follow_context(&conn, task.id).unwrap();
+        assert_eq!(context.task, task);
+        assert_eq!(context.project_name, "Garden");
+        assert!(!context.pending_question);
+
+        // A genuinely pending ask marks the context pending.
+        conn.execute(
+            "INSERT INTO task_messages
+                (id, task_id, session_id, role, kind, text, oc_message_id, created_at)
+             VALUES ('q_live', ?1, NULL, 'agent', 'ask_question', 'Which pot?', NULL, 100)",
+            params![task.id.to_string()],
+        )
+        .unwrap();
+        assert!(follow_context(&conn, task.id).unwrap().pending_question);
+
+        // An updated description travels through the read.
+        update_task(&conn, task.id, "Water plants", "Updated after explore").unwrap();
+        let context = follow_context(&conn, task.id).unwrap();
+        assert_eq!(context.task.description.as_deref(), Some("Updated after explore"));
+
+        // An unknown task returns the task-not-found error.
+        assert_eq!(
+            follow_context(&conn, 9999).unwrap_err(),
+            "task 9999 not found"
+        );
+    }
+
+    #[test]
+    fn follow_context_repairs_a_stale_ask_before_reporting_pending() {
+        let (conn, project_id) = seeded_db("tasks-follow-context-stale");
+        let task = add_task(&conn, project_id, "propose", "Water plants", "Morning routine", &[]).unwrap();
+        conn.execute_batch(&format!(
+            "INSERT INTO task_messages
+                (id, task_id, session_id, role, kind, text, oc_message_id, created_at)
+             VALUES ('q_stale', '{}', NULL, 'agent', 'ask_question', 'Old?', NULL, 100);
+             INSERT INTO task_messages
+                (id, task_id, session_id, role, kind, text, oc_message_id, created_at)
+             VALUES ('p_later', '{}', NULL, 'user', 'prompt', 'go', 'msg_go', 200);",
+            task.id, task.id
+        ))
+        .unwrap();
+
+        let context = follow_context(&conn, task.id).unwrap();
+        assert!(!context.pending_question);
+        // The stale ask was repaired as a side effect of the derivation.
+        assert!(
+            crate::task_messages::get(&conn, "q_stale")
+                .unwrap()
+                .unwrap()
+                .answered_at
+                .is_some()
+        );
     }
 
     #[test]
