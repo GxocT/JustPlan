@@ -542,6 +542,7 @@ mod tests {
             project_id,
             session_id: session_id.to_string(),
             directory: "C:\\work".to_string(),
+            dispatch_status: None,
         }
     }
 

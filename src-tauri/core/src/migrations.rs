@@ -10,7 +10,7 @@ mod tests {
         crate::db::migrate(&conn).unwrap();
 
         let version = current_version(&conn).unwrap();
-        assert_eq!(version, 11);
+        assert_eq!(version, 12);
 
         let names: Vec<String> = conn
             .prepare("SELECT name FROM sqlite_master WHERE type='table' ORDER BY name")
@@ -60,7 +60,7 @@ mod tests {
 
         migrate(&conn).unwrap();
 
-        assert_eq!(current_version(&conn).unwrap(), 11);
+        assert_eq!(current_version(&conn).unwrap(), 12);
         let columns: Vec<String> = conn
             .prepare("SELECT name FROM pragma_table_info('projects') ORDER BY cid")
             .unwrap()
@@ -77,7 +77,7 @@ mod tests {
         let conn = Connection::open(dir.join("planner.db")).unwrap();
         migrate(&conn).unwrap();
         migrate(&conn).unwrap();
-        assert_eq!(current_version(&conn).unwrap(), 11);
+        assert_eq!(current_version(&conn).unwrap(), 12);
     }
 
     /// A database at version 5 with a seeded board, exactly what the previous
@@ -138,7 +138,7 @@ mod tests {
 
         migrate(&conn).unwrap();
 
-        assert_eq!(current_version(&conn).unwrap(), 11);
+        assert_eq!(current_version(&conn).unwrap(), 12);
         // The board survived untouched: same rows, same order, same counts.
         assert_eq!(task_titles(&conn), before);
         assert_eq!(count(&conn, "projects"), 1);
@@ -179,7 +179,7 @@ mod tests {
 
         migrate(&conn).unwrap();
 
-        assert_eq!(current_version(&conn).unwrap(), 11);
+        assert_eq!(current_version(&conn).unwrap(), 12);
         // The board survived the additive step untouched.
         assert_eq!(task_titles(&conn), before);
         assert_eq!(count(&conn, "task_messages"), 0);
@@ -220,7 +220,7 @@ mod tests {
 
         migrate(&conn).unwrap();
 
-        assert_eq!(current_version(&conn).unwrap(), 11);
+        assert_eq!(current_version(&conn).unwrap(), 12);
         // The board survived the rebuild untouched.
         assert_eq!(task_titles(&conn), before);
         // The thread rows survived with their identity and kinds; the
@@ -320,7 +320,7 @@ mod tests {
 
         migrate(&conn).unwrap();
 
-        assert_eq!(current_version(&conn).unwrap(), 11);
+        assert_eq!(current_version(&conn).unwrap(), 12);
         // The backfill follows the id order, gap-free from 0 — not the
         // insertion order the projects were written in.
         let rows: Vec<(i64, i64)> = conn
@@ -338,6 +338,42 @@ mod tests {
             .map(|p| p.id)
             .collect();
         assert_eq!(listed, vec![1, 2, 3]);
+    }
+
+    #[test]
+    fn a_version_eleven_database_gains_null_dispatch_status_on_existing_runs() {
+        let dir = temp_dir("migrations-v11-to-v12");
+        let conn = Connection::open(dir.join("planner.db")).unwrap();
+        write_v10_database_with_projects(&conn);
+        conn.execute_batch(crate::db::SCHEMA_V10_TO_V11).unwrap();
+        conn.execute("INSERT INTO schema_version (version) VALUES (11)", [])
+            .unwrap();
+        conn.execute_batch(
+            "INSERT INTO tasks (id, project_id, title, status, position, created_at)
+             VALUES (10, 1, 'Task', 'propose', 0, '2026-01-02T00:00:00+00:00');
+             INSERT INTO agent_runs (task_id, session_id, directory, created_at)
+             VALUES ('10', 'ses_old', 'C:\\work', 1);",
+        )
+        .unwrap();
+
+        migrate(&conn).unwrap();
+
+        assert_eq!(current_version(&conn).unwrap(), 12);
+        let rows: Vec<(String, Option<String>)> = conn
+            .prepare("SELECT session_id, dispatch_status FROM agent_runs ORDER BY rowid")
+            .unwrap()
+            .query_map([], |row| Ok((row.get(0)?, row.get(1)?)))
+            .unwrap()
+            .collect::<Result<Vec<_>, _>>()
+            .unwrap();
+        assert_eq!(rows, vec![("ses_old".to_string(), None)]);
+        // The new column accepts a phase status on later runs.
+        conn.execute(
+            "INSERT INTO agent_runs (task_id, session_id, directory, created_at, dispatch_status)
+             VALUES ('10', 'ses_new', 'C:\\work', 2, 'apply')",
+            [],
+        )
+        .unwrap();
     }
 
     /// Seeds one project and task on a fully migrated database and enables
