@@ -203,8 +203,6 @@ const VISIBLE_COLUMN_EPSILON = 1;
 // dashboard's left or right edge.
 const CARD_DRAG_AUTOSCROLL = { enabled: false, layoutShiftCompensation: false };
 const CARD_EDGE_SCROLL_PX = 56;
-const CARD_EDGE_SCROLL_MIN = 3;
-const CARD_EDGE_SCROLL_MAX = 14;
 
 // Anything interactive keeps its own pointer sequence; only presses that miss
 // every control and card on the board may start a board drag.
@@ -424,9 +422,13 @@ export function Board({
   const dragRef = useRef<BoardDragGesture | null>(null);
   const settleRef = useRef<(() => void) | null>(null);
   const [boardDragging, setBoardDragging] = useState(false);
-  // Card drag edge-scroll: live pointer position and the animation frame.
+  // Card drag edge-scroll: the live pointer, the monitor frame, and the
+  // in-flight one-column smooth step (cancelled or completed on drop).
   const dragPointerRef = useRef<{ x: number; y: number } | null>(null);
   const cardScrollFrameRef = useRef<number | null>(null);
+  const cardEdgeStepRef = useRef<{ cancel: () => void; targetLeft: number } | null>(
+    null,
+  );
 
   useEffect(() => {
     const onPointerMove = (event: PointerEvent) => {
@@ -439,6 +441,8 @@ export function Board({
         cancelAnimationFrame(cardScrollFrameRef.current);
         cardScrollFrameRef.current = null;
       }
+      cardEdgeStepRef.current?.cancel();
+      cardEdgeStepRef.current = null;
     };
   }, []);
 
@@ -449,56 +453,57 @@ export function Board({
     }
   }
 
+  // Near a dashboard edge, step the carousel one aligned column at a time with
+  // the same smooth scroll the arrows and wheel use. The next step waits for
+  // the previous scroll to settle, so the board glides instead of jumping or
+  // stopping between columns.
   function startCardAutoScroll() {
     stopCardAutoScroll();
-    setBoardDragging(true);
-    const step = () => {
+    const monitor = () => {
       if (!cardDragActiveRef.current) {
         cardScrollFrameRef.current = null;
         return;
       }
-      cardScrollFrameRef.current = requestAnimationFrame(step);
+      cardScrollFrameRef.current = requestAnimationFrame(monitor);
+      if (cardEdgeStepRef.current) return;
       const el = scrollerRef.current;
       const pointer = dragPointerRef.current;
       if (!el || !pointer) return;
-      const maxScrollLeft = el.scrollWidth - el.clientWidth;
-      if (maxScrollLeft <= 0) return;
+      const geometry = measureBoardGeometry(el);
+      if (geometry.maxIndex <= 0) return;
       const rect = el.getBoundingClientRect();
       const edge = Math.min(CARD_EDGE_SCROLL_PX, rect.width / 4);
       let direction = 0;
-      let depth = 0;
-      if (pointer.x >= rect.right - edge) {
-        direction = 1;
-        depth = (pointer.x - (rect.right - edge)) / edge;
-      } else if (pointer.x <= rect.left + edge) {
-        direction = -1;
-        depth = (rect.left + edge - pointer.x) / edge;
-      }
+      if (pointer.x >= rect.right - edge) direction = 1;
+      else if (pointer.x <= rect.left + edge) direction = -1;
       if (direction === 0) return;
-      const speed =
-        CARD_EDGE_SCROLL_MIN +
-        (CARD_EDGE_SCROLL_MAX - CARD_EDGE_SCROLL_MIN) * clamp(depth, 0, 1);
-      el.scrollLeft = clamp(el.scrollLeft + direction * speed, 0, maxScrollLeft);
+      const currentIndex = alignedIndexFor(el, geometry);
+      const targetIndex = clamp(currentIndex + direction, 0, geometry.maxIndex);
+      if (targetIndex === currentIndex) return;
+      const before = el.scrollLeft;
+      const result = scrollToAlignedIndex(el, targetIndex);
+      if (result.behavior === "instant" || Math.abs(before - result.targetLeft) < 0.5) {
+        return;
+      }
+      const step = { cancel: () => {}, targetLeft: result.targetLeft };
+      step.cancel = waitForScrollSettle(el, SCROLL_SETTLE_TIMEOUT_MS, () => {
+        if (cardEdgeStepRef.current === step) cardEdgeStepRef.current = null;
+      });
+      cardEdgeStepRef.current = step;
     };
-    cardScrollFrameRef.current = requestAnimationFrame(step);
+    cardScrollFrameRef.current = requestAnimationFrame(monitor);
   }
 
   function finishCardAutoScroll() {
     stopCardAutoScroll();
-    const el = scrollerRef.current;
-    if (el) {
-      // Restore snap before the drop animation measures the landing card:
-      // align instantly to the nearest column so the preview cannot land on a
-      // board that is still sliding underneath it.
-      const geometry = measureBoardGeometry(el);
-      const targetLeft = clamp(
-        alignedIndexFor(el, geometry) * geometry.pitch,
-        0,
-        geometry.maxScrollLeft,
-      );
-      el.scrollTo({ left: targetLeft, behavior: "instant" });
+    const step = cardEdgeStepRef.current;
+    if (step) {
+      step.cancel();
+      cardEdgeStepRef.current = null;
+      // Finish the in-flight column step instantly so the drop animation
+      // measures the landing card on an aligned board.
+      scrollerRef.current?.scrollTo({ left: step.targetLeft, behavior: "instant" });
     }
-    setBoardDragging(false);
   }
 
   // Arrow visibility derives from the scroll geometry. A focused arrow that
