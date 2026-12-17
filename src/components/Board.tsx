@@ -888,10 +888,10 @@ export function Board({
     onMove(activeId, target.status, targetIndex);
   }
 
-  // The control the dragged card showed before the drop. The landing card
-  // renders it only when its new status has no control, so the button plays
-  // its exit animation when the card is revealed in the contractless column.
-  const landingExitControl =
+  // The control the dragged card showed before the drop (null when it had
+  // none). The landing card compares it with its new control at reveal, so
+  // only a real presence change plays the entry or exit animation.
+  const landingPreviousControl =
     landingId !== null && activeTask !== null && activeTask.id === landingId
       ? resolveAgentControl(
           activeTask,
@@ -899,7 +899,7 @@ export function Board({
           agentStatuses[activeTask.id],
           agentErrors[activeTask.id],
         )
-      : null;
+      : undefined;
 
   return (
     <DndContext
@@ -958,7 +958,7 @@ export function Board({
                   tasks={column.tasks}
                   canAdd={index === 0}
                   landingId={landingId}
-                  landingExitControl={landingExitControl}
+                  landingPreviousControl={landingPreviousControl}
                   agentIntegrationEnabled={agentIntegrationEnabled}
                   agentStatuses={agentStatuses}
                   agentErrors={agentErrors}
@@ -1136,8 +1136,8 @@ interface ColumnProps {
   canAdd: boolean;
   landingId: number | null;
   // The control the dragged card carried before the drop; only the landing
-  // card reads it to play the exit animation when the new column drops it.
-  landingExitControl: AgentControl | null;
+  // card reads it to animate a control that appears or disappears on the move.
+  landingPreviousControl: AgentControl | null | undefined;
   agentIntegrationEnabled: boolean;
   agentStatuses: Record<number, AgentStatusDto>;
   agentErrors: Record<number, string>;
@@ -1158,7 +1158,7 @@ function BoardColumn({
   tasks,
   canAdd,
   landingId,
-  landingExitControl,
+  landingPreviousControl,
   agentIntegrationEnabled,
   agentStatuses,
   agentErrors,
@@ -1237,7 +1237,9 @@ function BoardColumn({
                 key={task.id}
                 task={task}
                 isLanding={task.id === landingId}
-                exitControl={task.id === landingId ? landingExitControl : null}
+                previousControl={
+                  task.id === landingId ? landingPreviousControl : undefined
+                }
                 agentIntegrationEnabled={agentIntegrationEnabled}
                 agentStatus={agentStatuses[task.id]}
                 agentError={agentErrors[task.id]}
@@ -1260,9 +1262,9 @@ interface CardProps {
   task: TaskDto;
   // Hidden (but still laid out) while the drag preview flies into its slot.
   isLanding?: boolean;
-  // The control the card carried before a drop that lands it in a column
-  // without one; the exit animation plays once the card is revealed.
-  exitControl?: AgentControl | null;
+  // The control the card carried before the drop, or null when it had none;
+  // the reveal animates only when the control's presence actually changes.
+  previousControl?: AgentControl | null;
   agentIntegrationEnabled: boolean;
   agentStatus?: AgentStatusDto;
   agentError?: string;
@@ -1286,16 +1288,19 @@ interface TaskCardSurfaceProps {
   // Hidden while the drag preview flies into its slot: the control's entry
   // animation waits until the card is revealed.
   isLanding?: boolean;
-  // The control the card carried before a cross-column drop: a landing card
-  // that lost its control plays the exit animation once it is revealed.
-  exitControl?: AgentControl | null;
+  // The control the card carried before the drop, or null when it had none.
+  // Only meaningful while the card is a landing card; once revealed, the
+  // presence change decides whether the control animates in or out.
+  previousControl?: AgentControl | null;
   // Agent wiring; the drag preview copy omits the handlers, so the control
   // renders for visual parity but stays inert.
   onAgentPlay?(): void;
   onAgentInterrupt?(): void;
 }
 
-// Matches the .agent-control.is-leaving animation duration in main.css.
+// Match the .agent-control.is-entering / .is-leaving animation durations in
+// main.css.
+const AGENT_CONTROL_ENTER_MS = 160;
 const AGENT_CONTROL_EXIT_MS = 120;
 
 function TaskCardSurface({
@@ -1304,27 +1309,31 @@ function TaskCardSurface({
   agentStatus,
   agentError,
   isLanding = false,
-  exitControl = null,
+  previousControl,
   onAgentPlay,
   onAgentInterrupt,
 }: TaskCardSurfaceProps) {
   const view = agentView(agentStatus, agentError);
   const control = resolveAgentControl(task, agentIntegrationEnabled, agentStatus, agentError);
-  // The button stays mounted briefly when the control goes away so the exit
-  // animation can play. A landing card stays hidden until the drop animation
-  // ends, so its exit (or entry) waits for the reveal.
   const [heldControl, setHeldControl] = useState<AgentControl | null>(control);
-  const pendingExit = useRef<AgentControl | null>(null);
-  if (isLanding && exitControl && !control) pendingExit.current = exitControl;
+  const [entering, setEntering] = useState(false);
+  // The control the card carried into a drop; captured while the card is
+  // still hidden so the reveal can tell whether the control actually changed.
+  const landingPrevRef = useRef<AgentControl | null | undefined>(undefined);
+  if (isLanding && previousControl !== undefined) landingPrevRef.current = previousControl;
+  const prevControlRef = useRef<AgentControl | null>(control);
+  const entryTimer = useRef<number | undefined>(undefined);
+  // Presence: a control that goes away stays mounted for the exit animation;
+  // a landing card starts that animation only once the reveal shows it.
   useEffect(() => {
     if (control) {
       setHeldControl(control);
       return;
     }
     if (heldControl === null) {
-      if (!isLanding && pendingExit.current) {
-        setHeldControl(pendingExit.current);
-        pendingExit.current = null;
+      if (!isLanding && landingPrevRef.current) {
+        setHeldControl(landingPrevRef.current);
+        landingPrevRef.current = undefined;
       }
       return;
     }
@@ -1332,6 +1341,23 @@ function TaskCardSurface({
     const timer = setTimeout(() => setHeldControl(null), AGENT_CONTROL_EXIT_MS);
     return () => clearTimeout(timer);
   }, [control, heldControl, isLanding]);
+  // Entry: animate only when the control appears where there was none before,
+  // never when a card moves between two columns that both show it.
+  useEffect(() => {
+    if (isLanding) return;
+    const prev = prevControlRef.current;
+    prevControlRef.current = control;
+    const landedFrom = landingPrevRef.current;
+    landingPrevRef.current = undefined;
+    const appeared =
+      control !== null &&
+      (prev === null || (landedFrom !== undefined && landedFrom === null));
+    if (!appeared) return;
+    setEntering(true);
+    window.clearTimeout(entryTimer.current);
+    entryTimer.current = window.setTimeout(() => setEntering(false), AGENT_CONTROL_ENTER_MS);
+  }, [control, isLanding]);
+  useEffect(() => () => window.clearTimeout(entryTimer.current), []);
   const shownControl = control ?? heldControl;
   const leaving = control === null && heldControl !== null;
   return (
@@ -1379,7 +1405,7 @@ function TaskCardSurface({
             className={cn(
               "agent-control ml-auto grid size-6 shrink-0 cursor-pointer place-items-center rounded-lg",
               shownControl === "stop" && "is-stop",
-              !isLanding && !leaving && "is-entering",
+              entering && !leaving && "is-entering",
               leaving && "is-leaving",
             )}
           >
@@ -1398,7 +1424,7 @@ function TaskCardSurface({
 function TaskCard({
   task,
   isLanding = false,
-  exitControl = null,
+  previousControl,
   agentIntegrationEnabled,
   agentStatus,
   agentError,
@@ -1452,7 +1478,7 @@ function TaskCard({
         agentStatus={agentStatus}
         agentError={agentError}
         isLanding={isLanding}
-        exitControl={exitControl}
+        previousControl={previousControl}
         onAgentPlay={onAgentPlay}
         onAgentInterrupt={onAgentInterrupt}
       />
