@@ -330,9 +330,41 @@ dialog[open] {
 .agent-control:active {
   transform: scale(0.92);
 }
+
+/* Control presence: a card moving between columns (or its state gate
+   changing) grows the button in or shrinks it out quickly. The animations use
+   the individual `scale` property so the hover lift and press scale on
+   `transform` stay independent. */
+@keyframes agent-control-in {
+  from {
+    opacity: 0;
+    scale: 0.6;
+  }
+}
+@keyframes agent-control-out {
+  to {
+    opacity: 0;
+    scale: 0.6;
+  }
+}
+.agent-control.is-entering {
+  animation: agent-control-in 0.16s ease-out;
+}
+.agent-control.is-leaving {
+  pointer-events: none;
+  animation: agent-control-out 0.12s ease-in forwards;
+}
+
 @media (prefers-reduced-motion: reduce) {
   .agent-control,
   .agent-control svg {
     transition: none;
+  }
+  .agent-control.is-entering,
+  .agent-control.is-leaving {
+    animation: none;
+  }
+  .agent-control.is-leaving {
+    opacity: 0;
   }
 }
