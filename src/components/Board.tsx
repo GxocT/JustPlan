@@ -196,6 +196,16 @@ const WHEEL_QUIET_MS = 120;
 const SCROLL_SETTLE_TIMEOUT_MS = 800;
 // Horizontal overlap above which a column counts as visible in the viewport.
 const VISIBLE_COLUMN_EPSILON = 1;
+// Narrow edge band (fraction of the container's own size) where a card drag
+// auto-scrolls. dnd-kit's default 20% band covered whole columns, so dragging
+// a card to a neighbouring column shifted the board; scrolling now starts
+// only at the dashboard's edges (and inside an overflowing column's own edge).
+const CARD_DRAG_AUTOSCROLL = {
+  threshold: { x: 0.05, y: 0.05 },
+  canScroll: (element: Element) =>
+    element.classList.contains("board-scroller") ||
+    (element instanceof HTMLElement && element.hasAttribute("data-column-scroll")),
+};
 
 // Anything interactive keeps its own pointer sequence; only presses that miss
 // every control and card on the board may start a board drag.
@@ -905,6 +915,7 @@ export function Board({
     <DndContext
       sensors={sensors}
       collisionDetection={collisionDetection}
+      autoScroll={CARD_DRAG_AUTOSCROLL}
       onDragStart={handleDragStart}
       onDragOver={(e) => {
         if (e.over && e.over.id !== e.active.id) lastOverRef.current = e.over.id;
