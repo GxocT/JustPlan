@@ -1111,7 +1111,7 @@ export function Board({
         }}
       >
         {activeTask && (
-          <div className="overflow-hidden rounded-xl border border-line bg-raised p-3 pb-0 text-sm shadow-xl scale-[1.03]">
+          <div className="overflow-hidden rounded-xl border border-line bg-raised p-3 pb-0 text-sm shadow-xl">
             {/* The preview carries the status display for visual parity; its
                 buttons render inert because the handlers are omitted. */}
             <TaskCardSurface
