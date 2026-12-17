@@ -196,16 +196,15 @@ const WHEEL_QUIET_MS = 120;
 const SCROLL_SETTLE_TIMEOUT_MS = 800;
 // Horizontal overlap above which a column counts as visible in the viewport.
 const VISIBLE_COLUMN_EPSILON = 1;
-// Narrow edge band (fraction of the container's own size) where a card drag
-// auto-scrolls. dnd-kit's default 20% band covered whole columns, so dragging
-// a card to a neighbouring column shifted the board; scrolling now starts
-// only at the dashboard's edges (and inside an overflowing column's own edge).
-const CARD_DRAG_AUTOSCROLL = {
-  threshold: { x: 0.05, y: 0.05 },
-  canScroll: (element: Element) =>
-    element.classList.contains("board-scroller") ||
-    (element instanceof HTMLElement && element.hasAttribute("data-column-scroll")),
-};
+// dnd-kit's own auto-scroll (and its layout-shift compensation) is disabled:
+// its edge band and scroll intent moved the whole board while a card was
+// merely dragged towards a neighbouring column. The custom loop below scrolls
+// the board only while the pointer is inside this narrow band at the
+// dashboard's left or right edge.
+const CARD_DRAG_AUTOSCROLL = { enabled: false, layoutShiftCompensation: false };
+const CARD_EDGE_SCROLL_PX = 56;
+const CARD_EDGE_SCROLL_MIN = 3;
+const CARD_EDGE_SCROLL_MAX = 14;
 
 // Anything interactive keeps its own pointer sequence; only presses that miss
 // every control and card on the board may start a board drag.
@@ -425,6 +424,82 @@ export function Board({
   const dragRef = useRef<BoardDragGesture | null>(null);
   const settleRef = useRef<(() => void) | null>(null);
   const [boardDragging, setBoardDragging] = useState(false);
+  // Card drag edge-scroll: live pointer position and the animation frame.
+  const dragPointerRef = useRef<{ x: number; y: number } | null>(null);
+  const cardScrollFrameRef = useRef<number | null>(null);
+
+  useEffect(() => {
+    const onPointerMove = (event: PointerEvent) => {
+      dragPointerRef.current = { x: event.clientX, y: event.clientY };
+    };
+    document.addEventListener("pointermove", onPointerMove);
+    return () => {
+      document.removeEventListener("pointermove", onPointerMove);
+      if (cardScrollFrameRef.current !== null) {
+        cancelAnimationFrame(cardScrollFrameRef.current);
+        cardScrollFrameRef.current = null;
+      }
+    };
+  }, []);
+
+  function stopCardAutoScroll() {
+    if (cardScrollFrameRef.current !== null) {
+      cancelAnimationFrame(cardScrollFrameRef.current);
+      cardScrollFrameRef.current = null;
+    }
+  }
+
+  function startCardAutoScroll() {
+    stopCardAutoScroll();
+    setBoardDragging(true);
+    const step = () => {
+      if (!cardDragActiveRef.current) {
+        cardScrollFrameRef.current = null;
+        return;
+      }
+      cardScrollFrameRef.current = requestAnimationFrame(step);
+      const el = scrollerRef.current;
+      const pointer = dragPointerRef.current;
+      if (!el || !pointer) return;
+      const maxScrollLeft = el.scrollWidth - el.clientWidth;
+      if (maxScrollLeft <= 0) return;
+      const rect = el.getBoundingClientRect();
+      const edge = Math.min(CARD_EDGE_SCROLL_PX, rect.width / 4);
+      let direction = 0;
+      let depth = 0;
+      if (pointer.x >= rect.right - edge) {
+        direction = 1;
+        depth = (pointer.x - (rect.right - edge)) / edge;
+      } else if (pointer.x <= rect.left + edge) {
+        direction = -1;
+        depth = (rect.left + edge - pointer.x) / edge;
+      }
+      if (direction === 0) return;
+      const speed =
+        CARD_EDGE_SCROLL_MIN +
+        (CARD_EDGE_SCROLL_MAX - CARD_EDGE_SCROLL_MIN) * clamp(depth, 0, 1);
+      el.scrollLeft = clamp(el.scrollLeft + direction * speed, 0, maxScrollLeft);
+    };
+    cardScrollFrameRef.current = requestAnimationFrame(step);
+  }
+
+  function finishCardAutoScroll() {
+    stopCardAutoScroll();
+    const el = scrollerRef.current;
+    if (el) {
+      // Restore snap before the drop animation measures the landing card:
+      // align instantly to the nearest column so the preview cannot land on a
+      // board that is still sliding underneath it.
+      const geometry = measureBoardGeometry(el);
+      const targetLeft = clamp(
+        alignedIndexFor(el, geometry) * geometry.pitch,
+        0,
+        geometry.maxScrollLeft,
+      );
+      el.scrollTo({ left: targetLeft, behavior: "instant" });
+    }
+    setBoardDragging(false);
+  }
 
   // Arrow visibility derives from the scroll geometry. A focused arrow that
   // is about to hide passes focus to the opposite control before React
@@ -840,10 +915,12 @@ export function Board({
       .flatMap((column) => column.tasks)
       .find((x) => x.id === id);
     setActiveTask(task ?? null);
+    startCardAutoScroll();
   }
 
   function handleDragEnd(e: DragEndEvent) {
     cardDragActiveRef.current = false;
+    finishCardAutoScroll();
     // The overlay is deliberately NOT cleared here: it stays mounted until the
     // drop animation ends (DragOverlay dropAnimation.sideEffects cleanup below),
     // so the preview flies from the release point into the landing slot. The
@@ -923,6 +1000,7 @@ export function Board({
       onDragEnd={handleDragEnd}
       onDragCancel={() => {
         cardDragActiveRef.current = false;
+        finishCardAutoScroll();
         suppressClick.current = false;
         setActiveTask(null);
         setLandingId(null);
