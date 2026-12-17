@@ -9,7 +9,7 @@ pub const LOG_FILE_NAME: &str = "planner.log";
 
 /// Highest schema version this build understands. Databases above it are
 /// rejected instead of being opened by an older build.
-pub const CURRENT_SCHEMA_VERSION: i64 = 5;
+pub const CURRENT_SCHEMA_VERSION: i64 = 12;
 
 #[derive(Debug)]
 pub struct DbHandle {
@@ -261,6 +261,156 @@ CREATE TABLE revision (
 INSERT INTO revision (id, value) VALUES (1, 1);
 ";
 
+/// V5 → V6: the task attachments. Images live as BLOBs in the database, so
+/// the database file stays the whole of a task's visual record; deleting a
+/// task cascades its images away. `width`/`height` stay NULL in this change —
+/// nothing consumes them yet — but they are part of the step now so a later
+/// change populates them without a second migration. The unique constraint
+/// keeps a task's order gap-free; the index serves the per-task reads.
+pub(crate) const SCHEMA_V5_TO_V6: &str = "
+CREATE TABLE task_attachments (
+    id INTEGER PRIMARY KEY AUTOINCREMENT,
+    task_id INTEGER NOT NULL REFERENCES tasks(id) ON DELETE CASCADE,
+    position INTEGER NOT NULL,
+    mime TEXT NOT NULL,
+    byte_size INTEGER NOT NULL,
+    width INTEGER NULL,
+    height INTEGER NULL,
+    data BLOB NOT NULL,
+    created_at TEXT NOT NULL,
+    UNIQUE (task_id, position)
+);
+CREATE INDEX idx_task_attachments_task_id ON task_attachments (task_id);
+";
+
+/// V6 → V7: the flow status set. `todo` becomes `propose`, `in_progress`
+/// becomes `apply`; `backlog` and `done` stay; `explore`, `verify` and
+/// `archive` are new. The child side follows the rename, so every task keeps
+/// id, position and creation time. Final positions are 0–6 in board order.
+/// The capacity trigger moves from five rows to seven, message stays
+/// count-free. `tasks.status` is a foreign key to `statuses(key)`, so the
+/// step runs with `PRAGMA foreign_keys=OFF` (set outside the transaction)
+/// and `PRAGMA foreign_key_check` runs inside it before the commit — any
+/// failing row rolls the whole step back (see `flow_step`).
+pub(crate) const SCHEMA_V6_TO_V7: &str = "
+UPDATE statuses SET key = 'propose', label_key = 'column.propose' WHERE key = 'todo';
+UPDATE statuses SET key = 'apply', label_key = 'column.apply' WHERE key = 'in_progress';
+UPDATE tasks SET status = 'propose' WHERE status = 'todo';
+UPDATE tasks SET status = 'apply' WHERE status = 'in_progress';
+DROP TRIGGER statuses_capacity;
+INSERT INTO statuses (key, position, label_key) VALUES
+    ('explore', 1, 'column.explore'),
+    ('verify', 4, 'column.verify'),
+    ('archive', 5, 'column.archive');
+UPDATE statuses SET position = CASE key
+    WHEN 'backlog' THEN 0
+    WHEN 'explore' THEN 1
+    WHEN 'propose' THEN 2
+    WHEN 'apply' THEN 3
+    WHEN 'verify' THEN 4
+    WHEN 'archive' THEN 5
+    WHEN 'done' THEN 6
+END;
+CREATE TRIGGER statuses_capacity BEFORE INSERT ON statuses
+WHEN (SELECT COUNT(*) FROM statuses) >= 7
+BEGIN
+    SELECT RAISE(ABORT, 'status limit reached');
+END;
+";
+
+/// V7 → V8: the task chat thread. `task_messages` stores a task's agent
+/// thread — user prompts, agent replies and system messages such as
+/// permission questions — backfilled from the OpenCode session history.
+/// `oc_message_id` is the idempotency key: the partial unique index makes a
+/// repeated backfill a no-op for an already-stored server message, while
+/// local-only rows keep it NULL. `session_id` names the session a
+/// server message came from and stays NULL for local-only rows; messages
+/// keep their old session id when a session is replaced. Deleting a task
+/// cascades its thread away, like the `agent_runs` mapping.
+pub(crate) const SCHEMA_V7_TO_V8: &str = "
+CREATE TABLE task_messages (
+    id TEXT PRIMARY KEY,
+    task_id TEXT NOT NULL REFERENCES tasks(id) ON DELETE CASCADE,
+    session_id TEXT NULL,
+    role TEXT NOT NULL CHECK (role IN ('user', 'agent', 'system')),
+    kind TEXT NULL CHECK (kind IN ('prompt', 'reply', 'question', 'error')),
+    text TEXT NOT NULL,
+    oc_message_id TEXT NULL,
+    created_at INTEGER NOT NULL
+);
+CREATE INDEX idx_task_messages_task_id ON task_messages (task_id);
+CREATE UNIQUE INDEX idx_task_messages_oc_message_id ON task_messages (oc_message_id)
+    WHERE oc_message_id IS NOT NULL;
+";
+
+/// V8 → V9: the agent-ask questions. `answered_at` carries the pending
+/// lifecycle of an ask question — NULL means pending, the answer path sets
+/// it once the answer is delivered. The `kind` CHECK lives in the table
+/// definition, so the step rebuilds the table with the widened check and
+/// the new column; every row copies over untouched and the legacy
+/// `question` rows (permission rows) keep NULL, away from the derivation.
+/// Forward-only: the column is additive and NULL-safe.
+pub(crate) const SCHEMA_V8_TO_V9: &str = "
+CREATE TABLE task_messages_rebuild (
+    id TEXT PRIMARY KEY,
+    task_id TEXT NOT NULL REFERENCES tasks(id) ON DELETE CASCADE,
+    session_id TEXT NULL,
+    role TEXT NOT NULL CHECK (role IN ('user', 'agent', 'system')),
+    kind TEXT NULL CHECK (kind IN ('prompt', 'reply', 'question', 'error', 'ask_question')),
+    text TEXT NOT NULL,
+    answered_at INTEGER NULL,
+    oc_message_id TEXT NULL,
+    created_at INTEGER NOT NULL
+);
+INSERT INTO task_messages_rebuild
+    (id, task_id, session_id, role, kind, text, oc_message_id, created_at)
+SELECT id, task_id, session_id, role, kind, text, oc_message_id, created_at
+    FROM task_messages;
+DROP TABLE task_messages;
+ALTER TABLE task_messages_rebuild RENAME TO task_messages;
+CREATE INDEX idx_task_messages_task_id ON task_messages (task_id);
+CREATE UNIQUE INDEX idx_task_messages_oc_message_id ON task_messages (oc_message_id)
+    WHERE oc_message_id IS NOT NULL;
+";
+
+/// V9 → V10: the append-only run log. `agent_runs` loses the `task_id`
+/// uniqueness (the PRIMARY KEY) so every dispatch appends its own row; the
+/// task's current session becomes its most recent run. The step recreates the
+/// table and copies every row — the old rows survive as each task's earliest
+/// runs. Forward-only: an older build expects the unique constraint.
+pub(crate) const SCHEMA_V9_TO_V10: &str = "
+CREATE TABLE agent_runs_rebuild (
+    task_id TEXT NOT NULL REFERENCES tasks(id) ON DELETE CASCADE,
+    session_id TEXT NOT NULL,
+    directory TEXT NOT NULL,
+    created_at INTEGER NOT NULL
+);
+INSERT INTO agent_runs_rebuild (task_id, session_id, directory, created_at)
+    SELECT task_id, session_id, directory, created_at FROM agent_runs;
+DROP TABLE agent_runs;
+ALTER TABLE agent_runs_rebuild RENAME TO agent_runs;
+CREATE INDEX idx_agent_runs_task_id ON agent_runs (task_id);
+";
+
+/// V10 → V11: the project rail order. `projects` gains the `position` column
+/// the listing orders by (position, then id — the tie-break the tasks already
+/// use). Additive only: no table rebuild, and the backfill assigns the current
+/// id order in the same batch, so an existing database keeps exactly the order
+/// it shows today. `add_project` appends explicitly (MAX(position) + 1), so
+/// the DEFAULT 0 never collides in practice.
+pub(crate) const SCHEMA_V10_TO_V11: &str = "
+ALTER TABLE projects ADD COLUMN position INTEGER NOT NULL DEFAULT 0;
+UPDATE projects SET position = (SELECT COUNT(*) FROM projects p2 WHERE p2.id < projects.id);
+";
+
+/// V11 → V12: the dispatch origin of a run. `agent_runs` records the phase
+/// status a dispatch was started from so a live successful completion can
+/// continue into the next phase status; nullable and additive — existing rows
+/// stay NULL and never auto-continue.
+pub(crate) const SCHEMA_V11_TO_V12: &str = "
+ALTER TABLE agent_runs ADD COLUMN dispatch_status TEXT;
+";
+
 pub fn current_version(conn: &Connection) -> rusqlite::Result<i64> {
     conn.execute_batch("CREATE TABLE IF NOT EXISTS schema_version (version INTEGER NOT NULL);")?;
     let mut stmt = conn.prepare("SELECT version FROM schema_version")?;
@@ -314,7 +464,129 @@ pub fn migrate(conn: &Connection) -> Result<(), String> {
         conn.execute("INSERT INTO schema_version (version) VALUES (5)", [])
             .map_err(|e| e.to_string())?;
     }
+    if version < 6 {
+        // Additive step: the task attachment table and its task index.
+        conn.execute_batch(SCHEMA_V5_TO_V6).map_err(|e| e.to_string())?;
+        conn.execute("INSERT INTO schema_version (version) VALUES (6)", [])
+            .map_err(|e| e.to_string())?;
+    }
+    if version < 7 {
+        // The flow step renames parent keys that live `tasks.status` rows
+        // reference, so enforcement goes off around the single transaction;
+        // the foreign-key check inside the step fails it on any violation.
+        conn.pragma_update(None, "foreign_keys", "OFF")
+            .map_err(|e| e.to_string())?;
+        let result = flow_step(conn);
+        conn.pragma_update(None, "foreign_keys", "ON")
+            .map_err(|e| e.to_string())?;
+        result?;
+    }
+    if version < 8 {
+        // Additive step: the task chat thread table with its task index and
+        // the partial unique index that makes backfill upserts idempotent.
+        conn.execute_batch(SCHEMA_V7_TO_V8).map_err(|e| e.to_string())?;
+        conn.execute("INSERT INTO schema_version (version) VALUES (8)", [])
+            .map_err(|e| e.to_string())?;
+    }
+    if version < 9 {
+        // The rebuild step (answered_at + the widened kind check) runs as one
+        // transaction with enforcement off around it: a failure part-way
+        // leaves the database at version 8, never half-rebuilt.
+        conn.pragma_update(None, "foreign_keys", "OFF")
+            .map_err(|e| e.to_string())?;
+        let tx = conn.unchecked_transaction().map_err(|e| e.to_string())?;
+        let result = (|| -> Result<(), String> {
+            tx.execute_batch(SCHEMA_V8_TO_V9).map_err(|e| e.to_string())?;
+            tx.execute("INSERT INTO schema_version (version) VALUES (9)", [])
+                .map_err(|e| e.to_string())?;
+            Ok(())
+        })();
+        match result {
+            Ok(()) => tx.commit().map_err(|e| e.to_string())?,
+            Err(error) => {
+                let _ = tx.rollback();
+                conn.pragma_update(None, "foreign_keys", "ON")
+                    .map_err(|e| e.to_string())?;
+                return Err(error);
+            }
+        }
+        conn.pragma_update(None, "foreign_keys", "ON")
+            .map_err(|e| e.to_string())?;
+    }
+    if version < 10 {
+        // The rebuild step (dropping the task_id uniqueness) runs as one
+        // transaction with enforcement off around it: a failure part-way
+        // leaves the database at version 9, never half-rebuilt.
+        conn.pragma_update(None, "foreign_keys", "OFF")
+            .map_err(|e| e.to_string())?;
+        let tx = conn.unchecked_transaction().map_err(|e| e.to_string())?;
+        let result = (|| -> Result<(), String> {
+            tx.execute_batch(SCHEMA_V9_TO_V10).map_err(|e| e.to_string())?;
+            tx.execute("INSERT INTO schema_version (version) VALUES (10)", [])
+                .map_err(|e| e.to_string())?;
+            Ok(())
+        })();
+        match result {
+            Ok(()) => tx.commit().map_err(|e| e.to_string())?,
+            Err(error) => {
+                let _ = tx.rollback();
+                conn.pragma_update(None, "foreign_keys", "ON")
+                    .map_err(|e| e.to_string())?;
+                return Err(error);
+            }
+        }
+        conn.pragma_update(None, "foreign_keys", "ON")
+            .map_err(|e| e.to_string())?;
+    }
+    if version < 11 {
+        // Additive step: the project rail order. The column and the id-order
+        // backfill run in one batch, so ordering can never degrade to an
+        // all-zeros column.
+        conn.execute_batch(SCHEMA_V10_TO_V11).map_err(|e| e.to_string())?;
+        conn.execute("INSERT INTO schema_version (version) VALUES (11)", [])
+            .map_err(|e| e.to_string())?;
+    }
+    if version < 12 {
+        // Additive step: the dispatch origin on each run record. Existing
+        // rows stay NULL and never auto-continue.
+        conn.execute_batch(SCHEMA_V11_TO_V12).map_err(|e| e.to_string())?;
+        conn.execute("INSERT INTO schema_version (version) VALUES (12)", [])
+            .map_err(|e| e.to_string())?;
+    }
     Ok(())
+}
+
+/// Applies the V6 → V7 flow step as one transaction: renames, inserts,
+/// positions and the trigger swap commit together, and the step only commits
+/// when `PRAGMA foreign_key_check` reports no violations. A failure rolls the
+/// whole step back and the database stays at version 6.
+fn flow_step(conn: &Connection) -> Result<(), String> {
+    let tx = conn.unchecked_transaction().map_err(|e| e.to_string())?;
+    let result = (|| -> Result<(), String> {
+        tx.execute_batch(SCHEMA_V6_TO_V7).map_err(|e| e.to_string())?;
+        let violations: Vec<(String, i64)> = tx
+            .prepare("PRAGMA foreign_key_check")
+            .map_err(|e| e.to_string())?
+            .query_map([], |row| Ok((row.get(0)?, row.get(1)?)))
+            .map_err(|e| e.to_string())?
+            .collect::<Result<Vec<_>, _>>()
+            .map_err(|e| e.to_string())?;
+        if !violations.is_empty() {
+            return Err(format!(
+                "flow step left foreign-key violations: {violations:?}"
+            ));
+        }
+        tx.execute("INSERT INTO schema_version (version) VALUES (7)", [])
+            .map_err(|e| e.to_string())?;
+        Ok(())
+    })();
+    match result {
+        Ok(()) => tx.commit().map_err(|e| e.to_string()),
+        Err(error) => {
+            let _ = tx.rollback();
+            Err(error)
+        }
+    }
 }
 
 pub fn now_iso() -> String {
@@ -511,6 +783,94 @@ mod tests {
             .unwrap();
     }
 
+    /// A database at version 5, exactly what the previous build left: every
+    /// step up to the change revision applied, with a seeded board.
+    fn write_v5_database_at(path: &Path) {
+        fs::create_dir_all(path.parent().unwrap()).unwrap();
+        let conn = Connection::open(path).unwrap();
+        conn.execute_batch(SCHEMA_V1).unwrap();
+        conn.execute_batch("CREATE TABLE schema_version (version INTEGER NOT NULL);")
+            .unwrap();
+        conn.execute("INSERT INTO schema_version (version) VALUES (1)", [])
+            .unwrap();
+        conn.execute_batch("ALTER TABLE projects ADD COLUMN icon_image TEXT NULL;")
+            .unwrap();
+        conn.execute("INSERT INTO schema_version (version) VALUES (2)", [])
+            .unwrap();
+        conn.execute_batch(SCHEMA_V2_TO_V3).unwrap();
+        conn.execute("INSERT INTO schema_version (version) VALUES (3)", [])
+            .unwrap();
+        conn.execute_batch(SCHEMA_V3_TO_V4).unwrap();
+        conn.execute("INSERT INTO schema_version (version) VALUES (4)", [])
+            .unwrap();
+        conn.execute_batch(SCHEMA_V4_TO_V5).unwrap();
+        conn.execute("INSERT INTO schema_version (version) VALUES (5)", [])
+            .unwrap();
+        seed_v2_board(&conn);
+    }
+
+    /// A database at version 6, exactly what the previous build left: every
+    /// step up to the attachments applied, with a seeded board on the old keys.
+    fn write_v6_database_at(path: &Path) {
+        write_v5_database_at(path);
+        let conn = Connection::open(path).unwrap();
+        conn.execute_batch(SCHEMA_V5_TO_V6).unwrap();
+        conn.execute("INSERT INTO schema_version (version) VALUES (6)", [])
+            .unwrap();
+    }
+
+    /// A database at version 9, exactly what the previous build left: every
+    /// step up to the agent-ask rebuild applied, with a seeded board on the
+    /// final keys and one run row per task.
+    fn write_v9_database_at(path: &Path) {
+        fs::create_dir_all(path.parent().unwrap()).unwrap();
+        let conn = Connection::open(path).unwrap();
+        conn.execute_batch(SCHEMA_V1).unwrap();
+        conn.execute_batch("CREATE TABLE schema_version (version INTEGER NOT NULL);")
+            .unwrap();
+        conn.execute("INSERT INTO schema_version (version) VALUES (1)", [])
+            .unwrap();
+        conn.execute_batch("ALTER TABLE projects ADD COLUMN icon_image TEXT NULL;")
+            .unwrap();
+        conn.execute("INSERT INTO schema_version (version) VALUES (2)", [])
+            .unwrap();
+        conn.execute_batch(SCHEMA_V2_TO_V3).unwrap();
+        conn.execute("INSERT INTO schema_version (version) VALUES (3)", [])
+            .unwrap();
+        conn.execute_batch(SCHEMA_V3_TO_V4).unwrap();
+        conn.execute("INSERT INTO schema_version (version) VALUES (4)", [])
+            .unwrap();
+        conn.execute_batch(SCHEMA_V4_TO_V5).unwrap();
+        conn.execute("INSERT INTO schema_version (version) VALUES (5)", [])
+            .unwrap();
+        conn.execute_batch(SCHEMA_V5_TO_V6).unwrap();
+        conn.execute("INSERT INTO schema_version (version) VALUES (6)", [])
+            .unwrap();
+        // The flow step renames parent keys tasks reference: enforcement off.
+        conn.pragma_update(None, "foreign_keys", "OFF").unwrap();
+        conn.execute_batch(SCHEMA_V6_TO_V7).unwrap();
+        conn.pragma_update(None, "foreign_keys", "ON").unwrap();
+        conn.execute("INSERT INTO schema_version (version) VALUES (7)", [])
+            .unwrap();
+        conn.execute_batch(SCHEMA_V7_TO_V8).unwrap();
+        conn.execute("INSERT INTO schema_version (version) VALUES (8)", [])
+            .unwrap();
+        conn.execute_batch(SCHEMA_V8_TO_V9).unwrap();
+        conn.execute("INSERT INTO schema_version (version) VALUES (9)", [])
+            .unwrap();
+        conn.execute_batch(
+            "INSERT INTO projects (id, name, color_index, created_at)
+             VALUES (1, 'P', 0, '2026-01-01T00:00:00+00:00');
+             INSERT INTO tasks (id, project_id, title, description, status, position, created_at) VALUES
+                 (10, 1, 'First', NULL, 'propose', 0, '2026-01-02T00:00:00+00:00'),
+                 (11, 1, 'Second', NULL, 'apply', 0, '2026-01-03T00:00:00+00:00');
+             INSERT INTO agent_runs (task_id, session_id, directory, created_at) VALUES
+                 ('10', 'ses_ten', 'C:\\work', 1700000000),
+                 ('11', 'ses_eleven', 'D:\\other', 1700000001);",
+        )
+        .unwrap();
+    }
+
     fn seed_v2_board(conn: &Connection) {
         conn.execute_batch(
             "INSERT INTO projects (id, name, color_index, created_at)
@@ -689,24 +1049,15 @@ mod tests {
         let seeded: i64 = conn
             .query_row("SELECT COUNT(*) FROM statuses", [], |row| row.get(0))
             .unwrap();
+        assert!(seeded >= 2, "the seed must leave room to test the cap");
 
-        // Insert until the database rejects: the cap lives only in the
-        // migration, so the test never hardcodes the limit number.
-        let mut inserted = 0;
-        let mut rejection = None;
-        for index in 0..64 {
-            match conn.execute(
-                "INSERT INTO statuses (key, position, label_key) VALUES (?1, ?2, 'column.extra')",
-                rusqlite::params![format!("extra-{index}"), 100 + index],
-            ) {
-                Ok(_) => inserted += 1,
-                Err(err) => {
-                    rejection = Some(err);
-                    break;
-                }
-            }
-        }
-        let err = rejection.expect("the capacity trigger must reject an insert past the limit");
+        // The seeded set sits at the cap: the next insert is rejected.
+        let err = conn
+            .execute(
+                "INSERT INTO statuses (key, position, label_key) VALUES ('extra-0', 100, 'column.extra')",
+                [],
+            )
+            .unwrap_err();
         assert_eq!(
             err.sqlite_extended_error_code(),
             Some(rusqlite::ffi::SQLITE_CONSTRAINT_TRIGGER),
@@ -716,17 +1067,13 @@ mod tests {
             err.to_string().contains("status limit reached"),
             "unexpected message: {err}"
         );
-        assert!(
-            inserted >= 1,
-            "the seeded rows plus the cap must allow at least one insert"
-        );
 
-        // The rejected insert left the table unchanged: the row count is the
-        // seed plus the accepted inserts, and the next insert is rejected too.
+        // The rejected insert left the table unchanged, and the next insert
+        // is rejected too.
         let count: i64 = conn
             .query_row("SELECT COUNT(*) FROM statuses", [], |row| row.get(0))
             .unwrap();
-        assert_eq!(count, seeded + inserted as i64);
+        assert_eq!(count, seeded);
         assert!(conn
             .execute(
                 "INSERT INTO statuses (key, position, label_key) VALUES ('extra-again', 200, 'column.extra')",
@@ -737,6 +1084,15 @@ mod tests {
             .query_row("SELECT COUNT(*) FROM statuses", [], |row| row.get(0))
             .unwrap();
         assert_eq!(count_after, count);
+
+        // Capacity is restored once an unreferenced row is removed.
+        conn.execute("DELETE FROM statuses WHERE key = 'archive'", [])
+            .unwrap();
+        conn.execute(
+            "INSERT INTO statuses (key, position, label_key) VALUES ('extra-0', 100, 'column.extra')",
+            [],
+        )
+        .unwrap();
     }
 
     #[test]
@@ -793,7 +1149,7 @@ mod tests {
                     1,
                     "Second".to_string(),
                     None,
-                    "todo".to_string(),
+                    "propose".to_string(),
                     0,
                     "2026-01-03T00:00:00+00:00".to_string()
                 ),
@@ -802,7 +1158,7 @@ mod tests {
                     1,
                     "Third".to_string(),
                     Some("desc three".to_string()),
-                    "in_progress".to_string(),
+                    "apply".to_string(),
                     1,
                     "2026-01-04T00:00:00+00:00".to_string()
                 ),
@@ -865,13 +1221,12 @@ mod tests {
             seeded,
             vec![
                 ("backlog".to_string(), 0, "column.backlog".to_string()),
-                ("todo".to_string(), 1, "column.todo".to_string()),
-                (
-                    "in_progress".to_string(),
-                    2,
-                    "column.inProgress".to_string()
-                ),
-                ("done".to_string(), 3, "column.done".to_string()),
+                ("explore".to_string(), 1, "column.explore".to_string()),
+                ("propose".to_string(), 2, "column.propose".to_string()),
+                ("apply".to_string(), 3, "column.apply".to_string()),
+                ("verify".to_string(), 4, "column.verify".to_string()),
+                ("archive".to_string(), 5, "column.archive".to_string()),
+                ("done".to_string(), 6, "column.done".to_string()),
             ]
         );
         assert_eq!(
@@ -1022,12 +1377,12 @@ mod tests {
         // remain unchanged.
         conn.execute(
             "INSERT INTO tasks (project_id, title, description, status, position, created_at)
-             VALUES (1, 'Real', NULL, 'todo', 0, '2026-01-03T00:00:00+00:00')",
+             VALUES (1, 'Real', NULL, 'propose', 0, '2026-01-03T00:00:00+00:00')",
             [],
         )
         .unwrap();
         let err = conn
-            .execute("DELETE FROM statuses WHERE key = 'todo'", [])
+            .execute("DELETE FROM statuses WHERE key = 'propose'", [])
             .unwrap_err();
         assert!(
             err.to_string().contains("FOREIGN KEY constraint failed"),
@@ -1036,7 +1391,7 @@ mod tests {
         let status_count: i64 = conn
             .query_row("SELECT COUNT(*) FROM statuses", [], |row| row.get(0))
             .unwrap();
-        assert_eq!(status_count, 4);
+        assert_eq!(status_count, 7);
         let task_count: i64 = conn
             .query_row("SELECT COUNT(*) FROM tasks", [], |row| row.get(0))
             .unwrap();
@@ -1072,8 +1427,8 @@ mod tests {
             tasks,
             vec![
                 (10, "backlog".to_string()),
-                (11, "todo".to_string()),
-                (12, "in_progress".to_string()),
+                (11, "propose".to_string()),
+                (12, "apply".to_string()),
                 (13, "done".to_string()),
             ]
         );
@@ -1104,7 +1459,7 @@ mod tests {
             "INSERT INTO projects (id, name, color_index, created_at)
              VALUES (1, 'P', 0, '2026-01-01T00:00:00+00:00');
              INSERT INTO tasks (id, project_id, title, description, status, position, created_at)
-             VALUES (10, 1, 'T', NULL, 'todo', 0, '2026-01-02T00:00:00+00:00');",
+             VALUES (10, 1, 'T', NULL, 'propose', 0, '2026-01-02T00:00:00+00:00');",
         )
         .unwrap();
         conn.execute(
@@ -1131,6 +1486,315 @@ mod tests {
             .query_row("SELECT COUNT(*) FROM agent_runs", [], |row| row.get(0))
             .unwrap();
         assert_eq!(left, 0);
+    }
+
+    #[test]
+    fn v6_migration_creates_the_attachment_table_and_index() {
+        let root = temp_dir("v6-upgrade");
+        let path = root.join("data").join(DB_FILE_NAME);
+        write_v5_database_at(&path);
+
+        let handle = open_existing(&path).unwrap();
+
+        assert_eq!(
+            current_version(&handle.conn).unwrap(),
+            CURRENT_SCHEMA_VERSION
+        );
+        let table_exists: i64 = handle
+            .conn
+            .query_row(
+                "SELECT COUNT(*) FROM sqlite_master WHERE type = 'table' AND name = 'task_attachments'",
+                [],
+                |row| row.get(0),
+            )
+            .unwrap();
+        assert_eq!(table_exists, 1, "the task_attachments table must exist");
+        let index_exists: i64 = handle
+            .conn
+            .query_row(
+                "SELECT COUNT(*) FROM sqlite_master WHERE type = 'index' AND name = 'idx_task_attachments_task_id'",
+                [],
+                |row| row.get(0),
+            )
+            .unwrap();
+        assert_eq!(index_exists, 1, "the task_id index must exist");
+        // The table starts empty and carries the columns the step defines.
+        let rows: i64 = handle
+            .conn
+            .query_row("SELECT COUNT(*) FROM task_attachments", [], |row| row.get(0))
+            .unwrap();
+        assert_eq!(rows, 0);
+        let columns: Vec<String> = handle
+            .conn
+            .prepare("SELECT name FROM pragma_table_info('task_attachments') ORDER BY cid")
+            .unwrap()
+            .query_map([], |row| row.get::<_, String>(0))
+            .unwrap()
+            .collect::<Result<Vec<_>, _>>()
+            .unwrap();
+        assert_eq!(
+            columns,
+            vec![
+                "id",
+                "task_id",
+                "position",
+                "mime",
+                "byte_size",
+                "width",
+                "height",
+                "data",
+                "created_at",
+            ]
+        );
+    }
+
+    #[test]
+    fn v10_migration_keeps_every_run_and_appends_a_second_one() {
+        let root = temp_dir("v10-upgrade");
+        let path = root.join("data").join(DB_FILE_NAME);
+        write_v9_database_at(&path);
+
+        let handle = open_existing(&path).unwrap();
+        let conn = &handle.conn;
+
+        assert_eq!(
+            current_version(conn).unwrap(),
+            CURRENT_SCHEMA_VERSION
+        );
+        // Every pre-migration run survived the rebuild untouched.
+        let rows: Vec<(String, String, String, i64)> = conn
+            .prepare("SELECT task_id, session_id, directory, created_at FROM agent_runs ORDER BY task_id")
+            .unwrap()
+            .query_map([], |row| Ok((row.get(0)?, row.get(1)?, row.get(2)?, row.get(3)?)))
+            .unwrap()
+            .collect::<Result<Vec<_>, _>>()
+            .unwrap();
+        assert_eq!(
+            rows,
+            vec![
+                ("10".to_string(), "ses_ten".to_string(), "C:\\work".to_string(), 1700000000),
+                ("11".to_string(), "ses_eleven".to_string(), "D:\\other".to_string(), 1700000001),
+            ]
+        );
+        // The task_id uniqueness is gone: a second run for the same task
+        // appends instead of conflicting.
+        conn.execute(
+            "INSERT INTO agent_runs (task_id, session_id, directory, created_at)
+             VALUES ('10', 'ses_ten_two', 'C:\\work', 1700000002)",
+            [],
+        )
+        .unwrap();
+        let count: i64 = conn
+            .query_row(
+                "SELECT COUNT(*) FROM agent_runs WHERE task_id = '10'",
+                [],
+                |row| row.get(0),
+            )
+            .unwrap();
+        assert_eq!(count, 2);
+    }
+
+    #[test]
+    fn v7_flow_upgrade_remaps_keys_and_keeps_every_task() {
+        let root = temp_dir("v7-upgrade");
+        let path = root.join("data").join(DB_FILE_NAME);
+        write_v6_database_at(&path);
+
+        let handle = open_existing(&path).unwrap();
+        let conn = &handle.conn;
+
+        assert_eq!(current_version(conn).unwrap(), CURRENT_SCHEMA_VERSION);
+
+        // The statuses table holds the seven flow keys in board order.
+        let statuses: Vec<(String, i64, String)> = conn
+            .prepare("SELECT key, position, label_key FROM statuses ORDER BY position, key")
+            .unwrap()
+            .query_map([], |row| Ok((row.get(0)?, row.get(1)?, row.get(2)?)))
+            .unwrap()
+            .collect::<Result<Vec<_>, _>>()
+            .unwrap();
+        assert_eq!(
+            statuses,
+            vec![
+                ("backlog".to_string(), 0, "column.backlog".to_string()),
+                ("explore".to_string(), 1, "column.explore".to_string()),
+                ("propose".to_string(), 2, "column.propose".to_string()),
+                ("apply".to_string(), 3, "column.apply".to_string()),
+                ("verify".to_string(), 4, "column.verify".to_string()),
+                ("archive".to_string(), 5, "column.archive".to_string()),
+                ("done".to_string(), 6, "column.done".to_string()),
+            ]
+        );
+
+        // Every task keeps id, position and creation time and lands on the
+        // renamed key; no task is lost.
+        let tasks: Vec<TaskRow> = conn
+            .prepare(
+                "SELECT id, project_id, title, description, status, position, created_at
+                 FROM tasks ORDER BY id",
+            )
+            .unwrap()
+            .query_map([], |row| {
+                Ok((
+                    row.get(0)?,
+                    row.get(1)?,
+                    row.get(2)?,
+                    row.get(3)?,
+                    row.get(4)?,
+                    row.get(5)?,
+                    row.get(6)?,
+                ))
+            })
+            .unwrap()
+            .collect::<Result<Vec<_>, _>>()
+            .unwrap();
+        assert_eq!(
+            tasks,
+            vec![
+                (
+                    10,
+                    1,
+                    "First".to_string(),
+                    Some("desc one".to_string()),
+                    "backlog".to_string(),
+                    0,
+                    "2026-01-02T00:00:00+00:00".to_string()
+                ),
+                (
+                    11,
+                    1,
+                    "Second".to_string(),
+                    None,
+                    "propose".to_string(),
+                    0,
+                    "2026-01-03T00:00:00+00:00".to_string()
+                ),
+                (
+                    12,
+                    1,
+                    "Third".to_string(),
+                    Some("desc three".to_string()),
+                    "apply".to_string(),
+                    1,
+                    "2026-01-04T00:00:00+00:00".to_string()
+                ),
+                (
+                    13,
+                    1,
+                    "Fourth".to_string(),
+                    Some(String::new()),
+                    "done".to_string(),
+                    0,
+                    "2026-01-05T00:00:00+00:00".to_string()
+                ),
+            ]
+        );
+
+        // The rename left no orphaned child rows.
+        let violations: Vec<(String, i64)> = conn
+            .prepare("PRAGMA foreign_key_check")
+            .unwrap()
+            .query_map([], |row| Ok((row.get(0)?, row.get(1)?)))
+            .unwrap()
+            .collect::<Result<Vec<_>, _>>()
+            .unwrap();
+        assert!(
+            violations.is_empty(),
+            "unexpected foreign-key violations: {violations:?}"
+        );
+
+        // The capacity trigger rejects an eighth row ...
+        let err = conn
+            .execute(
+                "INSERT INTO statuses (key, position, label_key) VALUES ('extra', 7, 'column.extra')",
+                [],
+            )
+            .unwrap_err();
+        assert_eq!(
+            err.sqlite_extended_error_code(),
+            Some(rusqlite::ffi::SQLITE_CONSTRAINT_TRIGGER),
+            "unexpected error: {err}"
+        );
+        assert!(
+            err.to_string().contains("status limit reached"),
+            "unexpected message: {err}"
+        );
+
+        // ... and capacity is restored once an unreferenced row is removed.
+        conn.execute("DELETE FROM statuses WHERE key = 'archive'", [])
+            .unwrap();
+        conn.execute(
+            "INSERT INTO statuses (key, position, label_key) VALUES ('extra', 7, 'column.extra')",
+            [],
+        )
+        .unwrap();
+    }
+
+    #[test]
+    fn a_failing_v7_step_leaves_the_database_at_version_six() {
+        let root = temp_dir("v7-failed-step");
+        let path = root.join("data").join(DB_FILE_NAME);
+        write_v6_database_at(&path);
+        {
+            let conn = Connection::open(&path).unwrap();
+            // A conflicting trigger makes the flow step fail part-way through,
+            // after the renames already ran.
+            conn.execute_batch(
+                "CREATE TRIGGER blocker BEFORE INSERT ON statuses
+                 BEGIN
+                     SELECT RAISE(ABORT, 'blocked');
+                 END;",
+            )
+            .unwrap();
+        }
+
+        let error = open_existing(&path).unwrap_err();
+        assert!(error.contains("blocked"), "unexpected error: {error}");
+
+        let conn = Connection::open(&path).unwrap();
+        assert_eq!(current_version(&conn).unwrap(), 6);
+        // The transaction rolled the whole step back: the old keys are intact.
+        let keys: Vec<String> = conn
+            .prepare("SELECT key FROM statuses ORDER BY position, key")
+            .unwrap()
+            .query_map([], |row| row.get::<_, String>(0))
+            .unwrap()
+            .collect::<Result<Vec<_>, _>>()
+            .unwrap();
+        assert_eq!(
+            keys,
+            vec![
+                "backlog".to_string(),
+                "todo".to_string(),
+                "in_progress".to_string(),
+                "done".to_string()
+            ]
+        );
+        let tasks: Vec<(i64, String)> = conn
+            .prepare("SELECT id, status FROM tasks ORDER BY id")
+            .unwrap()
+            .query_map([], |row| Ok((row.get(0)?, row.get(1)?)))
+            .unwrap()
+            .collect::<Result<Vec<_>, _>>()
+            .unwrap();
+        assert_eq!(
+            tasks,
+            vec![
+                (10, "backlog".to_string()),
+                (11, "todo".to_string()),
+                (12, "in_progress".to_string()),
+                (13, "done".to_string()),
+            ]
+        );
+        // The conflicting placeholder survived untouched.
+        let blocker: i64 = conn
+            .query_row(
+                "SELECT COUNT(*) FROM sqlite_master WHERE type = 'trigger' AND name = 'blocker'",
+                [],
+                |row| row.get(0),
+            )
+            .unwrap();
+        assert_eq!(blocker, 1);
     }
 
     #[test]

@@ -34,9 +34,9 @@ mod tests {
         crate::db::migrate(&conn).unwrap();
         // Fresh database: nothing stored, the theme key is absent.
         assert_eq!(get_setting(&conn, "theme").unwrap(), None);
-        assert_eq!(get_setting(&conn, "week_collapsed").unwrap(), None);
+        assert_eq!(get_setting(&conn, "test_key").unwrap(), None);
 
-        set_setting(&conn, "week_collapsed", "1").unwrap();
+        set_setting(&conn, "test_key", "1").unwrap();
         set_setting(&conn, "last_active_project", "7").unwrap();
         set_setting(&conn, "theme", "dark").unwrap();
         set_setting(&conn, "theme", "light").unwrap();
@@ -44,7 +44,7 @@ mod tests {
 
         let conn = Connection::open(&db_path).unwrap();
         assert_eq!(
-            get_setting(&conn, "week_collapsed").unwrap().as_deref(),
+            get_setting(&conn, "test_key").unwrap().as_deref(),
             Some("1")
         );
         assert_eq!(

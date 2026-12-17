@@ -1,33 +1,34 @@
 import { useCallback, useEffect, useMemo, useRef, useState } from "react";
 import {
   api,
-  DEFAULT_AGENT_DISPATCH_PROMPT,
-  DEFAULT_AGENT_PROMPT,
+  onAgentAttention,
   onAgentEvent,
   onMcpChanged,
   onServerState,
   SETTINGS_KEYS,
 } from "./api";
+import { playAttentionChime } from "./chime";
 import { AgentApprovalDialog } from "./components/AgentApprovalDialog";
 import { Board } from "./components/Board";
 import { NameDialog } from "./components/Dialogs";
 import { ProjectSettingsDialog } from "./components/ProjectSettingsDialog";
 import { Rail } from "./components/Rail";
 import { SettingsScreen } from "./components/SettingsScreen";
-import { TaskDetail, type DetailState } from "./components/TaskDetail";
-import { WeekStrip } from "./components/WeekStrip";
+import { TaskCreate } from "./components/TaskCreate";
+import { TaskView } from "./components/TaskView";
 import { setLanguage, useI18n, useT, type Language } from "./i18n";
 import type {
+  AgentAttentionEventPayload,
   AgentConnectionDto,
   AgentEventPayload,
   AgentIntegrationDto,
   AgentStatusDto,
   BoardDto,
   DatabaseInfoDto,
+  DetailState,
   ProjectDto,
   ServerStatusDto,
   TaskDto,
-  WeekViewDto,
 } from "./types";
 
 type Theme = "light" | "dark";
@@ -37,19 +38,15 @@ function allTasks(board: BoardDto): TaskDto[] {
   return board.columns.flatMap((column) => column.tasks);
 }
 
-// Sanitize-on-load for the agent prompt template: a missing or empty stored
-// value falls back to the built-in English default, the same pattern the clamp
-// settings use (documented defaults win over a broken or absent row).
-function storedAgentPrompt(stored: string | null): string {
-  return stored === null || stored === "" ? DEFAULT_AGENT_PROMPT : stored;
-}
-
-// The dispatch template sanitizes the same way: an empty stored value renders
-// the built-in dispatch default instead of an empty prompt.
-function storedAgentDispatchPrompt(stored: string | null): string {
-  return stored === null || stored === ""
-    ? DEFAULT_AGENT_DISPATCH_PROMPT
-    : stored;
+// The backend sends per-project counts keyed by project id as a JSON object;
+// the UI keeps them keyed by number.
+function attentionCountsFrom(counts: Record<string, number>): Record<number, number> {
+  const next: Record<number, number> = {};
+  for (const [key, value] of Object.entries(counts)) {
+    const projectId = Number(key);
+    if (Number.isInteger(projectId) && value > 0) next[projectId] = value;
+  }
+  return next;
 }
 
 // Local mirror of the backend's move-with-renumbering, so an optimistically
@@ -88,25 +85,15 @@ function applyBoardMove(
 }
 
 export default function App() {
-  const { language } = useI18n();
+  const { t, language } = useI18n();
   const [ready, setReady] = useState(false);
   const [projects, setProjects] = useState<ProjectDto[]>([]);
   const [activeProjectId, setActiveProjectId] = useState<number | null>(null);
   const [board, setBoard] = useState<BoardDto | null>(null);
-  const [weekView, setWeekView] = useState<WeekViewDto | null>(null);
-  // Session-only: the strip always starts collapsed and the state is never
-  // persisted, so a restart shows it collapsed again.
-  const [weekCollapsed, setWeekCollapsed] = useState(true);
   const [theme, setTheme] = useState<Theme>("light");
   const themeExplicit = useRef(false);
   const [detail, setDetail] = useState<DetailState | null>(null);
   const [scrollToTaskId, setScrollToTaskId] = useState<number | null>(null);
-  const [clampEnabled, setClampEnabled] = useState(true);
-  const [clampLines, setClampLines] = useState(4);
-  const [agentPrompt, setAgentPrompt] = useState(DEFAULT_AGENT_PROMPT);
-  const [agentDispatchPrompt, setAgentDispatchPrompt] = useState(
-    DEFAULT_AGENT_DISPATCH_PROMPT,
-  );
   const [nameDialogOpen, setNameDialogOpen] = useState(false);
   const [settingsProjectId, setSettingsProjectId] = useState<number | null>(null);
   const [view, setView] = useState<View>("board");
@@ -117,8 +104,8 @@ export default function App() {
   // event; the initial snapshot is read once on mount.
   const [serverStatus, setServerStatus] = useState<ServerStatusDto | null>(null);
   // The startup load failed because the server was away: the reconnect
-  // re-runs the full load, because the stored language, theme and prompts
-  // never reached the UI the first time.
+  // re-runs the full load, because the stored language and theme never
+  // reached the UI the first time.
   const startupLoadFailed = useRef(false);
   // The resolved agent state of every mapped task, keyed by task id: the
   // board-load fetch is the baseline, the `agent-event` stream keeps it live.
@@ -143,34 +130,20 @@ export default function App() {
   const [connection, setConnection] = useState<AgentConnectionDto | null>(null);
   const [testing, setTesting] = useState(false);
   const testInFlight = useRef(false);
+  // Runtime-only unseen attention counts per project. The taskbar total is
+  // their sum; the backend owns the clearing rules.
+  const [attentionCounts, setAttentionCounts] = useState<Record<number, number>>({});
+  const attentionTotal = useMemo(
+    () => Object.values(attentionCounts).reduce((sum, count) => sum + count, 0),
+    [attentionCounts],
+  );
+  // Guards the mount-time snapshot read against an event that arrived first.
+  const attentionEventSeq = useRef(0);
 
   const selectProject = useCallback((id: number) => {
     setActiveProjectId(id);
     setView("board");
     void api.setSetting(SETTINGS_KEYS.lastActiveProject, String(id));
-  }, []);
-
-  // The clamp preference is one persisted pair; the board repaints in the same
-  // frame because the live value lives in App state, not in a reload.
-  const changeClamp = useCallback((enabled: boolean, lines: number) => {
-    setClampEnabled(enabled);
-    setClampLines(lines);
-    void api.setSetting(SETTINGS_KEYS.clampEnabled, enabled ? "1" : "0");
-    void api.setSetting(SETTINGS_KEYS.clampLines, String(lines));
-  }, []);
-
-  // The agent prompt template persists immediately on change, like every other
-  // setting — there is no save action.
-  const changeAgentPrompt = useCallback((value: string) => {
-    setAgentPrompt(value);
-    void api.setSetting(SETTINGS_KEYS.agentPrompt, value);
-  }, []);
-
-  // The dispatch template persists the same way; the card agent menu's
-  // Execute item renders from it.
-  const changeAgentDispatchPrompt = useCallback((value: string) => {
-    setAgentDispatchPrompt(value);
-    void api.setSetting(SETTINGS_KEYS.agentDispatchPrompt, value);
   }, []);
 
   // The one-shot connection test: a second activation while a test runs is
@@ -201,6 +174,9 @@ export default function App() {
   // provider keep running untracked — and clears the connection claim.
   const changeIntegrationEnabled = useCallback(
     (enabled: boolean) => {
+      // Off clears local attention immediately; the backend resets its
+      // tracker and emits a silent snapshot alongside the pipeline stop.
+      if (!enabled) setAttentionCounts({});
       void api
         .agentSetIntegrationEnabled(enabled)
         .then((next) => {
@@ -235,8 +211,8 @@ export default function App() {
       });
   }, []);
 
-  // Startup load: the stored language, projects, persisted UI state and the
-  // week view. Rendering waits behind `ready` so Russian never flashes English.
+  // Startup load: the stored language, projects and persisted UI state.
+  // Rendering waits behind `ready` so Russian never flashes English.
   // A server outage fails the load as a whole — the shell still renders, the
   // server-unavailable state reports the outage, and the reconnect re-runs
   // the full load (the stored settings never reached the UI).
@@ -246,46 +222,21 @@ export default function App() {
         const [
           list,
           lastActive,
-          week,
           storedLanguage,
           info,
-          clampStored,
-          clampLinesStored,
-          agentPromptStored,
-          agentDispatchPromptStored,
           integrationStored,
         ] = await Promise.all([
           api.listProjects(),
           api.getSetting(SETTINGS_KEYS.lastActiveProject),
-          api.getWeekView(),
           api.getSetting(SETTINGS_KEYS.language),
           api.getDatabaseInfo(),
-          api.getSetting(SETTINGS_KEYS.clampEnabled),
-          api.getSetting(SETTINGS_KEYS.clampLines),
-          api.getSetting(SETTINGS_KEYS.agentPrompt),
-          api.getSetting(SETTINGS_KEYS.agentDispatchPrompt),
           api.agentIntegrationStatus(),
         ]);
         if (storedLanguage === "en" || storedLanguage === "ru") {
           setLanguage(storedLanguage);
         }
         setProjects(list);
-        setWeekView(week);
         setDbInfo(info);
-        // Sanitize-on-load: a missing or corrupted row falls back to the
-        // documented defaults (enabled, 4 lines) instead of breaking the board.
-        setClampEnabled(clampStored !== "0");
-        const storedLines = Number(clampLinesStored);
-        setClampLines(
-          Number.isInteger(storedLines) &&
-            storedLines >= 2 &&
-            storedLines <= 16 &&
-            storedLines % 2 === 0
-            ? storedLines
-            : 4,
-        );
-        setAgentPrompt(storedAgentPrompt(agentPromptStored));
-        setAgentDispatchPrompt(storedAgentDispatchPrompt(agentDispatchPromptStored));
         setIntegration(integrationStored);
         // Starting with the integration on runs the connection test once, so
         // the indicator reflects reality without an extra activation.
@@ -432,6 +383,9 @@ export default function App() {
               sessionId,
               outcome,
               permissions: existing?.permissions ?? [],
+              // The pending ask is database state: the frame keeps the last
+              // resolved value, the next resync refreshes it.
+              pendingQuestion: existing?.pendingQuestion ?? false,
               error: null,
             },
           };
@@ -450,6 +404,59 @@ export default function App() {
 
   useEffect(() => onAgentEvent(handleAgentEvent), [handleAgentEvent]);
 
+  // The runtime attention stream: every event replaces the per-project map;
+  // a qualifying transition plays the built-in chime even when no count
+  // changed (the focused active board is seen immediately). While the
+  // integration is off events are ignored and local counts stay cleared.
+  const handleAgentAttention = useCallback(
+    (payload: AgentAttentionEventPayload) => {
+      attentionEventSeq.current += 1;
+      if (!integration.enabled) return;
+      setAttentionCounts(attentionCountsFrom(payload.counts));
+      if (payload.chime) playAttentionChime();
+    },
+    [integration.enabled],
+  );
+
+  useEffect(() => onAgentAttention(handleAgentAttention), [handleAgentAttention]);
+
+  // Subscribe first, then read the initial runtime snapshot; an event that
+  // arrived before the read resolves makes the stale snapshot a no-op.
+  useEffect(() => {
+    const seq = attentionEventSeq.current;
+    void api
+      .agentAttentionState()
+      .then((snapshot) => {
+        if (attentionEventSeq.current !== seq) return;
+        setAttentionCounts(attentionCountsFrom(snapshot.counts));
+      })
+      .catch((error: unknown) => {
+        console.error("agent attention state unavailable", error);
+      });
+  }, []);
+
+  // Every active-project or view change reports to the backend, which owns
+  // the focus-aware clearing decision.
+  useEffect(() => {
+    void api
+      .agentAttentionSetView(activeProjectId, view === "board")
+      .catch((error: unknown) => {
+        console.error("agent attention view update failed", error);
+      });
+  }, [activeProjectId, view]);
+
+  // The taskbar overlay gets the summed total and its localized accessible
+  // description whenever the total or the UI language changes.
+  useEffect(() => {
+    const description =
+      attentionTotal > 0 ? t("taskbar.attentionBadge", String(attentionTotal)) : "";
+    void api
+      .agentAttentionSetTaskbarBadge(attentionTotal, description)
+      .catch((error: unknown) => {
+        console.error("taskbar badge update failed", error);
+      });
+  }, [attentionTotal, language, t]);
+
   // The card's dispatch button: render the dispatch template (Board owns the
   // template and the project name) and send it; a second activation while
   // the request is in flight is ignored.
@@ -465,6 +472,9 @@ export default function App() {
         delete next[taskId];
         return next;
       });
+      // A successful dispatch closes any abandoned question: refresh the
+      // card's status right away instead of waiting for the next event.
+      refreshAgentStatuses();
     } catch (error) {
       console.error("agent dispatch rejected", error);
       setAgentErrors((prev) => ({
@@ -474,11 +484,13 @@ export default function App() {
     } finally {
       dispatchInFlight.current.delete(taskId);
     }
-  }, []);
+  }, [refreshAgentStatuses]);
 
   const interruptTask = useCallback(async (taskId: number) => {
     try {
       await api.agentInterrupt(taskId);
+      // A successful interrupt resolves pending questions: refresh now.
+      refreshAgentStatuses();
     } catch (error) {
       console.error("agent interrupt rejected", error);
       setAgentErrors((prev) => ({
@@ -486,7 +498,7 @@ export default function App() {
         [taskId]: error instanceof Error ? error.message : String(error),
       }));
     }
-  }, []);
+  }, [refreshAgentStatuses]);
 
   // The approval overlay's decision. Applied and stale both resolve as
   // success — the resync closes the overlay and updates the card; a failed
@@ -520,10 +532,6 @@ export default function App() {
     setDismissedApprovals((prev) => new Set(prev).add(requestId));
   }, [approvalStatus]);
 
-  const refreshWeek = useCallback(() => {
-    void api.getWeekView().then(setWeekView);
-  }, []);
-
   const refreshBoard = useCallback(() => {
     if (activeProjectId === null) return;
     void api.getBoard(activeProjectId).then(setBoard);
@@ -531,6 +539,8 @@ export default function App() {
 
   // An agent mutated data: the event only invalidates, everything is re-read
   // from the backend. A deleted active project falls back like deleteProject.
+  // The agent statuses re-resolve with them: an `agent_ask` mutation lands
+  // here, and the card's waiting-for-answer state rides the same resync.
   const handleMcpChanged = useCallback(() => {
     void (async () => {
       const list = await api.listProjects();
@@ -544,9 +554,9 @@ export default function App() {
         );
       }
       setDataEpoch((epoch) => epoch + 1);
-      refreshWeek();
+      refreshAgentStatuses();
     })();
-  }, [activeProjectId, refreshWeek]);
+  }, [activeProjectId, refreshAgentStatuses]);
 
   useEffect(() => onMcpChanged(handleMcpChanged), [handleMcpChanged]);
 
@@ -557,10 +567,6 @@ export default function App() {
     await api.setSetting(SETTINGS_KEYS.theme, next);
   }
 
-  function toggleCollapse() {
-    setWeekCollapsed((prev) => !prev);
-  }
-
   function changeLanguage(next: Language) {
     setLanguage(next);
     void api.setSetting(SETTINGS_KEYS.language, next);
@@ -568,36 +574,25 @@ export default function App() {
 
   // Single reload path after a database switch: every piece of persisted state
   // comes from the newly active database, and `dataEpoch` refetches the board
-  // even when project ids overlap between the two databases. The week strip's
-  // collapse state is session-only and deliberately stays untouched here: a
-  // switch is not an app start.
+  // even when project ids overlap between the two databases.
   const reloadAll = useCallback(async () => {
     const [
       info,
       list,
       lastActive,
-      week,
       storedLanguage,
       storedTheme,
-      agentPromptStored,
-      agentDispatchPromptStored,
       integrationStored,
     ] = await Promise.all([
       api.getDatabaseInfo(),
       api.listProjects(),
       api.getSetting(SETTINGS_KEYS.lastActiveProject),
-      api.getWeekView(),
       api.getSetting(SETTINGS_KEYS.language),
       api.getSetting(SETTINGS_KEYS.theme),
-      api.getSetting(SETTINGS_KEYS.agentPrompt),
-      api.getSetting(SETTINGS_KEYS.agentDispatchPrompt),
       api.agentIntegrationStatus(),
     ]);
     setDbInfo(info);
     setProjects(list);
-    setWeekView(week);
-    setAgentPrompt(storedAgentPrompt(agentPromptStored));
-    setAgentDispatchPrompt(storedAgentDispatchPrompt(agentDispatchPromptStored));
     // The integration choice belongs to the database just loaded: the new
     // one's stored preference replaces the old, and the indicator follows —
     // on runs the test once like startup does, off clears the stale claim.
@@ -617,6 +612,14 @@ export default function App() {
       themeExplicit.current = false;
       setTheme(matchMedia("(prefers-color-scheme: dark)").matches ? "dark" : "light");
     }
+    // Runtime attention state belongs to the database just left: reset the
+    // backend tracker and local counts before the new active project lands.
+    try {
+      await api.agentAttentionReset();
+    } catch (error) {
+      console.error("agent attention reset failed", error);
+    }
+    setAttentionCounts({});
     const stored = list.find((p) => p.id === Number(lastActive));
     const initial = stored ?? list[0] ?? null;
     setActiveProjectId(initial ? initial.id : null);
@@ -632,8 +635,8 @@ export default function App() {
   // The server connection is a live surface: the backend pushes every
   // change (`server:state` event) and the initial snapshot is read once.
   // A reconnect after a failed startup re-runs the full load — the stored
-  // language, theme and prompts never reached the UI the first time. An
-  // ordinary reconnect while the data is up is already covered by the
+  // language and theme never reached the UI the first time. An ordinary
+  // reconnect while the data is up is already covered by the
   // `mcp:changed` invalidation the revision poll emits.
   useEffect(() => {
     void api.serverStatus().then(setServerStatus);
@@ -686,36 +689,45 @@ export default function App() {
       setActiveProjectId(next ? next.id : null);
       void api.setSetting(SETTINGS_KEYS.lastActiveProject, next ? String(next.id) : "");
     }
-    refreshWeek();
   }
 
-  // A created card is scrolled fully into view once the board commit renders
-  // it; `block: "nearest"` is a no-op when the card is already visible.
+  // A created card scrolls only its own column's container, by hand: the
+  // board viewport never moves on its own (spec), and `scrollIntoView` would
+  // resolve the inline axis too, dragging an off-screen column's viewport
+  // along. A card already fully visible causes no scroll movement.
   useEffect(() => {
     if (scrollToTaskId === null) return;
     const el = document.getElementById(`task-card-${scrollToTaskId}`);
-    if (!el) return;
-    el.scrollIntoView({ block: "nearest" });
+    const scroller = el?.closest<HTMLElement>("[data-column-scroll]");
+    if (!el || !scroller) return;
+    const card = el.getBoundingClientRect();
+    const box = scroller.getBoundingClientRect();
+    if (card.bottom > box.bottom) scroller.scrollTop += card.bottom - box.bottom;
+    else if (card.top < box.top) scroller.scrollTop -= box.top - card.top;
     setScrollToTaskId(null);
   }, [scrollToTaskId, board]);
 
+  // Resolves with null on success; otherwise the rejection's message, which
+  // the detail view renders below its image strip. A creation refused for a
+  // rejected image keeps the view open with its fields and pending images.
   async function createTask(
     title: string,
     description: string,
     status: string,
-  ): Promise<boolean> {
-    if (activeProjectId === null) return false;
+    images: string[],
+  ): Promise<string | null> {
+    if (activeProjectId === null) return "task creation rejected";
     try {
-      // New work enters through the column the "+" or the context menu named.
-      const created = await api.addTask(activeProjectId, status, title, description);
+      // New work enters through the column the "+" or the context menu named;
+      // the create mode's image batch commits together with the task.
+      const created = await api.addTask(activeProjectId, status, title, description, images);
       refreshBoard();
-      refreshWeek();
       // The effect above waits for the board commit that renders the new card.
       setScrollToTaskId(created.id);
-      return true;
+      return null;
     } catch (error) {
       console.error("task creation rejected", error);
-      return false;
+      return error instanceof Error ? error.message : String(error);
     }
   }
 
@@ -732,47 +744,63 @@ export default function App() {
       console.error("task move rejected", error);
     }
     refreshBoard();
-    refreshWeek();
+  }
+
+  async function moveProject(projectId: number, targetIndex: number) {
+    // Optimistic reorder of the rail: the drop frame shows the new chip order,
+    // so the local list is updated synchronously first and the API call lands
+    // in the background. The refetch below replaces the optimistic state with
+    // server truth; a rejected command is therefore rolled back by the same
+    // path as moveTask.
+    setProjects((prev) => {
+      const current = prev.findIndex((p) => p.id === projectId);
+      if (current === -1) return prev;
+      const next = [...prev];
+      const [moved] = next.splice(current, 1);
+      next.splice(Math.max(0, Math.min(targetIndex, next.length)), 0, moved);
+      return next;
+    });
+    try {
+      await api.moveProject(projectId, targetIndex);
+    } catch (error) {
+      console.error("project move rejected", error);
+    }
+    void api.listProjects().then(setProjects);
   }
 
   function openTaskFromBoard(taskId: number) {
     if (!board) return;
     const task = allTasks(board).find((x) => x.id === taskId);
-    if (task) setDetail({ mode: "edit", task });
+    if (task) setDetail({ mode: "view", task });
   }
 
-  async function openTaskFromStrip(taskId: number, projectId: number) {
-    const boardOfTask = await api.getBoard(projectId);
-    const task = allTasks(boardOfTask).find((x) => x.id === taskId);
-    if (task) setDetail({ mode: "edit", task });
+  // A successful creation closes the card; a rejected one stays open and its
+  // message travels to the view to render below the image strip. The view
+  // card's blocks commit through the api themselves.
+  async function saveDetail(
+    title: string,
+    description: string,
+    images: string[],
+  ): Promise<string | null> {
+    if (!detail || detail.mode !== "create") return null;
+    // A successful creation closes the overlay; a refused one keeps the view
+    // open with its fields and pending images.
+    const failure = await createTask(title, description, detail.targetStatus, images);
+    if (failure === null) setDetail(null);
+    return failure;
   }
 
-  // A successful save closes the card; a rejected one leaves it open.
-  async function saveDetail(title: string, description: string): Promise<boolean> {
-    if (!detail) return false;
-    if (detail.mode === "create") {
-      const ok = await createTask(title, description, detail.targetStatus);
-      if (ok) setDetail(null);
-      return ok;
-    }
-    try {
-      await api.updateTask(detail.task.id, title, description);
-      refreshBoard();
-      refreshWeek();
-      setDetail(null);
-      return true;
-    } catch (error) {
-      console.error("task save rejected", error);
-      return false;
-    }
-  }
+  // The view card's committed blocks refresh the board, so the card shows the
+  // new value immediately.
+  const onDataChanged = useCallback(() => {
+    refreshBoard();
+  }, [refreshBoard]);
 
   function deleteDetailTask() {
-    if (detail?.mode !== "edit") return;
+    if (detail?.mode !== "view") return;
     void api.deleteTask(detail.task.id);
     setDetail(null);
     refreshBoard();
-    refreshWeek();
   }
 
   // The dialog is looked up from the live list so it closes if the project is
@@ -802,6 +830,7 @@ export default function App() {
       <Rail
         projects={projects}
         activeProjectId={activeProjectId}
+        attentionCounts={attentionCounts}
         theme={theme}
         settingsActive={view === "settings"}
         onSelectProject={selectProject}
@@ -809,6 +838,7 @@ export default function App() {
         onOpenProjectSettings={setSettingsProjectId}
         onOpenSettings={() => setView("settings")}
         onToggleTheme={toggleTheme}
+        onMoveProject={moveProject}
       />
 
       <main className="flex min-w-0 flex-1 flex-col">
@@ -821,13 +851,6 @@ export default function App() {
             onLanguageChange={changeLanguage}
             databasePath={dbInfo?.path ?? ""}
             serverStatus={serverStatus}
-            clampEnabled={clampEnabled}
-            clampLines={clampLines}
-            onClampChange={changeClamp}
-            agentPrompt={agentPrompt}
-            onAgentPromptChange={changeAgentPrompt}
-            agentDispatchPrompt={agentDispatchPrompt}
-            onAgentDispatchPromptChange={changeAgentDispatchPrompt}
             integration={integration}
             connection={connection}
             testing={testing}
@@ -837,21 +860,10 @@ export default function App() {
           />
         ) : (
           <>
-            {weekView && (
-              <WeekStrip
-                view={weekView}
-                projects={projects}
-                collapsed={weekCollapsed}
-                onToggleCollapse={toggleCollapse}
-                onOpenTask={openTaskFromStrip}
-              />
-            )}
             {board ? (
               <Board
                 board={board}
                 projectName={activeProjectName}
-                agentPrompt={agentPrompt}
-                agentDispatchPrompt={agentDispatchPrompt}
                 agentIntegrationEnabled={integration.enabled}
                 agentStatuses={agentStatuses}
                 agentErrors={agentErrors}
@@ -863,12 +875,9 @@ export default function App() {
                   // design); the detail dialog keeps its confirmed path.
                   void api.deleteTask(taskId);
                   refreshBoard();
-                  refreshWeek();
                 }}
                 onAgentDispatch={dispatchTask}
                 onAgentInterrupt={interruptTask}
-                clampEnabled={clampEnabled}
-                clampLines={clampLines}
               />
             ) : (
               <EmptyState />
@@ -894,15 +903,23 @@ export default function App() {
           }}
         />
       )}
-      {detail && (
-        <TaskDetail
-          key={detail.mode === "edit" ? detail.task.id : "create"}
-          detail={detail}
+      {detail && (detail.mode === "create" ? (
+        <TaskCreate
+          key="create"
           onClose={() => setDetail(null)}
           onSave={saveDetail}
-          onDelete={deleteDetailTask}
         />
-      )}
+      ) : (
+        <TaskView
+          key={detail.task.id}
+          task={detail.task}
+          onClose={() => setDetail(null)}
+          onDelete={deleteDetailTask}
+          onDataChanged={onDataChanged}
+          agentStatus={agentStatuses[detail.task.id]}
+          onStatusRefresh={refreshAgentStatuses}
+        />
+      ))}
       {/* Off omits the approval control: no session is tracked, so no request
           can be presented. */}
       {integration.enabled && approvalStatus && (

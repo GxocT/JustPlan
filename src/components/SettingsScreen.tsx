@@ -38,13 +38,6 @@ interface SettingsScreenProps {
   // deployment mode, the unavailable state and the update-required state
   // from it.
   serverStatus: ServerStatusDto | null;
-  clampEnabled: boolean;
-  clampLines: number;
-  onClampChange(enabled: boolean, lines: number): void;
-  agentPrompt: string;
-  onAgentPromptChange(value: string): void;
-  agentDispatchPrompt: string;
-  onAgentDispatchPromptChange(value: string): void;
   // The Agent Integration group: the stored preference pair, the most recent
   // connection test result and its busy state, owned by App so the board
   // gating reads the same source.
@@ -63,13 +56,6 @@ export function SettingsScreen({
   onLanguageChange,
   databasePath,
   serverStatus,
-  clampEnabled,
-  clampLines,
-  onClampChange,
-  agentPrompt,
-  onAgentPromptChange,
-  agentDispatchPrompt,
-  onAgentDispatchPromptChange,
   integration,
   connection,
   testing,
@@ -256,43 +242,6 @@ export function SettingsScreen({
                     </option>
                   ))}
                 </select>
-              </div>
-
-              <div className="min-w-0">
-                {/* A native switch keeps keyboard and screen-reader
-                    semantics, the pattern the Agent Integration switch
-                    uses. */}
-                <label className="flex w-fit cursor-pointer items-center gap-3 text-sm">
-                  <input
-                    type="checkbox"
-                    {...{ switch: "" }}
-                    checked={clampEnabled}
-                    onChange={(e) => onClampChange(e.target.checked, clampLines)}
-                    className="size-4 accent-accent"
-                  />
-                  {t("settings.general.clampEnabled")}
-                </label>
-                <div className="mt-3 flex items-center gap-3">
-                  <label htmlFor="settings-clamp-lines" className="text-xs text-muted">
-                    {t("settings.general.clampLines")}
-                  </label>
-                  {/* Native range: even steps only, native keyboard and pointer. */}
-                  <input
-                    id="settings-clamp-lines"
-                    type="range"
-                    min={2}
-                    max={16}
-                    step={2}
-                    value={clampLines}
-                    aria-valuetext={t("settings.general.clampUnit", String(clampLines))}
-                    onChange={(e) => onClampChange(clampEnabled, Number(e.target.value))}
-                    className="clamp-slider w-56"
-                  />
-                  {/* The readout carries the value in ordinary DOM content. */}
-                  <span className="text-sm text-ink tabular-nums">
-                    {t("settings.general.clampUnit", String(clampLines))}
-                  </span>
-                </div>
               </div>
 
               {serverStatus && (
@@ -492,49 +441,6 @@ export function SettingsScreen({
                   </div>
                 </div>
               </fieldset>
-              <div className="min-w-0">
-                <label
-                  htmlFor="agent-prompt-template"
-                  className="mb-2 block text-xs font-medium text-muted"
-                >
-                  {t("settings.mcp.promptLabel")}
-                </label>
-                {/* The template is user data: every change persists immediately
-                    (no save action) and the rendered command is never localized. */}
-                <textarea
-                  id="agent-prompt-template"
-                  value={agentPrompt}
-                  aria-describedby="agent-prompt-hint"
-                  onChange={(e) => onAgentPromptChange(e.target.value)}
-                  className="w-full resize-y rounded-lg border border-line bg-input px-3 py-2 text-sm text-ink"
-                />
-                <p id="agent-prompt-hint" className="mt-1 text-xs text-muted">
-                  {t("settings.mcp.promptHint")}
-                </p>
-              </div>
-              <div className="min-w-0">
-                <label
-                  htmlFor="agent-dispatch-prompt"
-                  className="mb-2 block text-xs font-medium text-muted"
-                >
-                  {t("settings.mcp.dispatchPromptLabel")}
-                </label>
-                {/* The dispatch template persists immediately like the copy
-                    template; the card's dispatch button renders from it.
-                    rows={4}: the default height shows exactly four whole
-                    lines — the Chromium default clipped mid-glyph. */}
-                <textarea
-                  id="agent-dispatch-prompt"
-                  rows={4}
-                  value={agentDispatchPrompt}
-                  aria-describedby="agent-dispatch-prompt-hint"
-                  onChange={(e) => onAgentDispatchPromptChange(e.target.value)}
-                  className="w-full resize-y rounded-lg border border-line bg-input px-3 py-2 text-sm text-ink"
-                />
-                <p id="agent-dispatch-prompt-hint" className="mt-1 text-xs text-muted">
-                  {t("settings.mcp.dispatchPromptHint")}
-                </p>
-              </div>
             </div>
           </>
         )}

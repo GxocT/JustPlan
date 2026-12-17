@@ -60,19 +60,24 @@ pub struct BoardDto {
     pub columns: Vec<BoardColumnDto>,
 }
 
+/// One stored task attachment as its metadata travels: the identity, the
+/// sniffed content type, the stored size and the order, plus the dimensions
+/// a later change fills in. Image content never rides along — a listing
+/// carries metadata only, and the bytes travel solely through the
+/// on-demand read.
 #[derive(Serialize, Deserialize, Clone, Debug, PartialEq)]
 #[serde(rename_all = "camelCase")]
-pub struct WeekTaskDto {
+pub struct AttachmentDto {
     pub id: i64,
-    pub project_id: i64,
-    pub title: String,
-}
-
-#[derive(Serialize, Deserialize, Clone, Debug, PartialEq)]
-pub struct DayColumnDto {
-    /// ISO date (yyyy-mm-dd) of this day column.
-    pub date: String,
-    pub tasks: Vec<WeekTaskDto>,
+    pub task_id: i64,
+    /// The content type derived from the bytes at storage time.
+    pub mime: String,
+    pub byte_size: i64,
+    /// The position in the task's image order, 0-based and gap-free.
+    pub position: i64,
+    /// NULL until a change that decodes images populates them.
+    pub width: Option<i64>,
+    pub height: Option<i64>,
 }
 
 #[derive(Serialize, Deserialize, Clone, Debug, PartialEq)]
@@ -82,12 +87,6 @@ pub struct DatabaseInfoDto {
     pub directory: String,
     /// Full path of the active database file.
     pub path: String,
-}
-
-#[derive(Serialize, Deserialize, Clone, Debug, PartialEq)]
-#[serde(rename_all = "camelCase")]
-pub struct WeekViewDto {
-    pub days: Vec<DayColumnDto>,
 }
 
 /// The MCP server status as the settings screen sees it, composed on the
@@ -154,6 +153,10 @@ pub struct AgentStatusDto {
     pub outcome: Option<String>,
     /// Permission requests the session is waiting on, empty when none.
     pub permissions: Vec<AgentPermissionDto>,
+    /// The task carries a pending `ask_question` in its thread: the
+    /// waiting-for-answer state, derived from the database alongside the
+    /// session state.
+    pub pending_question: bool,
     /// Why the state could not be resolved, when the service could not answer.
     pub error: Option<String>,
 }
@@ -185,15 +188,67 @@ pub struct AgentConnectionDto {
     pub reason: Option<String>,
 }
 
-/// The task-to-agent-session mapping: one row of `agent_runs` as the client
-/// API exchanges it. The directory is what makes a changed working directory
-/// start a fresh session.
+/// A run record of a task: the task's current session is the session of its
+/// most recent `agent_runs` row, which is what the client API exchanges.
 #[derive(Serialize, Deserialize, Clone, Debug, PartialEq)]
 #[serde(rename_all = "camelCase")]
 pub struct AgentMappingDto {
     pub task_id: i64,
+    pub project_id: i64,
     pub session_id: String,
     pub directory: String,
+    /// The phase status the run was dispatched from; `None` for legacy rows
+    /// and follow-up-created sessions (no automatic continuation).
+    pub dispatch_status: Option<String>,
+}
+
+/// The narrow context automatic continuation reads for one task: the task's
+/// current fields, its project's name and whether the thread carries a pending
+/// ask question. A read: it never bumps the revision.
+#[derive(Serialize, Deserialize, Clone, Debug, PartialEq)]
+#[serde(rename_all = "camelCase")]
+pub struct AgentFollowContextDto {
+    pub task: TaskDto,
+    pub project_name: String,
+    pub pending_question: bool,
+}
+
+/// One row of the task chat thread (`task_messages`) as the client API
+/// exchanges it: the role, the optional kind, the text and the creation
+/// time. `session_id` names the session a server message came from and is
+/// `None` for local-only rows; `oc_message_id` never travels — the thread
+/// only needs it to store.
+#[derive(Serialize, Deserialize, Clone, Debug, PartialEq)]
+#[serde(rename_all = "camelCase")]
+pub struct TaskMessageDto {
+    pub id: String,
+    pub task_id: i64,
+    pub session_id: Option<String>,
+    /// `user`, `agent` or `system`.
+    pub role: String,
+    /// `prompt`, `reply`, `question`, `error` or `ask_question`; `None`
+    /// while unset.
+    pub kind: Option<String>,
+    pub text: String,
+    /// When an `ask_question` was answered, in milliseconds since the
+    /// epoch; `None` while the question is pending and for every other
+    /// kind.
+    pub answered_at: Option<i64>,
+    /// The creation time in milliseconds since the epoch.
+    pub created_at: i64,
+}
+
+/// One session-history message as the backfill carries it: the OpenCode
+/// message id — the upsert key — the role, the text (tool parts already
+/// filtered out client-side) and the service's creation time.
+#[derive(Serialize, Deserialize, Clone, Debug, PartialEq)]
+#[serde(rename_all = "camelCase")]
+pub struct TaskMessageHistoryDto {
+    pub id: String,
+    /// `user` or `agent` — the bookkeeping history types never travel.
+    pub role: String,
+    pub text: String,
+    pub created_at: i64,
 }
 
 /// The body every failed client API call returns. The HTTP status carries the
@@ -212,14 +267,14 @@ mod tests {
     fn the_board_wire_shape_is_camel_case_columns_with_nested_tasks() {
         let board = BoardDto {
             columns: vec![BoardColumnDto {
-                status: "todo".to_string(),
-                label_key: "column.todo".to_string(),
+                status: "propose".to_string(),
+                label_key: "column.propose".to_string(),
                 tasks: vec![TaskDto {
                     id: 1,
                     project_id: 2,
                     title: "Write".to_string(),
                     description: None,
-                    status: "todo".to_string(),
+                    status: "propose".to_string(),
                     position: 0,
                 }],
             }],
@@ -230,15 +285,15 @@ mod tests {
             serde_json::json!({
                 "columns": [
                     {
-                        "status": "todo",
-                        "labelKey": "column.todo",
+                        "status": "propose",
+                        "labelKey": "column.propose",
                         "tasks": [
                             {
                                 "id": 1,
                                 "projectId": 2,
                                 "title": "Write",
                                 "description": null,
-                                "status": "todo",
+                                "status": "propose",
                                 "position": 0,
                             }
                         ],
@@ -253,21 +308,53 @@ mod tests {
     #[test]
     fn status_rows_travel_as_camel_case_and_round_trip() {
         let status = StatusDto {
-            key: "in_progress".to_string(),
-            position: 2,
-            label_key: "column.inProgress".to_string(),
+            key: "apply".to_string(),
+            position: 3,
+            label_key: "column.apply".to_string(),
         };
         let value = serde_json::to_value(&status).unwrap();
         assert_eq!(
             value,
             serde_json::json!({
-                "key": "in_progress",
-                "position": 2,
-                "labelKey": "column.inProgress",
+                "key": "apply",
+                "position": 3,
+                "labelKey": "column.apply",
             })
         );
         let back: StatusDto = serde_json::from_value(value).unwrap();
         assert_eq!(back, status);
+    }
+
+    #[test]
+    fn attachment_metadata_travels_as_camel_case_without_content() {
+        let attachment = AttachmentDto {
+            id: 7,
+            task_id: 3,
+            mime: "image/png".to_string(),
+            byte_size: 2048,
+            position: 1,
+            width: None,
+            height: None,
+        };
+        let value = serde_json::to_value(&attachment).unwrap();
+        assert_eq!(
+            value,
+            serde_json::json!({
+                "id": 7,
+                "taskId": 3,
+                "mime": "image/png",
+                "byteSize": 2048,
+                "position": 1,
+                "width": null,
+                "height": null,
+            })
+        );
+        // No image content in any list shape: the DTO simply has no field
+        // for it, so neither name can ever appear.
+        assert!(value.get("data").is_none());
+        assert!(value.get("content").is_none());
+        let back: AttachmentDto = serde_json::from_value(value).unwrap();
+        assert_eq!(back, attachment);
     }
 
     #[test]
@@ -279,6 +366,120 @@ mod tests {
         assert_eq!(value, serde_json::json!({ "error": "task title must not be empty" }));
         let back: ApiErrorDto = serde_json::from_value(value).unwrap();
         assert_eq!(back, body);
+    }
+
+    #[test]
+    fn the_thread_dtos_travel_as_camel_case_and_round_trip() {
+        let message = TaskMessageDto {
+            id: "msg_1".to_string(),
+            task_id: 3,
+            session_id: Some("ses_x".to_string()),
+            role: "agent".to_string(),
+            kind: Some("reply".to_string()),
+            text: "done".to_string(),
+            answered_at: None,
+            created_at: 1797344940378,
+        };
+        let value = serde_json::to_value(&message).unwrap();
+        assert_eq!(
+            value,
+            serde_json::json!({
+                "id": "msg_1",
+                "taskId": 3,
+                "sessionId": "ses_x",
+                "role": "agent",
+                "kind": "reply",
+                "text": "done",
+                "answeredAt": null,
+                "createdAt": 1797344940378i64,
+            })
+        );
+        // The upsert key stays on the storage side: the DTO has no field
+        // for it, so it can never travel.
+        assert!(value.get("ocMessageId").is_none());
+        let back: TaskMessageDto = serde_json::from_value(value).unwrap();
+        assert_eq!(back, message);
+
+        let history = TaskMessageHistoryDto {
+            id: "msg_2".to_string(),
+            role: "user".to_string(),
+            text: "go".to_string(),
+            created_at: 1,
+        };
+        let value = serde_json::to_value(&history).unwrap();
+        assert_eq!(
+            value,
+            serde_json::json!({ "id": "msg_2", "role": "user", "text": "go", "createdAt": 1 })
+        );
+        let back: TaskMessageHistoryDto = serde_json::from_value(value).unwrap();
+        assert_eq!(back, history);
+    }
+
+    #[test]
+    fn the_agent_mapping_travels_as_camel_case_with_its_project() {
+        let mapping = AgentMappingDto {
+            task_id: 3,
+            project_id: 7,
+            session_id: "ses_1".to_string(),
+            directory: "C:\\work".to_string(),
+            dispatch_status: Some("propose".to_string()),
+        };
+        let value = serde_json::to_value(&mapping).unwrap();
+        assert_eq!(
+            value,
+            serde_json::json!({
+                "taskId": 3,
+                "projectId": 7,
+                "sessionId": "ses_1",
+                "directory": "C:\\work",
+                "dispatchStatus": "propose",
+            })
+        );
+        let back: AgentMappingDto = serde_json::from_value(value).unwrap();
+        assert_eq!(back, mapping);
+
+        let legacy = AgentMappingDto {
+            dispatch_status: None,
+            ..mapping
+        };
+        let value = serde_json::to_value(&legacy).unwrap();
+        assert_eq!(value["dispatchStatus"], serde_json::json!(null));
+        let back: AgentMappingDto = serde_json::from_value(value).unwrap();
+        assert_eq!(back, legacy);
+    }
+
+    #[test]
+    fn the_follow_context_travels_as_camel_case_and_round_trips() {
+        let context = AgentFollowContextDto {
+            task: TaskDto {
+                id: 4,
+                project_id: 2,
+                title: "Write".to_string(),
+                description: Some("Updated".to_string()),
+                status: "apply".to_string(),
+                position: 1,
+            },
+            project_name: "Garden".to_string(),
+            pending_question: true,
+        };
+        let value = serde_json::to_value(&context).unwrap();
+        assert_eq!(
+            value,
+            serde_json::json!({
+                "task": {
+                    "id": 4,
+                    "projectId": 2,
+                    "title": "Write",
+                    "description": "Updated",
+                    "status": "apply",
+                    "position": 1,
+                },
+                "projectName": "Garden",
+                "pendingQuestion": true,
+            })
+        );
+        let back: AgentFollowContextDto = serde_json::from_value(value).unwrap();
+        assert_eq!(back, context);
     }
 
     #[test]

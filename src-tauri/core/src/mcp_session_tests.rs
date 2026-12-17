@@ -158,13 +158,14 @@ fn a_full_agent_session_runs_over_http_against_a_temporary_database() {
     );
     assert!(instructions.contains("JustPlan"));
 
-    // tools/list reports the ten-tool catalog in its stable order.
+    // tools/list reports the eleven-tool catalog in its stable order.
     let (status, body) = mcp_round_trip(addr, "tools/list", None, None);
     assert!(status.starts_with("HTTP/1.1 200"), "{status}");
     let tools = body["result"]["tools"].as_array().unwrap();
-    assert_eq!(tools.len(), 10);
+    assert_eq!(tools.len(), 11);
     assert_eq!(tools[0]["name"], json!("project_list"));
     assert_eq!(tools[9]["name"], json!("task_delete"));
+    assert_eq!(tools[10]["name"], json!("agent_ask"));
     for tool in tools {
         let name = tool["name"].as_str().unwrap();
         assert!(
@@ -223,7 +224,7 @@ fn a_full_agent_session_runs_over_http_against_a_temporary_database() {
         json!(false)
     );
 
-    // task_create into To-Do
+    // task_create into Propose
     let (status, body) = mcp_round_trip(
         addr,
         "tools/call",
@@ -231,7 +232,7 @@ fn a_full_agent_session_runs_over_http_against_a_temporary_database() {
             "task_create",
             json!({
                 "project_id": project_id,
-                "status": "todo",
+                "status": "propose",
                 "title": "Session task",
                 "description": "End to end",
             }),
@@ -240,7 +241,10 @@ fn a_full_agent_session_runs_over_http_against_a_temporary_database() {
     );
     assert!(status.starts_with("HTTP/1.1 200"), "{status}");
     let task_id = body["result"]["structuredContent"]["id"].as_i64().unwrap();
-    assert_eq!(body["result"]["structuredContent"]["status"], json!("todo"));
+    assert_eq!(
+        body["result"]["structuredContent"]["status"],
+        json!("propose")
+    );
 
     // task_move into Backlog
     let (status, body) = mcp_round_trip(
@@ -259,7 +263,7 @@ fn a_full_agent_session_runs_over_http_against_a_temporary_database() {
     );
 
     // task_list shows the board: the project id and the columns in
-    // table order; the task sits in Backlog, To-Do is empty.
+    // table order; the task sits in Backlog, Propose is empty.
     let (status, body) = mcp_round_trip(
         addr,
         "tools/call",
@@ -274,7 +278,10 @@ fn a_full_agent_session_runs_over_http_against_a_temporary_database() {
         .iter()
         .map(|column| column["status"].as_str().unwrap())
         .collect();
-    assert_eq!(keys, ["backlog", "todo", "in_progress", "done"]);
+    assert_eq!(
+        keys,
+        ["backlog", "explore", "propose", "apply", "verify", "archive", "done"]
+    );
     assert_eq!(columns[0]["tasks"].as_array().unwrap().len(), 1);
     assert_eq!(columns[1]["tasks"].as_array().unwrap().len(), 0);
 

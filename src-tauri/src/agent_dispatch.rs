@@ -11,17 +11,21 @@
 
 use std::collections::HashSet;
 use std::path::{Path, PathBuf};
-use std::sync::Mutex;
+use std::sync::{Arc, Mutex};
 use std::sync::mpsc;
 
 use serde_json::{Value, json};
 use tauri::{AppHandle, Emitter, Manager};
 
 use justplan_protocol::{
-    AgentConnectionDto, AgentMappingDto, AgentPermissionDto, AgentStatusDto, BoardDto,
+    AgentConnectionDto, AgentFollowContextDto, AgentMappingDto, AgentPermissionDto, AgentStatusDto,
+    BoardDto, ProjectDto, TaskMessageDto,
 };
+use crate::agent_attention::AttentionTracker;
+use crate::phase_contracts;
 use crate::opencode::client::{self, ClientError, EventFrame};
 use crate::opencode::events::{EventHandle, StreamMessage};
+use crate::revision_poll::SyncMode;
 use crate::server_client::ServerClient;
 use crate::AppState;
 
@@ -82,10 +86,22 @@ pub(crate) const INTEGRATION_ENABLED_KEY: &str = "agent_integration_enabled";
 pub(crate) const PROVIDER_KEY: &str = "agent_provider";
 pub(crate) const DEFAULT_PROVIDER: &str = "opencode";
 
+/// The status keys that carry a dispatch phase contract: dispatch is
+/// available only from these (design D4). Every other status — the seeded
+/// `backlog` and `done`, any custom key — refuses without a session. The
+/// frontend mirrors the same five-key set; the pin test holds both sides.
+pub(crate) const CONTRACT_STATUSES: [&str; 5] =
+    ["explore", "propose", "apply", "verify", "archive"];
+
 /// The error every agent command refuses with while the integration is off
 /// (design D3); the existing per-card error surfacing shows it like any
 /// other dispatch error.
 pub(crate) const DISABLED_ERROR: &str = "agent integration is disabled";
+
+/// The single-flight refusal of a second dispatch while one is already in
+/// flight. Automatic continuation treats this race as a silent skip, matching
+/// PLAY ignoring a busy card.
+const IN_FLIGHT_ERROR: &str = "a dispatch for this task is already in progress";
 
 /// The agent providers the application implements: the typed form of the
 /// stored [`PROVIDER_KEY`] setting (design D2). The selector offers exactly
@@ -261,9 +277,9 @@ fn reason_code(error: &crate::opencode::service::HealthError) -> &'static str {
     }
 }
 
-/// Reads the mapping of one task from the server's database. The task id
-/// travels as the integer the API takes; an absent mapping is `null`, the
-/// server's own answer for a task without a session.
+/// Reads the task's current run record — its most recent run — from the
+/// server's database. The task id travels as the integer the API takes; a
+/// task without runs answers `null`.
 fn read_mapping(server: &ServerClient, task_id: i64) -> Result<Option<AgentMappingDto>, String> {
     let body = server
         .call("agent_mapping_get", json!({ "task_id": task_id }))
@@ -273,14 +289,15 @@ fn read_mapping(server: &ServerClient, task_id: i64) -> Result<Option<AgentMappi
     })
 }
 
-/// Writes or replaces the mapping of one task on the server. Written before
-/// the prompt goes out, so a failed send leaves a known idle session for the
-/// retry. The written DTO is the client's own arguments back; it is ignored.
+/// Appends a run record for one task on the server. Written before the
+/// prompt goes out, so a failed send leaves a known session on the record.
+/// The written DTO is the client's own arguments back; it is ignored.
 fn write_mapping(
     server: &ServerClient,
     task_id: i64,
     session_id: &str,
     directory: &str,
+    dispatch_status: Option<&str>,
 ) -> Result<(), String> {
     server
         .call(
@@ -289,20 +306,47 @@ fn write_mapping(
                 "task_id": task_id,
                 "session_id": session_id,
                 "directory": directory,
+                "dispatch_status": dispatch_status,
             }),
         )
         .map_err(|failure| failure.to_string())?;
     Ok(())
 }
 
-/// Every mapping, the server's answer for the status resolution, the event
-/// filter and the project-delete hook.
+/// Every task's most recent run — the server's answer for the status
+/// resolution, the event filter and the project-delete hook.
 fn list_mappings(server: &ServerClient) -> Result<Vec<AgentMappingDto>, String> {
     let body = server
         .call("agent_mapping_list", json!({}))
         .map_err(|failure| failure.to_string())?;
     serde_json::from_value(body).map_err(|error| {
         format!("agent_mapping_list returned an unexpected payload: {error}")
+    })
+}
+
+/// Reads the narrow automatic-continuation context of a task through the
+/// server: current task fields, project name and pending-ask state, with
+/// stale asks repaired by the server's read.
+fn read_follow_context(
+    server: &ServerClient,
+    task_id: i64,
+) -> Result<AgentFollowContextDto, String> {
+    let body = server
+        .call("agent_follow_context", json!({ "task_id": task_id }))
+        .map_err(|failure| failure.to_string())?;
+    serde_json::from_value(body).map_err(|error| {
+        format!("agent_follow_context returned an unexpected payload: {error}")
+    })
+}
+
+/// Resolves the task's stored status key through the server: the dispatch
+/// gate needs the stored key, never a localized label.
+fn task_status(server: &ServerClient, task_id: i64) -> Result<String, String> {
+    let body = server
+        .call("task_status_get", json!({ "task_id": task_id }))
+        .map_err(|failure| failure.to_string())?;
+    serde_json::from_value(body).map_err(|error| {
+        format!("task_status_get returned an unexpected payload: {error}")
     })
 }
 
@@ -332,18 +376,19 @@ fn dispatch_workdir(server: &ServerClient, task_id: i64) -> Result<String, Strin
     Ok(workdir)
 }
 
-/// Dispatches a task: validates the working directory, creates a session
-/// only when there is none or its mapped one was created elsewhere, persists
-/// the mapping with its directory on the server, then sends the prompt under
-/// the per-task single-flight guard. The prompt carries a fresh idempotency
-/// id per attempt, so the send itself is retry-safe; the board column is
-/// never touched — task status changes come only from the agent's MCP
-/// write-back.
+/// Dispatches a task: gates the status against the phase contracts,
+/// validates the working directory, creates a fresh session in it — every
+/// execute opens its own session, no session is ever reused — appends the
+/// run record on the server, then sends the prompt under the per-task
+/// single-flight guard. The prompt carries a fresh idempotency id per
+/// attempt, so the send itself is retry-safe; the board column is never
+/// touched — task status changes come only from the agent's MCP write-back.
 pub(crate) fn dispatch(
     server: &ServerClient,
     registration_path: &Path,
     task_id: i64,
     prompt_text: &str,
+    attention: &AttentionTracker,
     registry: &InFlight,
 ) -> Result<(), String> {
     // Single-flight: one dispatch in flight per task; a second activation
@@ -351,7 +396,7 @@ pub(crate) fn dispatch(
     {
         let mut registry = registry.lock().map_err(|e| e.to_string())?;
         if !registry.insert(task_id) {
-            return Err("a dispatch for this task is already in progress".to_string());
+            return Err(IN_FLIGHT_ERROR.to_string());
         }
     }
     let _guard = FlightGuard {
@@ -359,26 +404,40 @@ pub(crate) fn dispatch(
         task_id,
     };
 
+    // The status gate: dispatch needs a phase contract. A status without
+    // one — backlog, done, any custom key — refuses before any session is
+    // created (design D4).
+    let status = task_status(server, task_id)?;
+    if !CONTRACT_STATUSES.contains(&status.as_str()) {
+        return Err(format!(
+            "the status {status} has no dispatch contract: dispatch works only from explore, propose, apply, verify and archive"
+        ));
+    }
+
     let workdir = dispatch_workdir(server, task_id)?;
-    let session_id = match read_mapping(server, task_id)? {
-        // The mapped session was created in the current working directory:
-        // a follow-up reuses it, no new session (spec).
-        Some(mapping) if mapping.directory == workdir => mapping.session_id,
-        // No session, or it was created elsewhere: a fresh session in the
-        // current directory; the mapping is replaced and the old session is
-        // left untouched (spec).
-        _ => {
-            let session =
-                client::create_session(registration_path, &workdir).map_err(describe)?;
-            write_mapping(server, task_id, &session.id, &workdir)?;
-            session.id
-        }
-    };
+    // A fresh session in the current working directory; the run record is
+    // appended before the send, and every earlier session is left untouched.
+    let session = client::create_session(registration_path, &workdir).map_err(describe)?;
+    write_mapping(server, task_id, &session.id, &workdir, Some(&status))?;
 
     let message_id = client::fresh_message_id();
-    client::send_prompt(registration_path, &session_id, prompt_text, &message_id)
+    client::send_prompt(registration_path, &session.id, prompt_text, &message_id)
         .map_err(describe)?;
-    Ok(())
+    // The dispatch prompt is message zero of the thread: stored under the
+    // same id the service stored it under, so the backfill reconciles this
+    // row instead of duplicating it. Send first, persist second — a failed
+    // persistence surfaces as an error, the prompt already went out.
+    append_message(
+        server,
+        task_id,
+        Some(&session.id),
+        "user",
+        "prompt",
+        prompt_text,
+        &message_id,
+    )?;
+    // A new run abandons any question left open by the previous one.
+    resolve_pending_asks_after_delivery(server, task_id, attention)
 }
 
 /// Interrupts the mapped session's active run. Interrupting never moves the
@@ -388,10 +447,16 @@ pub(crate) fn interrupt(
     server: &ServerClient,
     registration_path: &Path,
     task_id: i64,
+    attention: &AttentionTracker,
 ) -> Result<(), String> {
     let mapping = read_mapping(server, task_id)?
         .ok_or_else(|| "this task has no OpenCode session to interrupt".to_string())?;
-    client::interrupt_session(registration_path, &mapping.session_id).map_err(describe)
+    client::interrupt_session(registration_path, &mapping.session_id).map_err(describe)?;
+    // The user's own STOP must not raise an attention event when the
+    // interrupted frame arrives.
+    attention.suppress_session(&mapping.session_id);
+    // An abandoned question does not outlive the interrupted session.
+    resolve_pending_asks_after_delivery(server, task_id, attention)
 }
 
 /// Sends the user's decision for one of a task's pending permission requests.
@@ -419,15 +484,152 @@ pub(crate) fn reply_permission(
     Ok(())
 }
 
+/// Appends one message to the task's thread through the server: the
+/// thread's write side, shared by the dispatch prompt persistence and the
+/// follow-up send. The service stored the message under `message_id`, and
+/// that id is the thread's key for it — a repeat stores nothing new.
+fn append_message(
+    server: &ServerClient,
+    task_id: i64,
+    session_id: Option<&str>,
+    role: &str,
+    kind: &str,
+    text: &str,
+    message_id: &str,
+) -> Result<(), String> {
+    server
+        .call(
+            "task_message_append",
+            json!({
+                "task_id": task_id,
+                "session_id": session_id,
+                "role": role,
+                "kind": kind,
+                "text": text,
+                "oc_message_id": message_id,
+            }),
+        )
+        .map_err(|failure| failure.to_string())?;
+    Ok(())
+}
+
+/// Resolves the task's pending ask questions after a user action was
+/// delivered, and clears the attention observation so the next ask is a
+/// fresh transition into waiting. Only called once delivery succeeded: a
+/// failed action leaves every question pending with its error.
+fn resolve_pending_asks_after_delivery(
+    server: &ServerClient,
+    task_id: i64,
+    attention: &AttentionTracker,
+) -> Result<(), String> {
+    server
+        .call("task_message_resolve_asks", json!({ "task_id": task_id }))
+        .map_err(|failure| failure.to_string())?;
+    attention.question_answered(task_id);
+    Ok(())
+}
+
+/// Sends a follow-up to the task's latest session and appends it to the
+/// thread — send first, persist second: an undeliverable send enters
+/// nothing and shows its error, and the fresh idempotency id makes the
+/// send itself retry-safe. A 404 — the session is gone — creates a fresh
+/// unseeded session in the project's working directory and sends there;
+/// the thread keeps its old messages under their old session ids (spec).
+/// Once delivered, every pending ask question of the task is resolved.
+pub(crate) fn send_follow_up(
+    server: &ServerClient,
+    registration_path: &Path,
+    task_id: i64,
+    text: &str,
+    attention: &AttentionTracker,
+) -> Result<(), String> {
+    let mapping = read_mapping(server, task_id)?
+        .ok_or_else(|| "this task has no OpenCode session".to_string())?;
+    let message_id = client::fresh_message_id();
+    let session_id =
+        match client::send_prompt(registration_path, &mapping.session_id, text, &message_id) {
+            Ok(()) => mapping.session_id,
+            Err(ClientError::Http(404)) => {
+                // The session is gone from the service: a fresh session in
+                // the current working directory carries the follow-up —
+                // unseeded, without thread history — and the mapping is
+                // replaced (spec).
+                let workdir = dispatch_workdir(server, task_id)?;
+                let session =
+                    client::create_session(registration_path, &workdir).map_err(describe)?;
+                write_mapping(server, task_id, &session.id, &workdir, None)?;
+                client::send_prompt(registration_path, &session.id, text, &message_id)
+                    .map_err(describe)?;
+                session.id
+            }
+            Err(error) => return Err(describe(error)),
+        };
+    append_message(
+        server,
+        task_id,
+        Some(&session_id),
+        "user",
+        "prompt",
+        text,
+        &message_id,
+    )?;
+    // Any delivered reply closes every pending question of the task.
+    resolve_pending_asks_after_delivery(server, task_id, attention)
+}
+
+/// Answers one pending ask question: resolves the question's task, sends
+/// the answer through the follow-up route (latest session, fresh unseeded
+/// session on 404, send-first-persist-second) and resolves every pending
+/// question only once the delivery succeeded — an undeliverable answer
+/// leaves it pending with its error visible, and a question that is not
+/// pending anymore is refused before anything is sent (design D4).
+pub(crate) fn answer_question(
+    server: &ServerClient,
+    registration_path: &Path,
+    question_id: &str,
+    text: &str,
+    attention: &AttentionTracker,
+) -> Result<(), String> {
+    let body = server
+        .call("task_message_get", json!({ "id": question_id }))
+        .map_err(|failure| failure.to_string())?;
+    let question: Option<TaskMessageDto> = serde_json::from_value(body).map_err(|error| {
+        format!("task_message_get returned an unexpected payload: {error}")
+    })?;
+    let question = question.ok_or_else(|| "this question no longer exists".to_string())?;
+    if question.kind.as_deref() != Some("ask_question") || question.answered_at.is_some() {
+        return Err("this question is not awaiting an answer".to_string());
+    }
+    // The delegated follow-up resolves every pending ask question of the
+    // task and clears the attention observation after delivery.
+    send_follow_up(server, registration_path, question.task_id, text, attention)?;
+    // The marking does not bump the revision, so the next sync may not run
+    // before a new ask arrives: clear the observation here so the next ask is
+    // a fresh transition into waiting.
+    attention.question_answered(question.task_id);
+    Ok(())
+}
+
 /// Resolves every mapped task's current state from the service: the session
-/// outcome plus the pending permission requests. The event stream is
-/// live-only, so this is the resync source after a gap or a restart.
-/// Per-task failures travel as the row's `error` — one unreachable session
-/// never loses the others.
+/// outcome, the pending permission requests and the pending ask questions.
+/// The event stream is live-only, so this is the resync source after a gap
+/// or a restart. Per-task failures travel as the row's `error` — one
+/// unreachable session never loses the others.
 pub(crate) fn agent_statuses(
     server: &ServerClient,
     registration_path: &Path,
 ) -> Result<Vec<AgentStatusDto>, String> {
+    // The pending asks are database state: the derivation reads them here so
+    // a pending question survives restarts and reconnect resyncs and never
+    // depends on the session state (design D5).
+    let pending_tasks: Vec<i64> = {
+        let body = server
+            .call("task_message_pending_ask_tasks", json!({}))
+            .map_err(|failure| failure.to_string())?;
+        serde_json::from_value(body).map_err(|error| {
+            format!("task_message_pending_ask_tasks returned an unexpected payload: {error}")
+        })?
+    };
     let mut statuses = Vec::new();
     for AgentMappingDto {
         task_id,
@@ -465,6 +667,7 @@ pub(crate) fn agent_statuses(
             session_id,
             outcome,
             permissions,
+            pending_question: pending_tasks.contains(&task_id),
             error,
         });
     }
@@ -480,18 +683,21 @@ pub(crate) fn before_task_delete(
     server: &ServerClient,
     registration_path: &Path,
     task_id: i64,
+    attention: &AttentionTracker,
 ) {
     match read_mapping(server, task_id) {
         Ok(Some(mapping)) => {
-            if let Err(error) = client::interrupt_session(registration_path, &mapping.session_id)
-            {
-                // A session gone from the service has nothing to interrupt;
-                // anything else is worth a line, but never the delete.
-                if !matches!(error, ClientError::Http(404)) {
-                    eprintln!(
-                        "agent_dispatch: could not interrupt the run of task {task_id}: {}",
-                        describe(error)
-                    );
+            match client::interrupt_session(registration_path, &mapping.session_id) {
+                Ok(()) => attention.suppress_session(&mapping.session_id),
+                Err(error) => {
+                    // A session gone from the service has nothing to interrupt;
+                    // anything else is worth a line, but never the delete.
+                    if !matches!(error, ClientError::Http(404)) {
+                        eprintln!(
+                            "agent_dispatch: could not interrupt the run of task {task_id}: {}",
+                            describe(error)
+                        );
+                    }
                 }
             }
         }
@@ -534,6 +740,7 @@ pub(crate) fn before_project_delete(
     server: &ServerClient,
     registration_path: &Path,
     project_id: i64,
+    attention: &AttentionTracker,
 ) {
     let task_ids = match mapped_task_ids_of_project(server, project_id) {
         Ok(task_ids) => task_ids,
@@ -545,7 +752,7 @@ pub(crate) fn before_project_delete(
         }
     };
     for task_id in task_ids {
-        before_task_delete(server, registration_path, task_id);
+        before_task_delete(server, registration_path, task_id, attention);
     }
 }
 
@@ -575,38 +782,196 @@ impl EventSink for AppSink {
     }
 }
 
-/// The task a session is mapped to: the reverse side of the mapping table,
-/// read from the server's list of mappings.
-fn task_id_of_session(server: &ServerClient, session_id: &str) -> Result<Option<i64>, String> {
+/// The mapping a session belongs to: the reverse side of the run log, read
+/// from the server's list of mappings.
+fn mapping_of_session(
+    server: &ServerClient,
+    session_id: &str,
+) -> Result<Option<AgentMappingDto>, String> {
     Ok(list_mappings(server)?
         .into_iter()
-        .find(|mapping| mapping.session_id == session_id)
-        .map(|mapping| mapping.task_id))
+        .find(|mapping| mapping.session_id == session_id))
+}
+
+/// The per-pipeline automatic-continuation state: the session ids whose live
+/// successful completion was already observed. A session id is consumed
+/// before any gate or dispatch attempt, so duplicate frames can never retry a
+/// skipped or failed automatic dispatch.
+#[derive(Default)]
+pub(crate) struct AutoFollow {
+    consumed: Mutex<HashSet<String>>,
+}
+
+impl AutoFollow {
+    /// Marks a session id consumed; returns true only on the first live
+    /// successful frame for it.
+    fn consume(&self, session_id: &str) -> bool {
+        match self.consumed.lock() {
+            Ok(mut consumed) => consumed.insert(session_id.to_string()),
+            Err(_) => false,
+        }
+    }
+}
+
+/// Emits one resolved status snapshot with the existing wire shape.
+fn emit_status_snapshot(
+    sink: &dyn EventSink,
+    task_id: i64,
+    session_id: &str,
+    outcome: Option<&str>,
+    error: Option<String>,
+) {
+    sink.emit(json!({
+        "kind": "status",
+        "status": {
+            "taskId": task_id,
+            "sessionId": session_id,
+            "outcome": outcome,
+            "permissions": [],
+            "pendingQuestion": false,
+            "error": error,
+        },
+    }));
+}
+
+/// Evaluates automatic continuation for one live successful completion:
+/// forward target from the run's recorded dispatch status, current card
+/// status equals the target, no pending ask, integration enabled with a
+/// supported provider, and no dispatch already in flight for the task. On a
+/// successful dispatch one running status snapshot is pushed; a failed
+/// attempt is surfaced through a status snapshot carrying the error and is
+/// never retried.
+fn auto_follow_after_success(
+    sink: &dyn EventSink,
+    server: &ServerClient,
+    registration_path: &Path,
+    task_id: i64,
+    completed_session_id: &str,
+    dispatch_status: Option<&str>,
+    attention: &AttentionTracker,
+    registry: &InFlight,
+) -> Result<(), String> {
+    let Some(origin) = dispatch_status else {
+        return Ok(());
+    };
+    let Some(target) = phase_contracts::forward_target(origin) else {
+        return Ok(());
+    };
+    if !CONTRACT_STATUSES.contains(&target) {
+        return Ok(());
+    }
+    let context = read_follow_context(server, task_id)?;
+    if context.task.status != target {
+        return Ok(());
+    }
+    if context.pending_question {
+        return Ok(());
+    }
+    let (enabled, provider) = read_integration(server)?;
+    if !enabled || Provider::parse(&provider).is_err() {
+        return Ok(());
+    }
+    match registry.lock() {
+        Ok(in_flight) if in_flight.contains(&task_id) => return Ok(()),
+        Ok(_) => {}
+        Err(_) => return Ok(()),
+    }
+    let Some(prompt) = phase_contracts::render(target, &context.task, &context.project_name)
+    else {
+        return Ok(());
+    };
+    match dispatch(
+        server,
+        registration_path,
+        task_id,
+        &prompt,
+        attention,
+        registry,
+    ) {
+        Ok(()) => {
+            let mapping = read_mapping(server, task_id)?.ok_or_else(|| {
+                format!("agent_mapping_get returned no run for task {task_id} after automatic dispatch")
+            })?;
+            emit_status_snapshot(sink, task_id, &mapping.session_id, None, None);
+            Ok(())
+        }
+        Err(error) if error == IN_FLIGHT_ERROR => Ok(()),
+        Err(error) => {
+            emit_status_snapshot(
+                sink,
+                task_id,
+                completed_session_id,
+                Some("succeeded"),
+                Some(error),
+            );
+            Ok(())
+        }
+    }
 }
 
 /// Forwards one stream frame to the frontend when it belongs to a mapped
-/// session. Events of unmapped sessions are dropped: they belong to the
-/// user's other OpenCode clients, not to a JustPlan card. The lookup is a
-/// server read: with the server away nothing resolves, and the failure
-/// travels to the pipeline's log line — the state recovers with the next
-/// resync once the server answers again.
+/// session, and feeds the attention tracker before the fan-out. Events of
+/// unmapped sessions are dropped: they belong to the user's other OpenCode
+/// clients, not to a JustPlan card. The lookup is a server read: with the
+/// server away nothing resolves, and the failure travels to the pipeline's
+/// log line — the state recovers with the next resync once the server
+/// answers again. A live successful execution completion of a phase run also
+/// evaluates automatic continuation after the terminal backfill; startup and
+/// reconnect resync snapshots never pass through here.
 pub(crate) fn forward_event(
     sink: &dyn EventSink,
     server: &ServerClient,
+    registration_path: &Path,
     frame: &EventFrame,
+    attention: &AttentionTracker,
+    registry: &InFlight,
+    follow: &AutoFollow,
 ) -> Result<(), String> {
     let Some(session_id) = frame.data.get("sessionID").and_then(Value::as_str) else {
         return Ok(());
     };
-    let Some(task_id) = task_id_of_session(server, session_id)? else {
+    let Some(mapping) = mapping_of_session(server, session_id)? else {
         return Ok(());
     };
+    let task_id = mapping.task_id;
+    attention.apply_frame(&mapping, frame);
     sink.emit(json!({
         "kind": "event",
         "taskId": task_id,
         "event": frame.event_type,
         "data": frame.data,
     }));
+    // Execution end: the run is over and the service's history now carries
+    // everything it produced, so the thread reconciles right away — the
+    // trigger the spec names next to startup and the reconnect resync. The
+    // registration re-resolves inside every client call, so the pipeline's
+    // path stays correct across service restarts; a failure is logged,
+    // never returned — the frame already reached the frontend and the next
+    // trigger retries.
+    if matches!(
+        frame.event_type.as_str(),
+        "session.execution.succeeded"
+            | "session.execution.failed"
+            | "session.execution.interrupted"
+    ) {
+        if let Err(error) = backfill_thread(server, registration_path, task_id, session_id) {
+            eprintln!(
+                "agent_dispatch: could not backfill the thread of task {task_id} after the run ended: {error}"
+            );
+        }
+    }
+    if frame.event_type == "session.execution.succeeded" && follow.consume(session_id) {
+        auto_follow_after_success(
+            sink,
+            server,
+            registration_path,
+            task_id,
+            session_id,
+            mapping.dispatch_status.as_deref(),
+            attention,
+            registry,
+        )?;
+    }
     Ok(())
 }
 
@@ -619,15 +984,144 @@ pub(crate) fn resync_statuses(
     sink: &dyn EventSink,
     server: &ServerClient,
     registration_path: &Path,
+    attention: &AttentionTracker,
 ) {
     match agent_statuses(server, registration_path) {
         Ok(statuses) => {
+            // Startup and reconnect snapshots only baseline the tracker;
+            // they never create attention events or chime.
+            attention.apply_snapshots(&statuses);
             for status in statuses {
                 sink.emit(json!({ "kind": "status", "status": status }));
             }
         }
         Err(error) => {
             eprintln!("agent_dispatch: could not resync agent statuses: {error}");
+        }
+    }
+}
+
+/// Applies one revision-poll sync round: reads pending asks, mappings and the
+/// project list outside the tracker lock, then hands them to the tracker.
+/// Any read failure leaves counts and observations untouched for the next
+/// round. While the integration is off nothing is recorded at all.
+pub(crate) fn sync_attention(
+    server: &ServerClient,
+    attention: &AttentionTracker,
+    mode: SyncMode,
+) {
+    if matches!(mode, SyncMode::None) {
+        return;
+    }
+    match read_integration(server) {
+        Ok((true, _)) => {}
+        Ok((false, _)) => return,
+        Err(error) => {
+            eprintln!("agent_dispatch: could not read the integration preference for attention sync: {error}");
+            return;
+        }
+    }
+    let pending_tasks: Vec<i64> = match server.call("task_message_pending_ask_tasks", json!({})) {
+        Ok(body) => match serde_json::from_value(body) {
+            Ok(pending) => pending,
+            Err(error) => {
+                eprintln!(
+                    "agent_dispatch: task_message_pending_ask_tasks returned an unexpected payload: {error}"
+                );
+                return;
+            }
+        },
+        Err(failure) => {
+            eprintln!("agent_dispatch: could not read the pending asks for attention sync: {failure}");
+            return;
+        }
+    };
+    let mappings = match list_mappings(server) {
+        Ok(mappings) => mappings,
+        Err(error) => {
+            eprintln!("agent_dispatch: could not list the mappings for attention sync: {error}");
+            return;
+        }
+    };
+    let projects: Vec<ProjectDto> = match server.call("project_list", json!({})) {
+        Ok(body) => match serde_json::from_value(body) {
+            Ok(projects) => projects,
+            Err(error) => {
+                eprintln!("agent_dispatch: project_list returned an unexpected payload: {error}");
+                return;
+            }
+        },
+        Err(failure) => {
+            eprintln!("agent_dispatch: could not read the projects for attention sync: {failure}");
+            return;
+        }
+    };
+    let project_ids: Vec<i64> = projects.iter().map(|project| project.id).collect();
+    attention.apply_sync(mode, &mappings, &pending_tasks, &project_ids);
+}
+
+// ---- the thread backfill ----
+
+/// Reconciles one session's message history into the task's thread: the
+/// history is fetched through the client (text parts only) and upserted by
+/// message id on the server. Repeats are harmless — the partial unique
+/// index makes the second write a no-op — so every trigger runs the same
+/// reconcile without coordination, and a failure loses nothing: the next
+/// trigger retries the whole history.
+pub(crate) fn backfill_thread(
+    server: &ServerClient,
+    registration_path: &Path,
+    task_id: i64,
+    session_id: &str,
+) -> Result<(), String> {
+    let messages =
+        client::list_session_messages(registration_path, session_id).map_err(describe)?;
+    server
+        .call(
+            "task_message_backfill",
+            json!({
+                "task_id": task_id,
+                "session_id": session_id,
+                "messages": messages
+                    .iter()
+                    .map(|message| json!({
+                        "id": message.id,
+                        "role": message.role.as_str(),
+                        "text": message.text,
+                        "createdAt": message.created_at,
+                    }))
+                    .collect::<Vec<_>>(),
+            }),
+        )
+        .map_err(|failure| failure.to_string())?;
+    Ok(())
+}
+
+/// Reconciles every mapped session's thread: the startup pass and the pass
+/// after every reconnect resync. Per-session failures are logged and
+/// skipped — one unreachable session never loses the others.
+pub(crate) fn backfill_threads(server: &ServerClient, registration_path: &Path) {
+    match list_mappings(server) {
+        Ok(mappings) => {
+            for AgentMappingDto {
+                task_id,
+                session_id,
+                ..
+            } in mappings
+            {
+                if let Err(error) =
+                    backfill_thread(server, registration_path, task_id, &session_id)
+                {
+                    eprintln!(
+                        "agent_dispatch: could not backfill the thread of task {task_id}: {error}"
+                    );
+                }
+            }
+        }
+        Err(error) => {
+            eprintln!(
+                "agent_dispatch: could not list the mappings for the thread backfill: {error}"
+            );
         }
     }
 }
@@ -682,18 +1176,31 @@ pub(crate) fn spawn_event_pipeline(app: AppHandle) -> Option<EventHandle> {
     std::thread::spawn(move || {
         let sink = AppSink(app.clone());
         let state = app.state::<AppState>();
+        let attention = Arc::clone(state.attention());
+        let follow = AutoFollow::default();
         // The initial push: the frontend also fetches statuses on board
         // load; this covers windows and late listeners. A pipeline already
         // stopped before its first message pushes nothing — off stops
-        // tracking, even here (design D1).
+        // tracking, even here (design D1). The thread backfill runs with
+        // it: the startup pass over every mapped session.
         if !stopper.is_stopped() {
-            resync_statuses(&sink, state.server(), &registration_path);
+            resync_statuses(&sink, state.server(), &registration_path, &attention);
+            backfill_threads(state.server(), &registration_path);
         }
         drain_until_stopped(&receiver, &stopper, |message| {
             let outcome = match message {
-                StreamMessage::Event(frame) => forward_event(&sink, state.server(), &frame),
+                StreamMessage::Event(frame) => forward_event(
+                    &sink,
+                    state.server(),
+                    &registration_path,
+                    &frame,
+                    &attention,
+                    state.agent_in_flight(),
+                    &follow,
+                ),
                 StreamMessage::Gap => {
-                    resync_statuses(&sink, state.server(), &registration_path);
+                    resync_statuses(&sink, state.server(), &registration_path, &attention);
+                    backfill_threads(state.server(), &registration_path);
                     Ok(())
                 }
             };
@@ -772,12 +1279,21 @@ mod tests {
     use crate::server_client::{mode_cell, Mode};
     use crate::server_test_harness::{TestServer, client_folder, resolver_for, shutdown};
     use justplan_core::db;
-    use justplan_protocol::{ProjectDto, TaskDto};
+    use justplan_protocol::{ProjectDto, TaskDto, TaskMessageDto};
     use std::io::Write;
     use std::net::{SocketAddr, TcpListener, TcpStream};
     use std::sync::Arc;
     use std::sync::atomic::{AtomicBool, Ordering};
     use std::sync::mpsc::RecvTimeoutError;
+
+    fn test_attention() -> AttentionTracker {
+        AttentionTracker::new(Arc::new(crate::agent_attention::RecordingSink::new()))
+    }
+
+    fn attention_with_sink() -> (AttentionTracker, Arc<crate::agent_attention::RecordingSink>) {
+        let sink = Arc::new(crate::agent_attention::RecordingSink::new());
+        (AttentionTracker::new(sink.clone()), sink)
+    }
 
     /// A real directory to point a project at.
     fn real_dir(tag: &str) -> String {
@@ -805,7 +1321,28 @@ mod tests {
                     "task_add",
                     json!({
                         "project_id": project_id,
-                        "status": "todo",
+                        "status": "propose",
+                        "title": "Water plants",
+                        "description": "Morning routine",
+                    }),
+                )
+                .unwrap(),
+        )
+        .unwrap();
+        task.id
+    }
+
+    /// A task in one of the server's projects at a given status; returns
+    /// its id.
+    fn server_task_in(server: &TestServer, project_id: i64, status: &str) -> i64 {
+        let task: TaskDto = serde_json::from_value(
+            server
+                .client
+                .call(
+                    "task_add",
+                    json!({
+                        "project_id": project_id,
+                        "status": status,
                         "title": "Water plants",
                         "description": "Morning routine",
                     }),
@@ -853,8 +1390,54 @@ mod tests {
     const CREATED: &str = r#"{"data":{"id":"ses_new"}}"#;
     /// A minimal prompt answer: the stored inbox item.
     const PROMPTED: &str = r#"{"data":{"id":"msg_stored"}}"#;
+    /// An empty session-history page: backfill finds nothing to reconcile.
+    const EMPTY_HISTORY: &str = r#"{"data":[]}"#;
     /// An interrupt answer.
     const INTERRUPTED: &str = r#"{"interrupted":true}"#;
+
+    /// A stream frame with the envelope's required id and type.
+    fn stream_frame(event_type: &str, session_id: &str) -> EventFrame {
+        EventFrame::parse(&format!(
+            r#"{{"id":"evt_live","type":"{event_type}","data":{{"sessionID":"{session_id}"}}}}"#
+        ))
+        .unwrap()
+    }
+
+    /// A project named `project_name` with an optional working directory and
+    /// one task in it at `status`; returns `(project_id, task_id)`.
+    fn project_task_at(
+        server: &TestServer,
+        project_name: &str,
+        workdir: Option<&str>,
+        status: &str,
+    ) -> (i64, i64) {
+        let project_id = server_project(server, project_name);
+        if let Some(workdir) = workdir {
+            server
+                .client
+                .call(
+                    "project_update",
+                    json!({
+                        "id": project_id,
+                        "name": project_name,
+                        "color_index": 0,
+                        "workdir": workdir,
+                    }),
+                )
+                .unwrap();
+        }
+        let task_id = server_task_in(server, project_id, status);
+        (project_id, task_id)
+    }
+
+    /// The task's current status key as stored on the server.
+    fn stored_status(server: &TestServer, task_id: i64) -> String {
+        task_status(&server.client, task_id).unwrap()
+    }
+
+    fn stored_thread(server: &TestServer, task_id: i64) -> Vec<TaskMessageDto> {
+        thread_of(server, task_id)
+    }
 
     #[test]
     fn dispatch_creates_a_session_in_the_workdir_and_sends_the_prompt() {
@@ -869,7 +1452,7 @@ mod tests {
             TempRegistration::new("dispatch-create", &registration_json(&stub.url, "pw"));
         let registry = Mutex::new(HashSet::new());
 
-        dispatch(&server.client, &temp.path, task_id, "Apply task T-42", &registry)
+        dispatch(&server.client, &temp.path, task_id, "Apply task T-42", &test_attention(), &registry)
             .unwrap();
 
         let requests = stub.requests();
@@ -891,6 +1474,8 @@ mod tests {
         let mapping = read_mapping(&server.client, task_id).unwrap().unwrap();
         assert_eq!(mapping.session_id, "ses_new");
         assert_eq!(mapping.directory, workdir);
+        // A phase dispatch records the status it passed the gate with.
+        assert_eq!(mapping.dispatch_status.as_deref(), Some("propose"));
         stub.stop();
     }
 
@@ -903,7 +1488,7 @@ mod tests {
             TempRegistration::new("dispatch-noworkdir", &registration_json(&stub.url, "pw"));
         let registry = Mutex::new(HashSet::new());
 
-        let error = dispatch(&server.client, &temp.path, task_id, "text", &registry)
+        let error = dispatch(&server.client, &temp.path, task_id, "text", &test_attention(), &registry)
             .unwrap_err();
         assert!(error.contains("working directory"), "unexpected error: {error}");
         // No session was created: the service was never called.
@@ -926,7 +1511,7 @@ mod tests {
             TempRegistration::new("dispatch-stale", &registration_json(&stub.url, "pw"));
         let registry = Mutex::new(HashSet::new());
 
-        let error = dispatch(&server.client, &temp.path, task_id, "text", &registry)
+        let error = dispatch(&server.client, &temp.path, task_id, "text", &test_attention(), &registry)
             .unwrap_err();
         assert!(
             error.contains("does not exist or is not a directory"),
@@ -946,7 +1531,7 @@ mod tests {
                 }),
             )
             .unwrap();
-        let error = dispatch(&server.client, &temp.path, task_id, "text", &registry)
+        let error = dispatch(&server.client, &temp.path, task_id, "text", &test_attention(), &registry)
             .unwrap_err();
         assert!(
             error.contains("does not exist or is not a directory"),
@@ -956,35 +1541,213 @@ mod tests {
         stub.stop();
     }
 
+    /// Counts the run records of one task in the server's database.
+    fn run_count(server: &TestServer, task_id: i64) -> i64 {
+        let path = server
+            .dir
+            .join("data")
+            .join(justplan_core::db::DB_FILE_NAME);
+        let conn = rusqlite::Connection::open_with_flags(
+            &path,
+            rusqlite::OpenFlags::SQLITE_OPEN_READ_ONLY,
+        )
+        .unwrap();
+        conn.query_row(
+            "SELECT COUNT(*) FROM agent_runs WHERE task_id = ?1",
+            rusqlite::params![task_id.to_string()],
+            |row| row.get(0),
+        )
+        .unwrap()
+    }
+
     #[test]
-    fn dispatch_reuses_the_mapped_session_in_the_same_directory() {
-        let workdir = real_dir("dispatch-reuse-dir");
-        let server = TestServer::start("dispatch-reuse-server");
+    fn a_restart_resync_reattaches_to_the_most_recent_run() {
+        let workdir = real_dir("dispatch-reattach-dir");
+        let server = TestServer::start("dispatch-reattach-server");
         let (_project_id, task_id) = server_task_with(&server, &workdir);
-        // An existing mapping in the current directory: a follow-up.
-        write_mapping(&server.client, task_id, "ses_idle", &workdir).unwrap();
-        let stub = Stub::start(vec![status_response(200, PROMPTED)]);
+        // Two executes, two sessions; the queued resync answers the newest.
+        let stub = Stub::start(vec![
+            status_response(200, r#"{"data":{"id":"ses_a"}}"#),
+            status_response(200, PROMPTED),
+            status_response(200, r#"{"data":{"id":"ses_b"}}"#),
+            status_response(200, PROMPTED),
+            status_response(200, r#"{"data":{"id":"ses_b"}}"#),
+            status_response(200, r#"{"data":[]}"#),
+        ]);
         let temp =
-            TempRegistration::new("dispatch-reuse", &registration_json(&stub.url, "pw"));
+            TempRegistration::new("dispatch-reattach", &registration_json(&stub.url, "pw"));
         let registry = Mutex::new(HashSet::new());
 
-        dispatch(&server.client, &temp.path, task_id, "follow-up", &registry).unwrap();
+        dispatch(&server.client, &temp.path, task_id, "first", &test_attention(), &registry).unwrap();
+        dispatch(&server.client, &temp.path, task_id, "second", &test_attention(), &registry).unwrap();
 
+        // The restart: the startup push resolves every task's current state.
+        let recorder = RecorderSink::default();
+        resync_statuses(&recorder, &server.client, &temp.path, &test_attention());
+
+        let payloads = recorder.0.lock().unwrap();
+        assert_eq!(payloads.len(), 1);
+        assert_eq!(payloads[0]["status"]["taskId"], json!(task_id));
+        // The current session is the most recent run's — not the first one.
+        assert_eq!(payloads[0]["status"]["sessionId"], json!("ses_b"));
+        drop(payloads);
+        // The resync fetched the newest session alone: the earlier run's
+        // session is never touched again.
         let requests = stub.requests();
-        // No session create: the prompt goes to the mapped session.
-        assert_eq!(requests.len(), 1);
-        assert_eq!(requests[0].path, "/api/session/ses_idle/prompt");
+        assert_eq!(requests.len(), 6);
+        assert_eq!(requests[4].path, "/api/session/ses_b");
+        assert_eq!(requests[5].path, "/api/session/ses_b/permission");
         stub.stop();
     }
 
     #[test]
-    fn a_changed_working_directory_creates_a_fresh_session_and_replaces_the_mapping() {
+    fn the_contract_status_set_is_the_five_phase_keys() {
+        // The gate and the frontend mirror the same five-key set; this pins
+        // the Rust side (design D4).
+        assert_eq!(
+            CONTRACT_STATUSES,
+            ["explore", "propose", "apply", "verify", "archive"]
+        );
+    }
+
+    #[test]
+    fn dispatch_is_gated_by_the_status_contract() {
+        let workdir = real_dir("dispatch-gate-dir");
+        let server = TestServer::start("dispatch-gate-server");
+        let project_id = server_project(&server, "Garden");
+        server.client
+            .call(
+                "project_update",
+                json!({
+                    "id": project_id,
+                    "name": "Garden",
+                    "color_index": 0,
+                    "workdir": workdir,
+                }),
+            )
+            .unwrap();
+        let backlog = server_task_in(&server, project_id, "backlog");
+        let done = server_task_in(&server, project_id, "done");
+        // A custom status: the seeded set sits at the capacity cap, so an
+        // unreferenced row is freed first, then the custom status takes its
+        // place and a task moves into it.
+        {
+            let path = server
+                .dir
+                .join("data")
+                .join(justplan_core::db::DB_FILE_NAME);
+            let conn = rusqlite::Connection::open(&path).unwrap();
+            conn.execute("DELETE FROM statuses WHERE key = 'archive'", [])
+                .unwrap();
+        }
+        server.client
+            .call(
+                "status_create",
+                json!({ "key": "review", "position": 7, "label_key": "column.review" }),
+            )
+            .unwrap();
+        let custom = server_task_in(&server, project_id, "backlog");
+        server.client
+            .call(
+                "task_move",
+                json!({ "task_id": custom, "target_status": "review", "target_index": 0 }),
+            )
+            .unwrap();
+        let phase = server_task_in(&server, project_id, "propose");
+
+        // The two queued answers serve the phase dispatch only; the refusals
+        // must never reach the service.
+        let stub = Stub::start(vec![
+            status_response(200, CREATED),
+            status_response(200, PROMPTED),
+        ]);
+        let temp =
+            TempRegistration::new("dispatch-gate", &registration_json(&stub.url, "pw"));
+        let registry = Mutex::new(HashSet::new());
+
+        for task_id in [backlog, done, custom] {
+            let error =
+                dispatch(&server.client, &temp.path, task_id, "go", &test_attention(), &registry).unwrap_err();
+            assert!(
+                error.contains("no dispatch contract"),
+                "unexpected error: {error}"
+            );
+            // No session created and no run record for the refused task.
+            assert_eq!(run_count(&server, task_id), 0);
+        }
+        assert_eq!(stub.request_count(), 0);
+
+        // A phase status dispatches with its contract prompt.
+        dispatch(&server.client, &temp.path, phase, "go", &test_attention(), &registry).unwrap();
+        let requests = stub.requests();
+        assert_eq!(requests.len(), 2);
+        assert_eq!(requests[0].path, "/api/session");
+        assert_eq!(requests[1].path, "/api/session/ses_new/prompt");
+        stub.stop();
+    }
+
+    #[test]
+    fn every_execute_opens_a_new_session_and_appends_its_run() {
+        let workdir = real_dir("dispatch-fresh-dir");
+        let server = TestServer::start("dispatch-fresh-server");
+        let (_project_id, task_id) = server_task_with(&server, &workdir);
+        // An earlier run of the same task: its session must stay untouched.
+        write_mapping(&server.client, task_id, "ses_old", &workdir, None).unwrap();
+        let stub = Stub::start(vec![
+            status_response(200, r#"{"data":{"id":"ses_a"}}"#),
+            status_response(200, PROMPTED),
+            status_response(200, r#"{"data":{"id":"ses_b"}}"#),
+            status_response(200, PROMPTED),
+        ]);
+        let temp =
+            TempRegistration::new("dispatch-fresh", &registration_json(&stub.url, "pw"));
+        let registry = Mutex::new(HashSet::new());
+
+        dispatch(&server.client, &temp.path, task_id, "first", &test_attention(), &registry).unwrap();
+        dispatch(&server.client, &temp.path, task_id, "second", &test_attention(), &registry).unwrap();
+
+        let requests = stub.requests();
+        assert_eq!(requests.len(), 4);
+        // Two session creates, both in the current working directory...
+        let creates: Vec<_> = requests
+            .iter()
+            .filter(|request| request.path == "/api/session")
+            .collect();
+        assert_eq!(creates.len(), 2);
+        for create in &creates {
+            let body: serde_json::Value = serde_json::from_slice(&create.body).unwrap();
+            assert_eq!(
+                body,
+                serde_json::json!({ "location": { "directory": workdir } })
+            );
+        }
+        // ...and the prompts went to the fresh sessions.
+        let prompts: Vec<&str> = requests
+            .iter()
+            .filter(|request| request.path.ends_with("/prompt"))
+            .map(|request| request.path.as_str())
+            .collect();
+        assert_eq!(prompts, vec!["/api/session/ses_a/prompt", "/api/session/ses_b/prompt"]);
+        // The earlier session is untouched: no call ever mentions it.
+        assert!(!requests
+            .iter()
+            .any(|request| request.path.contains("ses_old")));
+        // Three run records — the seeded earlier one plus the two appends;
+        // the latest resolves as the current session.
+        assert_eq!(run_count(&server, task_id), 3);
+        let mapping = read_mapping(&server.client, task_id).unwrap().unwrap();
+        assert_eq!(mapping.session_id, "ses_b");
+        stub.stop();
+    }
+
+    #[test]
+    fn a_changed_working_directory_creates_a_fresh_session_there() {
         let old_dir = real_dir("dispatch-changed-old");
         let new_dir = real_dir("dispatch-changed-new");
         let server = TestServer::start("dispatch-changed-server");
         let (project_id, task_id) = server_task_with(&server, &old_dir);
-        // The mapped session was created in the old directory.
-        write_mapping(&server.client, task_id, "ses_old", &old_dir).unwrap();
+        // The earlier run was created in the old directory.
+        write_mapping(&server.client, task_id, "ses_old", &old_dir, None).unwrap();
         // The project moves to a new directory on the server.
         server.client
             .call(
@@ -1007,7 +1770,7 @@ mod tests {
         );
         let registry = Mutex::new(HashSet::new());
 
-        dispatch(&server.client, &temp.path, task_id, "new directory", &registry)
+        dispatch(&server.client, &temp.path, task_id, "new directory", &test_attention(), &registry)
             .unwrap();
 
         let requests = stub.requests();
@@ -1020,8 +1783,8 @@ mod tests {
         );
         // ...and the prompt goes to it, not to the old session.
         assert_eq!(requests[1].path, "/api/session/ses_fresh/prompt");
-        // The mapping is replaced on the server; the old session is left
-        // untouched (no call ever mentions it).
+        // The run log resolves to the fresh session; the old session is
+        // left untouched (no call ever mentions it).
         let mapping = read_mapping(&server.client, task_id).unwrap().unwrap();
         assert_eq!(mapping.session_id, "ses_fresh");
         assert_eq!(mapping.directory, new_dir);
@@ -1036,21 +1799,24 @@ mod tests {
         let workdir = real_dir("dispatch-fresh-id-dir");
         let server = TestServer::start("dispatch-fresh-id-server");
         let (_project_id, task_id) = server_task_with(&server, &workdir);
-        write_mapping(&server.client, task_id, "ses_idle", &workdir).unwrap();
+        write_mapping(&server.client, task_id, "ses_idle", &workdir, None).unwrap();
         let stub = Stub::start(vec![
+            status_response(200, CREATED),
             status_response(200, PROMPTED),
+            status_response(200, CREATED),
             status_response(200, PROMPTED),
         ]);
         let temp =
             TempRegistration::new("dispatch-fresh-id", &registration_json(&stub.url, "pw"));
         let registry = Mutex::new(HashSet::new());
 
-        dispatch(&server.client, &temp.path, task_id, "first", &registry).unwrap();
-        dispatch(&server.client, &temp.path, task_id, "second", &registry).unwrap();
+        dispatch(&server.client, &temp.path, task_id, "first", &test_attention(), &registry).unwrap();
+        dispatch(&server.client, &temp.path, task_id, "second", &test_attention(), &registry).unwrap();
 
         let ids: Vec<String> = stub
             .requests()
             .iter()
+            .filter(|request| request.path.ends_with("/prompt"))
             .map(|request| {
                 let body: serde_json::Value = serde_json::from_slice(&request.body).unwrap();
                 body["id"].as_str().unwrap().to_string()
@@ -1095,6 +1861,7 @@ mod tests {
                     &registration_path,
                     task_id,
                     "double",
+                    &test_attention(),
                     &registry,
                 );
                 result_tx.send(result).unwrap();
@@ -1113,7 +1880,7 @@ mod tests {
 
         // The second activation is rejected, never queued into a prompt.
         let error =
-            dispatch(&server.client, &temp.path, task_id, "double", &registry).unwrap_err();
+            dispatch(&server.client, &temp.path, task_id, "double", &test_attention(), &registry).unwrap_err();
         assert!(
             error.contains("already in progress"),
             "unexpected error: {error}"
@@ -1143,12 +1910,12 @@ mod tests {
     fn interrupt_sends_the_interrupt_for_the_mapped_session() {
         let server = TestServer::start("dispatch-interrupt-server");
         let (_, task_id) = server_twin(&server);
-        write_mapping(&server.client, task_id, "ses_run", "C:\\work").unwrap();
+        write_mapping(&server.client, task_id, "ses_run", "C:\\work", None).unwrap();
         let stub = Stub::start(vec![status_response(200, INTERRUPTED)]);
         let temp =
             TempRegistration::new("dispatch-interrupt", &registration_json(&stub.url, "pw"));
 
-        interrupt(&server.client, &temp.path, task_id).unwrap();
+        interrupt(&server.client, &temp.path, task_id, &test_attention()).unwrap();
 
         let requests = stub.requests();
         assert_eq!(requests.len(), 1);
@@ -1166,7 +1933,7 @@ mod tests {
             &registration_json(&stub.url, "pw"),
         );
 
-        let error = interrupt(&server.client, &temp.path, 7).unwrap_err();
+        let error = interrupt(&server.client, &temp.path, 7, &test_attention()).unwrap_err();
         assert!(error.contains("no OpenCode session"), "unexpected error: {error}");
         assert_eq!(stub.request_count(), 0);
         stub.stop();
@@ -1176,7 +1943,7 @@ mod tests {
     fn reply_once_sends_the_decision_for_the_mapped_request() {
         let server = TestServer::start("dispatch-reply-once-server");
         let (_, task_id) = server_twin(&server);
-        write_mapping(&server.client, task_id, "ses_run", "C:\\work").unwrap();
+        write_mapping(&server.client, task_id, "ses_run", "C:\\work", None).unwrap();
         let stub = Stub::start(vec![status_response(204, "")]);
         let temp =
             TempRegistration::new("dispatch-reply-once", &registration_json(&stub.url, "pw"));
@@ -1196,7 +1963,7 @@ mod tests {
     fn reply_reject_sends_the_reject_decision() {
         let server = TestServer::start("dispatch-reply-reject-server");
         let (_, task_id) = server_twin(&server);
-        write_mapping(&server.client, task_id, "ses_run", "C:\\work").unwrap();
+        write_mapping(&server.client, task_id, "ses_run", "C:\\work", None).unwrap();
         let stub = Stub::start(vec![status_response(204, "")]);
         let temp =
             TempRegistration::new("dispatch-reply-reject", &registration_json(&stub.url, "pw"));
@@ -1214,7 +1981,7 @@ mod tests {
     fn a_reply_to_an_already_resolved_request_is_stale_not_an_error() {
         let server = TestServer::start("dispatch-reply-stale-server");
         let (_, task_id) = server_twin(&server);
-        write_mapping(&server.client, task_id, "ses_run", "C:\\work").unwrap();
+        write_mapping(&server.client, task_id, "ses_run", "C:\\work", None).unwrap();
         let stub = Stub::start(vec![status_response(
             404,
             r#"{"_tag":"PermissionNotFoundError"}"#,
@@ -1232,7 +1999,7 @@ mod tests {
     fn a_foreign_404_on_a_reply_stays_an_error() {
         let server = TestServer::start("dispatch-reply-foreign-404-server");
         let (_, task_id) = server_twin(&server);
-        write_mapping(&server.client, task_id, "ses_run", "C:\\work").unwrap();
+        write_mapping(&server.client, task_id, "ses_run", "C:\\work", None).unwrap();
         let stub = Stub::start(vec![status_response(404, r#"{"_tag":"SessionNotFoundError"}"#)]);
         let temp = TempRegistration::new(
             "dispatch-reply-foreign-404",
@@ -1264,7 +2031,7 @@ mod tests {
     fn agent_statuses_resolves_outcomes_and_pending_permissions() {
         let server = TestServer::start("dispatch-statuses-server");
         let (_, task_id) = server_twin(&server);
-        write_mapping(&server.client, task_id, "ses_run", "C:\\work").unwrap();
+        write_mapping(&server.client, task_id, "ses_run", "C:\\work", None).unwrap();
         let stub = Stub::start(vec![
             status_response(
                 200,
@@ -1287,6 +2054,7 @@ mod tests {
         assert_eq!(statuses[0].permissions.len(), 1);
         assert_eq!(statuses[0].permissions[0].id, "perm_x");
         assert_eq!(statuses[0].permissions[0].action, "bash");
+        assert!(!statuses[0].pending_question);
         assert_eq!(statuses[0].error, None);
         stub.stop();
     }
@@ -1295,7 +2063,7 @@ mod tests {
     fn agent_statuses_reports_service_failures_per_row() {
         let server = TestServer::start("dispatch-statuses-error-server");
         let (_, task_id) = server_twin(&server);
-        write_mapping(&server.client, task_id, "ses_gone", "C:\\work").unwrap();
+        write_mapping(&server.client, task_id, "ses_gone", "C:\\work", None).unwrap();
         // The session is gone from the service: the row keeps its identity
         // and carries the error, no outcome, no permissions.
         let stub = Stub::start(vec![status_response(
@@ -1321,7 +2089,7 @@ mod tests {
     fn agent_statuses_without_a_registration_names_the_fix() {
         let server = TestServer::start("dispatch-statuses-noreg-server");
         let (_, task_id) = server_twin(&server);
-        write_mapping(&server.client, task_id, "ses_run", "C:\\work").unwrap();
+        write_mapping(&server.client, task_id, "ses_run", "C:\\work", None).unwrap();
         let dir = db::temp_dir("dispatch-statuses-noreg-dir");
         let missing = dir.join("service.json");
 
@@ -1336,17 +2104,62 @@ mod tests {
     }
 
     #[test]
+    fn agent_statuses_carry_the_pending_question_until_it_is_answered() {
+        let server = TestServer::start("dispatch-statuses-ask-server");
+        let (project_id, task_id) = server_twin(&server);
+        write_mapping(&server.client, task_id, "ses_run", "C:\\work", None).unwrap();
+        let question_id = ask_question_of(&server, task_id, "Which roses?");
+        let stub = Stub::start(vec![
+            status_response(200, r#"{"data":{"id":"ses_run"}}"#),
+            status_response(200, r#"{"data":[]}"#),
+            status_response(200, r#"{"data":{"id":"ses_run"}}"#),
+            status_response(200, r#"{"data":[]}"#),
+        ]);
+        let temp =
+            TempRegistration::new("dispatch-statuses-ask", &registration_json(&stub.url, "pw"));
+
+        // The pending question rides along with the session-derived state...
+        let statuses = agent_statuses(&server.client, &temp.path).unwrap();
+        assert!(statuses[0].pending_question);
+        // ...and the derivation reads the database, never the `statuses`
+        // table: the task keeps its board column throughout.
+        let board: BoardDto = serde_json::from_value(
+            server
+                .client
+                .call("board_get", json!({ "project_id": project_id }))
+                .unwrap(),
+        )
+        .unwrap();
+        let task = board
+            .columns
+            .iter()
+            .flat_map(|column| &column.tasks)
+            .find(|task| task.id == task_id)
+            .unwrap();
+        assert_eq!(task.status, "propose");
+
+        // Answering clears the marker; the next resync shows the session
+        // state alone.
+        server.client
+            .call("task_message_mark_answered", json!({ "id": question_id }))
+            .unwrap();
+        let statuses = agent_statuses(&server.client, &temp.path).unwrap();
+        assert!(!statuses[0].pending_question);
+        stub.stop();
+    }
+
+    #[test]
     fn before_task_delete_interrupts_the_mapped_run() {
         let server = TestServer::start("dispatch-before-task-delete-server");
         let (_, task_id) = server_twin(&server);
-        write_mapping(&server.client, task_id, "ses_run", "C:\\work").unwrap();
+        write_mapping(&server.client, task_id, "ses_run", "C:\\work", None).unwrap();
         let stub = Stub::start(vec![status_response(200, INTERRUPTED)]);
         let temp = TempRegistration::new(
             "dispatch-before-task-delete",
             &registration_json(&stub.url, "pw"),
         );
 
-        before_task_delete(&server.client, &temp.path, task_id);
+        before_task_delete(&server.client, &temp.path, task_id, &test_attention());
 
         let requests = stub.requests();
         assert_eq!(requests.len(), 1);
@@ -1367,9 +2180,9 @@ mod tests {
         let second = server_task(&server, project_id);
         let other = server_project(&server, "Depot");
         let outsider = server_task(&server, other);
-        write_mapping(&server.client, first, "ses_a", "C:\\work").unwrap();
-        write_mapping(&server.client, second, "ses_b", "C:\\work").unwrap();
-        write_mapping(&server.client, outsider, "ses_c", "C:\\work").unwrap();
+        write_mapping(&server.client, first, "ses_a", "C:\\work", None).unwrap();
+        write_mapping(&server.client, second, "ses_b", "C:\\work", None).unwrap();
+        write_mapping(&server.client, outsider, "ses_c", "C:\\work", None).unwrap();
         let stub = Stub::start(vec![
             status_response(200, INTERRUPTED),
             status_response(200, INTERRUPTED),
@@ -1379,7 +2192,7 @@ mod tests {
             &registration_json(&stub.url, "pw"),
         );
 
-        before_project_delete(&server.client, &temp.path, project_id);
+        before_project_delete(&server.client, &temp.path, project_id, &test_attention());
 
         // Only the project's two runs are interrupted; the other project's
         // session is untouched.
@@ -1396,7 +2209,7 @@ mod tests {
     fn a_failed_interrupt_never_blocks_the_delete() {
         let server = TestServer::start("dispatch-interrupt-fails-server");
         let (_, task_id) = server_twin(&server);
-        write_mapping(&server.client, task_id, "ses_run", "C:\\work").unwrap();
+        write_mapping(&server.client, task_id, "ses_run", "C:\\work", None).unwrap();
         // The service is away: the interrupt fails, the hook reports and
         // returns; the delete proceeds.
         let port = {
@@ -1410,7 +2223,7 @@ mod tests {
             ),
         );
 
-        before_task_delete(&server.client, &temp.path, task_id);
+        before_task_delete(&server.client, &temp.path, task_id, &test_attention());
 
         server.client
             .call("task_delete", json!({ "id": task_id }))
@@ -1542,7 +2355,7 @@ mod tests {
     fn a_dropped_connection_is_followed_by_a_resync_that_recovers_the_pending_approval() {
         let server = TestServer::start("events-resync-server");
         let (_, task_id) = server_twin(&server);
-        write_mapping(&server.client, task_id, "ses_x", "C:\\work").unwrap();
+        write_mapping(&server.client, task_id, "ses_x", "C:\\work", None).unwrap();
         // One stream batch: the mapped session's frame plus a frame of a
         // session no card maps to. The REST script answers the resync with
         // the approval that was raised while the stream was down.
@@ -1575,9 +2388,20 @@ mod tests {
             match message {
                 StreamMessage::Event(frame) => {
                     events += 1;
-                    forward_event(&recorder, &server.client, frame).unwrap();
+                    forward_event(
+                        &recorder,
+                        &server.client,
+                        &temp.path,
+                        frame,
+                        &test_attention(),
+                        &Mutex::new(HashSet::new()),
+                        &AutoFollow::default(),
+                    )
+                    .unwrap();
                 }
-                StreamMessage::Gap => resync_statuses(&recorder, &server.client, &temp.path),
+                StreamMessage::Gap => {
+                    resync_statuses(&recorder, &server.client, &temp.path, &test_attention())
+                }
             }
         }
         assert_eq!(events, 2);
@@ -1624,7 +2448,7 @@ mod tests {
     fn the_startup_push_emits_every_mapped_status() {
         let server = TestServer::start("events-startup-server");
         let (_, task_id) = server_twin(&server);
-        write_mapping(&server.client, task_id, "ses_x", "C:\\work").unwrap();
+        write_mapping(&server.client, task_id, "ses_x", "C:\\work", None).unwrap();
         let stub = Stub::start(vec![
             status_response(200, r#"{"data":{"id":"ses_x","outcome":"succeeded"}}"#),
             status_response(200, r#"{"data":[]}"#),
@@ -1633,7 +2457,7 @@ mod tests {
             TempRegistration::new("events-startup", &registration_json(&stub.url, "pw"));
         let recorder = RecorderSink::default();
 
-        resync_statuses(&recorder, &server.client, &temp.path);
+        resync_statuses(&recorder, &server.client, &temp.path, &test_attention());
 
         let payloads = recorder.0.lock().unwrap();
         assert_eq!(payloads.len(), 1);
@@ -1648,19 +2472,22 @@ mod tests {
     fn events_of_unmapped_sessions_never_reach_the_frontend() {
         let server = TestServer::start("events-filter-server");
         let (_, task_id) = server_twin(&server);
-        write_mapping(&server.client, task_id, "ses_x", "C:\\work").unwrap();
+        write_mapping(&server.client, task_id, "ses_x", "C:\\work", None).unwrap();
         let recorder = RecorderSink::default();
 
         // A frame of a session no card maps to, and a frame without a
-        // session at all: both dropped.
+        // session at all: both dropped. No frame here reaches the
+        // backfill branch, so the registration path stays unused.
+        let unused = std::path::Path::new("unused");
         let foreign = EventFrame::parse(
             r#"{"id":"evt_1","type":"session.execution.succeeded","data":{"sessionID":"ses_other"}}"#,
         )
         .unwrap();
-        forward_event(&recorder, &server.client, &foreign).unwrap();
+        let attention = test_attention();
+        forward_event(&recorder, &server.client, unused, &foreign, &attention, &Mutex::new(HashSet::new()), &AutoFollow::default()).unwrap();
         let anonymous =
             EventFrame::parse(r#"{"id":"evt_2","type":"global.disposed"}"#).unwrap();
-        forward_event(&recorder, &server.client, &anonymous).unwrap();
+        forward_event(&recorder, &server.client, unused, &anonymous, &attention, &Mutex::new(HashSet::new()), &AutoFollow::default()).unwrap();
         assert!(recorder.0.lock().unwrap().is_empty());
 
         // The mapped session's frame gets through, tagged with its task.
@@ -1668,7 +2495,7 @@ mod tests {
             r#"{"id":"evt_3","type":"permission.asked","data":{"id":"pr_1","sessionID":"ses_x","permission":"bash"}}"#,
         )
         .unwrap();
-        forward_event(&recorder, &server.client, &mapped).unwrap();
+        forward_event(&recorder, &server.client, unused, &mapped, &attention, &Mutex::new(HashSet::new()), &AutoFollow::default()).unwrap();
         let payloads = recorder.0.lock().unwrap();
         assert_eq!(payloads.len(), 1);
         assert_eq!(payloads[0]["kind"], json!("event"));
@@ -1703,6 +2530,729 @@ mod tests {
         // A disconnected channel ends the drain: the loop returns instead of
         // blocking on a receiver that can never deliver again.
         drain_until_stopped(&receiver, &stopper, |_| {});
+    }
+
+    // ---- the thread backfill ----
+
+    /// A recorded-shape history answer: a user message, an assistant
+    /// message with a reasoning part and a text part, and an idle
+    /// bookkeeping item — two of them survive the client's filter.
+    const THREAD_HISTORY: &str = r#"{"data":[
+        {"id":"msg_u1","time":{"created":100},"text":"go","type":"user"},
+        {"id":"msg_a1","time":{"created":200},"type":"assistant","content":[{"type":"reasoning","text":"thinking"},{"type":"text","text":"done"}]},
+        {"id":"msg_idle","time":{"created":300},"type":"idle","outcome":"succeeded"}
+    ]}"#;
+
+    /// The task's thread as the server stores it.
+    fn thread_of(server: &TestServer, task_id: i64) -> Vec<TaskMessageDto> {
+        let body = server
+            .client
+            .call("task_message_list", json!({ "task_id": task_id }))
+            .unwrap();
+        serde_json::from_value(body).unwrap()
+    }
+
+    #[test]
+    fn a_backfilled_thread_stores_the_history_once_and_repeats_are_noops() {
+        let server = TestServer::start("thread-backfill-server");
+        let (_, task_id) = server_twin(&server);
+        write_mapping(&server.client, task_id, "ses_x", "C:\\work", None).unwrap();
+        let stub = Stub::start(vec![status_response(200, THREAD_HISTORY)]);
+        let temp = TempRegistration::new(
+            "thread-backfill",
+            &registration_json(&stub.url, "pw"),
+        );
+
+        backfill_thread(&server.client, &temp.path, task_id, "ses_x").unwrap();
+        let thread = thread_of(&server, task_id);
+        // The user text and the assistant text part survive; the reasoning
+        // part and the idle item do not.
+        assert_eq!(
+            thread
+                .iter()
+                .map(|m| (m.id.as_str(), m.role.as_str(), m.text.as_str()))
+                .collect::<Vec<_>>(),
+            vec![("msg_u1", "user", "go"), ("msg_a1", "agent", "done")]
+        );
+        assert_eq!(thread[0].kind.as_deref(), Some("prompt"));
+        assert_eq!(thread[1].kind.as_deref(), Some("reply"));
+        assert_eq!(thread[0].session_id.as_deref(), Some("ses_x"));
+        assert_eq!(thread[1].created_at, 200);
+        // The wire: the history walk, ascending at the service's cap.
+        let requests = stub.requests();
+        assert_eq!(requests.len(), 1);
+        assert!(
+            requests[0]
+                .path
+                .starts_with("/api/session/ses_x/message?limit=200&order=asc"),
+            "unexpected path: {}",
+            requests[0].path
+        );
+
+        // The same history again: still one row per message.
+        let stub = Stub::start(vec![status_response(200, THREAD_HISTORY)]);
+        let temp = TempRegistration::new(
+            "thread-backfill-again",
+            &registration_json(&stub.url, "pw"),
+        );
+        backfill_thread(&server.client, &temp.path, task_id, "ses_x").unwrap();
+        assert_eq!(thread_of(&server, task_id).len(), 2);
+        stub.stop();
+    }
+
+    #[test]
+    fn a_dropped_connection_followed_by_the_backfill_loses_no_message_and_creates_no_duplicates() {
+        let server = TestServer::start("thread-gap-server");
+        let (_, task_id) = server_twin(&server);
+        write_mapping(&server.client, task_id, "ses_x", "C:\\work", None).unwrap();
+        // One stream batch: the run starts and ends on the mapped session,
+        // then the connection drops. The REST script answers, in arrival
+        // order: the ended frame's backfill history fetch, the resync's
+        // session state and permissions, and the Gap pass's history fetch.
+        let started =
+            r#"{"id":"evt_1","type":"session.execution.started","data":{"sessionID":"ses_x"}}"#;
+        let ended =
+            r#"{"id":"evt_2","type":"session.execution.succeeded","data":{"sessionID":"ses_x"}}"#;
+        let stub = MixedStub::start(
+            vec![vec![started.to_string(), ended.to_string()]],
+            vec![
+                status_response(200, THREAD_HISTORY),
+                status_response(200, r#"{"data":{"id":"ses_x"}}"#),
+                status_response(200, r#"{"data":[]}"#),
+                status_response(200, THREAD_HISTORY),
+            ],
+        );
+        let temp =
+            TempRegistration::new("thread-gap", &registration_json(&stub.url, "pw"));
+        let recorder = RecorderSink::default();
+        let (sender, receiver) = std::sync::mpsc::channel();
+        let handle = EventHandle::spawn(temp.path.clone(), sender);
+
+        let messages = collect_stream_messages(&receiver, 3);
+        assert_eq!(messages.len(), 3, "the stream never delivered");
+        for message in &messages {
+            match message {
+                StreamMessage::Event(frame) => {
+                    forward_event(
+                        &recorder,
+                        &server.client,
+                        &temp.path,
+                        frame,
+                        &test_attention(),
+                        &Mutex::new(HashSet::new()),
+                        &AutoFollow::default(),
+                    )
+                    .unwrap();
+                }
+                StreamMessage::Gap => {
+                    resync_statuses(&recorder, &server.client, &temp.path, &test_attention());
+                    backfill_threads(&server.client, &temp.path);
+                }
+            }
+        }
+        handle.stop();
+        stub.stop();
+
+        // The thread carries the session's messages exactly once: the ended
+        // frame's backfill and the Gap pass both wrote them, and the upsert
+        // kept one row per message id.
+        let thread = thread_of(&server, task_id);
+        assert_eq!(
+            thread.iter().map(|m| m.id.as_str()).collect::<Vec<_>>(),
+            vec!["msg_u1", "msg_a1"]
+        );
+    }
+
+    #[test]
+    fn an_unreachable_history_fails_the_call_and_the_pass_moves_on() {
+        let server = TestServer::start("thread-backfill-fail-server");
+        let (_, task_id) = server_twin(&server);
+        write_mapping(&server.client, task_id, "ses_x", "C:\\work", None).unwrap();
+        let stub = Stub::start(vec![status_response(500, "")]);
+        let temp =
+            TempRegistration::new("thread-backfill-fail", &registration_json(&stub.url, "pw"));
+
+        // The single-session call surfaces the failure...
+        assert!(backfill_thread(&server.client, &temp.path, task_id, "ses_x").is_err());
+        // ...while the all-sessions pass swallows it and leaves the thread
+        // empty — one bad session must not stop the others.
+        backfill_threads(&server.client, &temp.path);
+        assert!(thread_of(&server, task_id).is_empty());
+        stub.stop();
+    }
+
+    // ---- the follow-up send and the dispatch prompt persistence ----
+
+    #[test]
+    fn a_follow_up_sends_first_and_persists_second() {
+        let workdir = real_dir("follow-up-dir");
+        let server = TestServer::start("follow-up-server");
+        let (_project_id, task_id) = server_task_with(&server, &workdir);
+        write_mapping(&server.client, task_id, "ses_idle", &workdir, None).unwrap();
+        let stub = Stub::start(vec![status_response(200, PROMPTED)]);
+        let temp =
+            TempRegistration::new("follow-up", &registration_json(&stub.url, "pw"));
+
+        send_follow_up(&server.client, &temp.path, task_id, "next step", &test_attention()).unwrap();
+
+        // The send went to the latest mapped session with a fresh id...
+        let requests = stub.requests();
+        assert_eq!(requests.len(), 1);
+        assert_eq!(requests[0].path, "/api/session/ses_idle/prompt");
+        let body: serde_json::Value = serde_json::from_slice(&requests[0].body).unwrap();
+        assert_eq!(body["text"], serde_json::json!("next step"));
+        let message_id = body["id"].as_str().unwrap().to_string();
+        assert!(message_id.starts_with("msg_"));
+        // ...and the thread carries it under that id, in the session.
+        let thread = thread_of(&server, task_id);
+        assert_eq!(thread.len(), 1);
+        assert_eq!(thread[0].id, message_id);
+        assert_eq!(thread[0].role, "user");
+        assert_eq!(thread[0].kind.as_deref(), Some("prompt"));
+        assert_eq!(thread[0].text, "next step");
+        assert_eq!(thread[0].session_id.as_deref(), Some("ses_idle"));
+        stub.stop();
+    }
+
+    #[test]
+    fn an_undeliverable_follow_up_leaves_the_thread_unchanged() {
+        let workdir = real_dir("follow-up-undeliverable-dir");
+        let server = TestServer::start("follow-up-undeliverable-server");
+        let (_project_id, task_id) = server_task_with(&server, &workdir);
+        write_mapping(&server.client, task_id, "ses_idle", &workdir, None).unwrap();
+        let stub = Stub::start(vec![status_response(500, "")]);
+        let temp = TempRegistration::new(
+            "follow-up-undeliverable",
+            &registration_json(&stub.url, "pw"),
+        );
+
+        // The send fails: the error surfaces and nothing enters the thread —
+        // send first, persist second.
+        let error = send_follow_up(&server.client, &temp.path, task_id, "next step", &test_attention()).unwrap_err();
+        assert!(!error.is_empty());
+        assert!(thread_of(&server, task_id).is_empty());
+        assert_eq!(stub.request_count(), 1);
+        stub.stop();
+    }
+
+    #[test]
+    fn a_lost_session_recreates_unseeded_on_the_next_follow_up() {
+        let workdir = real_dir("follow-up-lost-dir");
+        let server = TestServer::start("follow-up-lost-server");
+        let (_project_id, task_id) = server_task_with(&server, &workdir);
+        // The mapped session is gone from the service: the first answer is
+        // the 404, then the fresh session's create and the re-send.
+        write_mapping(&server.client, task_id, "ses_gone", &workdir, None).unwrap();
+        let stub = Stub::start(vec![
+            status_response(404, ""),
+            status_response(200, CREATED),
+            status_response(200, PROMPTED),
+        ]);
+        let temp =
+            TempRegistration::new("follow-up-lost", &registration_json(&stub.url, "pw"));
+
+        send_follow_up(&server.client, &temp.path, task_id, "next step", &test_attention()).unwrap();
+
+        let requests = stub.requests();
+        assert_eq!(requests.len(), 3);
+        assert_eq!(requests[0].path, "/api/session/ses_gone/prompt");
+        // The fresh session is created in the project's working directory —
+        // unseeded: no history fetch, no seeding call, ever.
+        assert_eq!(requests[1].path, "/api/session");
+        let body: serde_json::Value = serde_json::from_slice(&requests[1].body).unwrap();
+        assert_eq!(
+            body,
+            serde_json::json!({ "location": { "directory": workdir } })
+        );
+        assert_eq!(requests[2].path, "/api/session/ses_new/prompt");
+        // The mapping moved to the fresh session...
+        let mapping = read_mapping(&server.client, task_id).unwrap().unwrap();
+        assert_eq!(mapping.session_id, "ses_new");
+        assert_eq!(mapping.directory, workdir);
+        // A follow-up-created session was not dispatched from a phase status.
+        assert_eq!(mapping.dispatch_status, None);
+        // ...and the follow-up is stored under the fresh session's id.
+        let thread = thread_of(&server, task_id);
+        assert_eq!(thread.len(), 1);
+        assert_eq!(thread[0].session_id.as_deref(), Some("ses_new"));
+        stub.stop();
+    }
+
+    #[test]
+    fn a_follow_up_without_a_session_is_refused() {
+        let server = TestServer::start("follow-up-nosession-server");
+        let (_project_id, task_id) = server_twin(&server);
+        let stub = Stub::start(vec![]);
+        let temp =
+            TempRegistration::new("follow-up-nosession", &registration_json(&stub.url, "pw"));
+
+        let error = send_follow_up(&server.client, &temp.path, task_id, "next step", &test_attention()).unwrap_err();
+        assert_eq!(error, "this task has no OpenCode session");
+        // Nothing was sent: the service was never called.
+        assert_eq!(stub.request_count(), 0);
+        stub.stop();
+    }
+
+    // ---- the ask lifecycle's answer route ----
+
+    /// A pending ask question on the task, appended through the server API;
+    /// its id comes back for the answer call.
+    fn ask_question_of(server: &TestServer, task_id: i64, text: &str) -> String {
+        let created: TaskMessageDto = serde_json::from_value(
+            server
+                .client
+                .call(
+                    "task_message_append",
+                    json!({
+                        "task_id": task_id,
+                        "role": "agent",
+                        "kind": "ask_question",
+                        "text": text,
+                    }),
+                )
+                .unwrap(),
+        )
+        .unwrap();
+        created.id
+    }
+
+    fn question_row(server: &TestServer, id: &str) -> TaskMessageDto {
+        serde_json::from_value(
+            server
+                .client
+                .call("task_message_get", json!({ "id": id }))
+                .unwrap(),
+        )
+        .unwrap()
+    }
+
+    fn append_prompt_of(server: &TestServer, task_id: i64, text: &str) {
+        server
+            .client
+            .call(
+                "task_message_append",
+                json!({ "task_id": task_id, "role": "user", "kind": "prompt", "text": text }),
+            )
+            .unwrap();
+    }
+
+    #[test]
+    fn an_answer_goes_out_through_the_follow_up_route_and_marks_the_question() {
+        let workdir = real_dir("answer-dir");
+        let server = TestServer::start("answer-server");
+        let (_project_id, task_id) = server_task_with(&server, &workdir);
+        write_mapping(&server.client, task_id, "ses_x", &workdir, None).unwrap();
+        let question_id = ask_question_of(&server, task_id, "Which roses?");
+        let stub = Stub::start(vec![status_response(200, PROMPTED)]);
+        let temp = TempRegistration::new("answer", &registration_json(&stub.url, "pw"));
+
+        answer_question(
+            &server.client,
+            &temp.path,
+            &question_id,
+            "the red ones",
+            &test_attention(),
+        )
+        .unwrap();
+
+        // The answer went to the latest mapped session as a follow-up...
+        let requests = stub.requests();
+        assert_eq!(requests.len(), 1);
+        assert_eq!(requests[0].path, "/api/session/ses_x/prompt");
+        let body: serde_json::Value = serde_json::from_slice(&requests[0].body).unwrap();
+        assert_eq!(body["text"], serde_json::json!("the red ones"));
+        // ...the question is no longer pending...
+        let thread = thread_of(&server, task_id);
+        let question = thread.iter().find(|m| m.id == question_id).unwrap();
+        assert!(question.answered_at.is_some());
+        // ...and the thread carries the answer under a fresh prompt id.
+        assert_eq!(thread.len(), 2);
+        let prompt = thread.iter().find(|m| m.id != question_id).unwrap();
+        assert_eq!(prompt.role, "user");
+        assert_eq!(prompt.kind.as_deref(), Some("prompt"));
+        assert_eq!(prompt.text, "the red ones");
+        stub.stop();
+    }
+
+    #[test]
+    fn an_undeliverable_answer_leaves_the_question_pending() {
+        let workdir = real_dir("answer-undeliverable-dir");
+        let server = TestServer::start("answer-undeliverable-server");
+        let (_project_id, task_id) = server_task_with(&server, &workdir);
+        write_mapping(&server.client, task_id, "ses_x", &workdir, None).unwrap();
+        let question_id = ask_question_of(&server, task_id, "Which roses?");
+        let stub = Stub::start(vec![status_response(500, "")]);
+        let temp = TempRegistration::new("answer-undeliverable", &registration_json(&stub.url, "pw"));
+
+        // The send fails: the error surfaces and the marking never ran —
+        // the question stays pending for a retry.
+        let error = answer_question(
+            &server.client,
+            &temp.path,
+            &question_id,
+            "the red ones",
+            &test_attention(),
+        )
+        .unwrap_err();
+        assert!(!error.is_empty());
+        let thread = thread_of(&server, task_id);
+        assert_eq!(thread.len(), 1);
+        assert_eq!(thread[0].answered_at, None);
+        stub.stop();
+    }
+
+    #[test]
+    fn an_answer_to_a_question_that_is_not_pending_is_refused_before_sending() {
+        let server = TestServer::start("answer-not-pending-server");
+        let (_project_id, task_id) = server_twin(&server);
+        let stub = Stub::start(vec![]);
+        let temp =
+            TempRegistration::new("answer-not-pending", &registration_json(&stub.url, "pw"));
+
+        // An already-answered question...
+        let question_id = ask_question_of(&server, task_id, "Which roses?");
+        server.client
+            .call("task_message_mark_answered", json!({ "id": question_id }))
+            .unwrap();
+        let error = answer_question(
+            &server.client,
+            &temp.path,
+            &question_id,
+            "late",
+            &test_attention(),
+        )
+        .unwrap_err();
+        assert!(error.contains("not awaiting"), "unexpected error: {error}");
+        // ...a row that never was a question...
+        let prompt: TaskMessageDto = serde_json::from_value(
+            server
+                .client
+                .call(
+                    "task_message_append",
+                    json!({ "task_id": task_id, "role": "user", "kind": "prompt", "text": "go" }),
+                )
+                .unwrap(),
+        )
+        .unwrap();
+        let error = answer_question(
+            &server.client,
+            &temp.path,
+            &prompt.id,
+            "go",
+            &test_attention(),
+        )
+        .unwrap_err();
+        assert!(error.contains("not awaiting"), "unexpected error: {error}");
+        // ...and an unknown id.
+        let error = answer_question(
+            &server.client,
+            &temp.path,
+            "nope",
+            "x",
+            &test_attention(),
+        )
+        .unwrap_err();
+        assert!(error.contains("no longer exists"), "unexpected error: {error}");
+        // Nothing was sent: the service was never called.
+        assert_eq!(stub.request_count(), 0);
+        stub.stop();
+    }
+
+    #[test]
+    fn a_delivered_composer_follow_up_resolves_all_pending_asks() {
+        let workdir = real_dir("follow-up-asks-dir");
+        let server = TestServer::start("follow-up-asks-server");
+        let (_project_id, task_id) = server_task_with(&server, &workdir);
+        write_mapping(&server.client, task_id, "ses_idle", &workdir, None).unwrap();
+        let first = ask_question_of(&server, task_id, "Which roses?");
+        let second = ask_question_of(&server, task_id, "Which pot?");
+        let stub = Stub::start(vec![status_response(200, PROMPTED)]);
+        let temp =
+            TempRegistration::new("follow-up-asks", &registration_json(&stub.url, "pw"));
+
+        send_follow_up(
+            &server.client,
+            &temp.path,
+            task_id,
+            "the red ones",
+            &test_attention(),
+        )
+        .unwrap();
+
+        assert!(question_row(&server, &first).answered_at.is_some());
+        assert!(question_row(&server, &second).answered_at.is_some());
+        stub.stop();
+    }
+
+    #[test]
+    fn a_fresh_session_follow_up_resolves_pending_asks() {
+        let workdir = real_dir("follow-up-fresh-asks-dir");
+        let server = TestServer::start("follow-up-fresh-asks-server");
+        let (_project_id, task_id) = server_task_with(&server, &workdir);
+        write_mapping(&server.client, task_id, "ses_gone", &workdir, None).unwrap();
+        let question = ask_question_of(&server, task_id, "Which roses?");
+        let stub = Stub::start(vec![
+            status_response(404, ""),
+            status_response(200, CREATED),
+            status_response(200, PROMPTED),
+        ]);
+        let temp = TempRegistration::new(
+            "follow-up-fresh-asks",
+            &registration_json(&stub.url, "pw"),
+        );
+
+        send_follow_up(
+            &server.client,
+            &temp.path,
+            task_id,
+            "the red ones",
+            &test_attention(),
+        )
+        .unwrap();
+
+        assert!(question_row(&server, &question).answered_at.is_some());
+        stub.stop();
+    }
+
+    #[test]
+    fn an_undeliverable_composer_follow_up_keeps_pending_asks() {
+        let workdir = real_dir("follow-up-fail-asks-dir");
+        let server = TestServer::start("follow-up-fail-asks-server");
+        let (_project_id, task_id) = server_task_with(&server, &workdir);
+        write_mapping(&server.client, task_id, "ses_idle", &workdir, None).unwrap();
+        let question = ask_question_of(&server, task_id, "Which roses?");
+        let stub = Stub::start(vec![status_response(500, "")]);
+        let temp = TempRegistration::new(
+            "follow-up-fail-asks",
+            &registration_json(&stub.url, "pw"),
+        );
+
+        let error = send_follow_up(
+            &server.client,
+            &temp.path,
+            task_id,
+            "the red ones",
+            &test_attention(),
+        )
+        .unwrap_err();
+        assert!(!error.is_empty());
+        assert_eq!(question_row(&server, &question).answered_at, None);
+        stub.stop();
+    }
+
+    #[test]
+    fn an_answer_control_resolves_every_pending_question() {
+        let workdir = real_dir("answer-all-dir");
+        let server = TestServer::start("answer-all-server");
+        let (_project_id, task_id) = server_task_with(&server, &workdir);
+        write_mapping(&server.client, task_id, "ses_x", &workdir, None).unwrap();
+        let older = ask_question_of(&server, task_id, "Which roses?");
+        let newer = ask_question_of(&server, task_id, "Which pot?");
+        let stub = Stub::start(vec![status_response(200, PROMPTED)]);
+        let temp = TempRegistration::new("answer-all", &registration_json(&stub.url, "pw"));
+
+        answer_question(
+            &server.client,
+            &temp.path,
+            &newer,
+            "the big one",
+            &test_attention(),
+        )
+        .unwrap();
+
+        assert!(question_row(&server, &older).answered_at.is_some());
+        assert!(question_row(&server, &newer).answered_at.is_some());
+        stub.stop();
+    }
+
+    #[test]
+    fn a_successful_dispatch_resolves_pending_asks() {
+        let workdir = real_dir("dispatch-asks-dir");
+        let server = TestServer::start("dispatch-asks-server");
+        let (_project_id, task_id) = server_task_with(&server, &workdir);
+        let question = ask_question_of(&server, task_id, "Which roses?");
+        let stub = Stub::start(vec![
+            status_response(200, CREATED),
+            status_response(200, PROMPTED),
+        ]);
+        let temp = TempRegistration::new("dispatch-asks", &registration_json(&stub.url, "pw"));
+        let registry = Mutex::new(HashSet::new());
+
+        dispatch(
+            &server.client,
+            &temp.path,
+            task_id,
+            "Apply task T-7",
+            &test_attention(),
+            &registry,
+        )
+        .unwrap();
+
+        assert!(question_row(&server, &question).answered_at.is_some());
+        stub.stop();
+    }
+
+    #[test]
+    fn a_failed_dispatch_keeps_pending_asks() {
+        let server = TestServer::start("dispatch-fail-asks-server");
+        let (_project_id, task_id) = server_task_with(&server, "");
+        let question = ask_question_of(&server, task_id, "Which roses?");
+        let stub = Stub::start(vec![]);
+        let temp =
+            TempRegistration::new("dispatch-fail-asks", &registration_json(&stub.url, "pw"));
+        let registry = Mutex::new(HashSet::new());
+
+        let error = dispatch(
+            &server.client,
+            &temp.path,
+            task_id,
+            "text",
+            &test_attention(),
+            &registry,
+        )
+        .unwrap_err();
+        assert!(error.contains("working directory"), "unexpected error: {error}");
+        assert_eq!(question_row(&server, &question).answered_at, None);
+        assert_eq!(stub.request_count(), 0);
+        stub.stop();
+    }
+
+    #[test]
+    fn interrupt_resolves_pending_asks_and_clears_the_attention_observation() {
+        let server = TestServer::start("interrupt-asks-server");
+        let (project_id, task_id) = server_twin(&server);
+        write_mapping(&server.client, task_id, "ses_run", "C:\\work", None).unwrap();
+        set_integration_enabled(&server.client, true).unwrap();
+        let (attention, sink) = attention_with_sink();
+        let first = ask_question_of(&server, task_id, "Which roses?");
+        sync_attention(&server.client, &attention, SyncMode::Baseline);
+        assert_eq!(attention.snapshot().total, 0);
+        assert!(sink.events().is_empty());
+        let stub = Stub::start(vec![status_response(200, INTERRUPTED)]);
+        let temp =
+            TempRegistration::new("interrupt-asks", &registration_json(&stub.url, "pw"));
+
+        interrupt(&server.client, &temp.path, task_id, &attention).unwrap();
+
+        assert!(question_row(&server, &first).answered_at.is_some());
+        // The observation was cleared: a new ask qualifies as a fresh
+        // transition into waiting instead of looking already pending.
+        let _ = ask_question_of(&server, task_id, "Which pot?");
+        sync_attention(&server.client, &attention, SyncMode::Live);
+        let snapshot = attention.snapshot();
+        assert_eq!(snapshot.total, 1);
+        assert_eq!(snapshot.counts.get(&project_id.to_string()), Some(&1));
+        assert_eq!(sink.events().len(), 1);
+        stub.stop();
+    }
+
+    #[test]
+    fn a_failed_interrupt_keeps_pending_asks() {
+        let server = TestServer::start("interrupt-fail-asks-server");
+        let (_project_id, task_id) = server_twin(&server);
+        write_mapping(&server.client, task_id, "ses_run", "C:\\work", None).unwrap();
+        let question = ask_question_of(&server, task_id, "Which roses?");
+        let stub = Stub::start(vec![status_response(500, "")]);
+        let temp =
+            TempRegistration::new("interrupt-fail-asks", &registration_json(&stub.url, "pw"));
+
+        let error = interrupt(&server.client, &temp.path, task_id, &test_attention())
+            .unwrap_err();
+        assert!(!error.is_empty());
+        assert_eq!(question_row(&server, &question).answered_at, None);
+        stub.stop();
+    }
+
+    #[test]
+    fn agent_statuses_heals_stale_asks_and_keeps_latest_waiting() {
+        let server = TestServer::start("dispatch-statuses-heal-server");
+        let (_project_id, task_id) = server_twin(&server);
+        write_mapping(&server.client, task_id, "ses_run", "C:\\work", None).unwrap();
+        let stale = ask_question_of(&server, task_id, "Which roses?");
+        append_prompt_of(&server, task_id, "follow-up");
+        let stub = Stub::start(vec![
+            status_response(200, r#"{"data":{"id":"ses_run"}}"#),
+            status_response(200, r#"{"data":[]}"#),
+            status_response(200, r#"{"data":{"id":"ses_run"}}"#),
+            status_response(200, r#"{"data":[]}"#),
+            status_response(200, r#"{"data":{"id":"ses_run"}}"#),
+            status_response(200, r#"{"data":[]}"#),
+        ]);
+        let temp = TempRegistration::new(
+            "dispatch-statuses-heal",
+            &registration_json(&stub.url, "pw"),
+        );
+
+        // A stale ask followed by a delivered prompt no longer keeps the task
+        // waiting after a status read.
+        let statuses = agent_statuses(&server.client, &temp.path).unwrap();
+        assert!(!statuses[0].pending_question);
+        assert!(question_row(&server, &stale).answered_at.is_some());
+
+        // A genuinely latest unanswered question still keeps it waiting.
+        let latest = ask_question_of(&server, task_id, "Which pot?");
+        let statuses = agent_statuses(&server.client, &temp.path).unwrap();
+        assert!(statuses[0].pending_question);
+        assert_eq!(question_row(&server, &latest).answered_at, None);
+
+        // The task-scoped operation resolves the genuinely latest question.
+        let resolved: usize = serde_json::from_value(
+            server
+                .client
+                .call("task_message_resolve_asks", json!({ "task_id": task_id }))
+                .unwrap(),
+        )
+        .unwrap();
+        assert_eq!(resolved, 1);
+        let statuses = agent_statuses(&server.client, &temp.path).unwrap();
+        assert!(!statuses[0].pending_question);
+        stub.stop();
+    }
+
+    #[test]
+    fn a_twice_dispatched_thread_starts_with_the_first_prompt_and_carries_both_ids() {
+        let workdir = real_dir("dispatch-thread-dir");
+        let server = TestServer::start("dispatch-thread-server");
+        let (_project_id, task_id) = server_task_with(&server, &workdir);
+        // Every execute opens its own session: two creates, two prompts.
+        let stub = Stub::start(vec![
+            status_response(200, r#"{"data":{"id":"ses_a"}}"#),
+            status_response(200, PROMPTED),
+            status_response(200, r#"{"data":{"id":"ses_b"}}"#),
+            status_response(200, PROMPTED),
+        ]);
+        let temp =
+            TempRegistration::new("dispatch-thread", &registration_json(&stub.url, "pw"));
+        let registry = Mutex::new(HashSet::new());
+
+        // The two executes land in two different sessions: the thread's
+        // message zero is the first execute's prompt, the second appends its
+        // own under the second session.
+        dispatch(&server.client, &temp.path, task_id, "first", &test_attention(), &registry).unwrap();
+        dispatch(&server.client, &temp.path, task_id, "second", &test_attention(), &registry).unwrap();
+
+        let prompt_ids: Vec<String> = stub
+            .requests()
+            .iter()
+            .filter(|request| request.path.ends_with("/prompt"))
+            .map(|request| {
+                let body: serde_json::Value = serde_json::from_slice(&request.body).unwrap();
+                body["id"].as_str().unwrap().to_string()
+            })
+            .collect();
+        let thread = thread_of(&server, task_id);
+        assert_eq!(thread.len(), 2);
+        assert_eq!(thread[0].text, "first");
+        assert_eq!(thread[0].id, prompt_ids[0]);
+        assert_eq!(thread[1].text, "second");
+        assert_eq!(thread[1].id, prompt_ids[1]);
+        assert_eq!(thread[0].role, "user");
+        assert_eq!(thread[1].role, "user");
+        assert_eq!(thread[0].kind.as_deref(), Some("prompt"));
+        assert_eq!(thread[1].kind.as_deref(), Some("prompt"));
+        assert_eq!(thread[0].session_id.as_deref(), Some("ses_a"));
+        assert_eq!(thread[1].session_id.as_deref(), Some("ses_b"));
+        stub.stop();
     }
 
     // ---- the integration settings ----
@@ -2157,5 +3707,1391 @@ mod tests {
         // Reaching the assertion at all is the proof: the re-entered hook
         // found the mutex free and the decision ran without a deadlock.
         assert!(slot.lock().unwrap().is_none());
+    }
+
+    // ---- attention tracking wiring ----
+
+    #[test]
+    fn manual_stop_interruption_is_silent_while_service_interruption_counts() {
+        let server = TestServer::start("attention-stop-server");
+        let (project_id, task_id) = server_twin(&server);
+        let second = server_task(&server, project_id);
+        write_mapping(&server.client, task_id, "ses_stop", "C:\\work", None).unwrap();
+        write_mapping(&server.client, second, "ses_svc", "C:\\work", None).unwrap();
+        let stub = Stub::start(vec![
+            status_response(200, INTERRUPTED),
+            status_response(200, r#"{"data":[]}"#),
+            status_response(200, r#"{"data":[]}"#),
+        ]);
+        let temp = TempRegistration::new(
+            "attention-stop",
+            &registration_json(&stub.url, "pw"),
+        );
+        let (attention, sink) = attention_with_sink();
+        let recorder = RecorderSink::default();
+
+        interrupt(&server.client, &temp.path, task_id, &attention).unwrap();
+        let stopped = EventFrame::parse(
+            r#"{"id":"evt_1","type":"session.execution.interrupted","data":{"sessionID":"ses_stop"}}"#,
+        )
+        .unwrap();
+        forward_event(&recorder, &server.client, &temp.path, &stopped, &attention, &Mutex::new(HashSet::new()), &AutoFollow::default()).unwrap();
+        assert_eq!(attention.snapshot().total, 0);
+        assert!(sink.events().is_empty(), "manual STOP must not chime");
+
+        // A service-initiated interruption of another session counts.
+        let service = EventFrame::parse(
+            r#"{"id":"evt_2","type":"session.execution.interrupted","data":{"sessionID":"ses_svc"}}"#,
+        )
+        .unwrap();
+        forward_event(&recorder, &server.client, &temp.path, &service, &attention, &Mutex::new(HashSet::new()), &AutoFollow::default()).unwrap();
+        let snapshot = attention.snapshot();
+        assert_eq!(snapshot.total, 1);
+        assert_eq!(snapshot.counts.get(&project_id.to_string()), Some(&1));
+        let events = sink.events();
+        assert_eq!(events.len(), 1);
+        assert!(events[0].chime);
+        stub.stop();
+    }
+
+    #[test]
+    fn delete_cleanup_interruptions_do_not_add_attention() {
+        let server = TestServer::start("attention-delete-task-server");
+        let (_project_id, task_id) = server_twin(&server);
+        write_mapping(&server.client, task_id, "ses_del", "C:\\work", None).unwrap();
+        let stub = Stub::start(vec![
+            status_response(200, INTERRUPTED),
+            status_response(200, r#"{"data":[]}"#),
+        ]);
+        let temp = TempRegistration::new(
+            "attention-delete-task",
+            &registration_json(&stub.url, "pw"),
+        );
+        let (attention, sink) = attention_with_sink();
+        let recorder = RecorderSink::default();
+        before_task_delete(&server.client, &temp.path, task_id, &attention);
+        let frame = EventFrame::parse(
+            r#"{"id":"evt_1","type":"session.execution.interrupted","data":{"sessionID":"ses_del"}}"#,
+        )
+        .unwrap();
+        forward_event(&recorder, &server.client, &temp.path, &frame, &attention, &Mutex::new(HashSet::new()), &AutoFollow::default()).unwrap();
+        assert_eq!(attention.snapshot().total, 0);
+        assert!(sink.events().is_empty());
+        stub.stop();
+    }
+
+    #[test]
+    fn delete_cleanup_of_a_project_does_not_add_attention() {
+        let server = TestServer::start("attention-delete-project-server");
+        let (project_id, first) = server_twin(&server);
+        let second = server_task(&server, project_id);
+        write_mapping(&server.client, first, "ses_a", "C:\\work", None).unwrap();
+        write_mapping(&server.client, second, "ses_b", "C:\\work", None).unwrap();
+        let stub = Stub::start(vec![
+            status_response(200, INTERRUPTED),
+            status_response(200, INTERRUPTED),
+            status_response(200, r#"{"data":[]}"#),
+            status_response(200, r#"{"data":[]}"#),
+        ]);
+        let temp = TempRegistration::new(
+            "attention-delete-project",
+            &registration_json(&stub.url, "pw"),
+        );
+        let (attention, sink) = attention_with_sink();
+        let recorder = RecorderSink::default();
+        before_project_delete(&server.client, &temp.path, project_id, &attention);
+        for (event_id, session) in [("evt_a", "ses_a"), ("evt_b", "ses_b")] {
+            let frame = EventFrame::parse(&format!(
+                r#"{{"id":"{event_id}","type":"session.execution.interrupted","data":{{"sessionID":"{session}"}}}}"#
+            ))
+            .unwrap();
+            forward_event(&recorder, &server.client, &temp.path, &frame, &attention, &Mutex::new(HashSet::new()), &AutoFollow::default()).unwrap();
+        }
+        assert_eq!(attention.snapshot().total, 0);
+        assert!(sink.events().is_empty());
+        stub.stop();
+    }
+
+    #[test]
+    fn live_terminal_frame_chimes_once_and_duplicate_frames_are_silent() {
+        let server = TestServer::start("attention-live-server");
+        let (project_id, task_id) = server_twin(&server);
+        write_mapping(&server.client, task_id, "ses_x", "C:\\work", None).unwrap();
+        let stub = Stub::start(vec![
+            status_response(200, r#"{"data":[]}"#),
+            status_response(200, r#"{"data":[]}"#),
+        ]);
+        let temp = TempRegistration::new(
+            "attention-live",
+            &registration_json(&stub.url, "pw"),
+        );
+        let (attention, sink) = attention_with_sink();
+        let recorder = RecorderSink::default();
+        let succeeded = EventFrame::parse(
+            r#"{"id":"evt_1","type":"session.execution.succeeded","data":{"sessionID":"ses_x"}}"#,
+        )
+        .unwrap();
+        forward_event(&recorder, &server.client, &temp.path, &succeeded, &attention, &Mutex::new(HashSet::new()), &AutoFollow::default()).unwrap();
+        forward_event(&recorder, &server.client, &temp.path, &succeeded, &attention, &Mutex::new(HashSet::new()), &AutoFollow::default()).unwrap();
+        let snapshot = attention.snapshot();
+        assert_eq!(snapshot.total, 1);
+        assert_eq!(snapshot.counts.get(&project_id.to_string()), Some(&1));
+        let events = sink.events();
+        assert_eq!(events.len(), 1, "a repeated terminal frame adds nothing");
+        assert!(events[0].chime);
+        assert_eq!(recorder.0.lock().unwrap().len(), 2, "fan-out is unchanged");
+
+        // A frame of an unmapped session is ignored by the tracker.
+        let foreign = EventFrame::parse(
+            r#"{"id":"evt_2","type":"session.execution.succeeded","data":{"sessionID":"ses_other"}}"#,
+        )
+        .unwrap();
+        forward_event(&recorder, &server.client, &temp.path, &foreign, &attention, &Mutex::new(HashSet::new()), &AutoFollow::default()).unwrap();
+        assert_eq!(attention.snapshot().total, 1);
+        assert_eq!(sink.events().len(), 1);
+        stub.stop();
+    }
+
+    #[test]
+    fn startup_resync_with_succeeded_waiting_and_pending_ask_is_silent() {
+        let server = TestServer::start("attention-resync-server");
+        let (_, task_id) = server_twin(&server);
+        write_mapping(&server.client, task_id, "ses_y", "C:\\work", None).unwrap();
+        let _: TaskMessageDto = serde_json::from_value(
+            server
+                .client
+                .call(
+                    "task_message_append",
+                    json!({
+                        "task_id": task_id,
+                        "role": "agent",
+                        "kind": "ask_question",
+                        "text": "Which roses?",
+                    }),
+                )
+                .unwrap(),
+        )
+        .unwrap();
+        let stub = Stub::start(vec![
+            status_response(200, r#"{"data":{"id":"ses_y"}}"#),
+            status_response(
+                200,
+                r#"{"data":[{"id":"perm_1","sessionID":"ses_y","action":"bash","resources":["git push"],"message":null}]}"#,
+            ),
+            status_response(200, r#"{"data":{"id":"ses_y"}}"#),
+            status_response(
+                200,
+                r#"{"data":[{"id":"perm_1","sessionID":"ses_y","action":"bash","resources":["git push"],"message":null}]}"#,
+            ),
+        ]);
+        let temp = TempRegistration::new(
+            "attention-resync",
+            &registration_json(&stub.url, "pw"),
+        );
+        let (attention, sink) = attention_with_sink();
+        let recorder = RecorderSink::default();
+
+        resync_statuses(&recorder, &server.client, &temp.path, &attention);
+        assert_eq!(attention.snapshot().total, 0);
+        assert!(sink.events().is_empty());
+
+        // A duplicate waiting frame and a repeat status push add nothing.
+        let permission = EventFrame::parse(
+            r#"{"id":"evt_p","type":"permission.asked","data":{"id":"perm_1","sessionID":"ses_y"}}"#,
+        )
+        .unwrap();
+        forward_event(&recorder, &server.client, &temp.path, &permission, &attention, &Mutex::new(HashSet::new()), &AutoFollow::default()).unwrap();
+        resync_statuses(&recorder, &server.client, &temp.path, &attention);
+        assert_eq!(attention.snapshot().total, 0);
+        assert!(sink.events().is_empty());
+        stub.stop();
+
+        // A succeeded snapshot recorded at startup also stays silent when the
+        // same terminal frame repeats.
+        let server = TestServer::start("attention-resync-succeeded-server");
+        let (_, task_id) = server_twin(&server);
+        write_mapping(&server.client, task_id, "ses_z", "C:\\work", None).unwrap();
+        let stub = Stub::start(vec![
+            status_response(200, r#"{"data":{"id":"ses_z","outcome":"succeeded"}}"#),
+            status_response(200, r#"{"data":[]}"#),
+            status_response(200, r#"{"data":[]}"#),
+        ]);
+        let temp = TempRegistration::new(
+            "attention-resync-succeeded",
+            &registration_json(&stub.url, "pw"),
+        );
+        let (attention, sink) = attention_with_sink();
+        let recorder = RecorderSink::default();
+        resync_statuses(&recorder, &server.client, &temp.path, &attention);
+        assert_eq!(attention.snapshot().total, 0);
+        let repeated = EventFrame::parse(
+            r#"{"id":"evt_z","type":"session.execution.succeeded","data":{"sessionID":"ses_z"}}"#,
+        )
+        .unwrap();
+        forward_event(&recorder, &server.client, &temp.path, &repeated, &attention, &Mutex::new(HashSet::new()), &AutoFollow::default()).unwrap();
+        assert_eq!(attention.snapshot().total, 0);
+        assert!(sink.events().is_empty());
+        stub.stop();
+    }
+
+    #[test]
+    fn attention_sync_handles_ask_lifecycle_and_project_pruning() {
+        let server = TestServer::start("attention-sync-server");
+        let project_id = server_project(&server, "Garden");
+        let task_id = server_task(&server, project_id);
+        let unmapped_task = server_task(&server, project_id);
+        write_mapping(&server.client, task_id, "ses_1", "C:\\work", None).unwrap();
+        set_integration_enabled(&server.client, true).unwrap();
+        let (attention, sink) = attention_with_sink();
+
+        // An ask already pending at baseline is silent.
+        let first_question = ask_question_of(&server, task_id, "Which roses?");
+        sync_attention(&server.client, &attention, SyncMode::Baseline);
+        assert_eq!(attention.snapshot().total, 0);
+        assert!(sink.events().is_empty());
+
+        // Steady live round with the same pending ask: silent.
+        sync_attention(&server.client, &attention, SyncMode::Live);
+        assert!(sink.events().is_empty());
+
+        // Answering clears the observation flag even though marking the
+        // question answered leaves the revision alone.
+        let stub = Stub::start(vec![status_response(200, PROMPTED)]);
+        let temp = TempRegistration::new(
+            "attention-sync-answer",
+            &registration_json(&stub.url, "pw"),
+        );
+        answer_question(
+            &server.client,
+            &temp.path,
+            &first_question,
+            "The red ones",
+            &attention,
+        )
+        .unwrap();
+        stub.stop();
+
+        // An ask on an unmapped task is ignored.
+        let _ = ask_question_of(&server, unmapped_task, "Unmapped?");
+        sync_attention(&server.client, &attention, SyncMode::Live);
+        assert_eq!(attention.snapshot().total, 0);
+        assert!(sink.events().is_empty());
+
+        // A new ask after the answer counts once.
+        let _ = ask_question_of(&server, task_id, "Which pot?");
+        sync_attention(&server.client, &attention, SyncMode::Live);
+        let snapshot = attention.snapshot();
+        assert_eq!(snapshot.total, 1);
+        assert_eq!(snapshot.counts.get(&project_id.to_string()), Some(&1));
+        let events = sink.events();
+        assert_eq!(events.len(), 1);
+        assert!(events[0].chime);
+
+        // A second pending ask while the task is already waiting adds nothing.
+        let _ = ask_question_of(&server, task_id, "And the soil?");
+        sync_attention(&server.client, &attention, SyncMode::Live);
+        assert_eq!(attention.snapshot().total, 1);
+        assert_eq!(sink.events().len(), 1);
+
+        // While the integration is off the sync records nothing.
+        let second_task = server_task(&server, project_id);
+        write_mapping(&server.client, second_task, "ses_2", "C:\\work", None).unwrap();
+        set_integration_enabled(&server.client, false).unwrap();
+        let _ = ask_question_of(&server, second_task, "Off?");
+        sync_attention(&server.client, &attention, SyncMode::Live);
+        assert_eq!(attention.snapshot(), snapshot);
+        assert_eq!(sink.events().len(), 1);
+
+        // A project deleted elsewhere prunes its count silently.
+        set_integration_enabled(&server.client, true).unwrap();
+        server
+            .client
+            .call("project_delete", json!({ "id": project_id }))
+            .unwrap();
+        sync_attention(&server.client, &attention, SyncMode::Live);
+        assert_eq!(attention.snapshot().total, 0);
+        let events = sink.events();
+        assert_eq!(events.len(), 2);
+        assert!(!events[1].chime);
+        assert_eq!(events[1].total, 0);
+    }
+
+    // ---- automatic continuation (auto-follow) ----
+
+    #[test]
+    fn auto_follow_dispatches_each_forward_step_with_its_rendered_contract() {
+        for (origin, target) in [
+            ("explore", "propose"),
+            ("propose", "apply"),
+            ("apply", "verify"),
+            ("verify", "archive"),
+        ] {
+            let workdir = real_dir(&format!("auto-follow-step-dir-{origin}"));
+            let server = TestServer::start(&format!("auto-follow-step-{origin}-server"));
+            let (_project_id, task_id) =
+                project_task_at(&server, "Garden", Some(&workdir), target);
+            server
+                .client
+                .call(
+                    "task_update",
+                    json!({
+                        "id": task_id,
+                        "title": "Water plants",
+                        "description": "Updated after the completed phase",
+                    }),
+                )
+                .unwrap();
+            set_integration_enabled(&server.client, true).unwrap();
+            write_mapping(&server.client, task_id, "ses_old", &workdir, Some(origin)).unwrap();
+            let stub = Stub::start(vec![
+                status_response(
+                    200,
+                    r#"{"data":[{"id":"msg_old","time":{"created":100},"type":"assistant","content":[{"type":"text","text":"done"}]}]}"#,
+                ),
+                status_response(200, CREATED),
+                status_response(200, PROMPTED),
+            ]);
+            let temp = TempRegistration::new(
+                &format!("auto-follow-step-{origin}"),
+                &registration_json(&stub.url, "pw"),
+            );
+            let recorder = RecorderSink::default();
+            let attention = test_attention();
+            let registry = Mutex::new(HashSet::new());
+            let follow = AutoFollow::default();
+
+            forward_event(
+                &recorder,
+                &server.client,
+                &temp.path,
+                &stream_frame("session.execution.succeeded", "ses_old"),
+                &attention,
+                &registry,
+                &follow,
+            )
+            .unwrap();
+
+            let context = read_follow_context(&server.client, task_id).unwrap();
+            let expected =
+                phase_contracts::render(target, &context.task, &context.project_name).unwrap();
+            assert!(
+                expected.contains("Updated after the completed phase"),
+                "the updated description must enter the next contract"
+            );
+            let requests = stub.requests();
+            assert_eq!(requests.len(), 3, "{origin} -> {target}: {requests:?}");
+            assert!(requests[0].path.starts_with("/api/session/ses_old/message?"));
+            assert_eq!(requests[1].path, "/api/session");
+            assert_eq!(requests[2].path, "/api/session/ses_new/prompt");
+            let sent: Value = serde_json::from_slice(&requests[2].body).unwrap();
+            assert_eq!(sent["text"], json!(expected));
+            let message_id = sent["id"].as_str().unwrap().to_string();
+
+            // The previous run's backfilled history comes first, then the
+            // prompt enters the thread under the sent message id ordered
+            // after it; a later backfill of the same prompt does not duplicate.
+            let thread = stored_thread(&server, task_id);
+            assert_eq!(thread.len(), 2, "{origin} -> {target}: {thread:?}");
+            assert_eq!(thread[0].id, "msg_old");
+            assert_eq!(thread[0].role, "agent");
+            assert_eq!(thread[0].kind.as_deref(), Some("reply"));
+            assert_eq!(thread[0].text, "done");
+            assert_eq!(thread[0].session_id.as_deref(), Some("ses_old"));
+            assert_eq!(thread[1].id, message_id);
+            assert_eq!(thread[1].role, "user");
+            assert_eq!(thread[1].kind.as_deref(), Some("prompt"));
+            assert_eq!(thread[1].text, expected);
+            assert_eq!(thread[1].session_id.as_deref(), Some("ses_new"));
+            server
+                .client
+                .call(
+                    "task_message_backfill",
+                    json!({
+                        "task_id": task_id,
+                        "session_id": "ses_new",
+                        "messages": [{
+                            "id": message_id,
+                            "role": "user",
+                            "text": expected,
+                            "createdAt": 1,
+                        }],
+                    }),
+                )
+                .unwrap();
+            assert_eq!(stored_thread(&server, task_id).len(), 2);
+
+            // A fresh session and run record are appended; the old run stays.
+            let mapping = read_mapping(&server.client, task_id).unwrap().unwrap();
+            assert_eq!(mapping.session_id, "ses_new");
+            assert_eq!(mapping.directory, workdir);
+            assert_eq!(mapping.dispatch_status.as_deref(), Some(target));
+            assert_eq!(run_count(&server, task_id), 2);
+            // The application never moves the card: it stays in the target.
+            assert_eq!(stored_status(&server, task_id), target);
+
+            let payloads = recorder.0.lock().unwrap();
+            assert_eq!(payloads.len(), 2, "{origin} -> {target}: {payloads:?}");
+            assert_eq!(payloads[0]["kind"], json!("event"));
+            assert_eq!(payloads[0]["event"], json!("session.execution.succeeded"));
+            assert_eq!(
+                payloads[1],
+                json!({
+                    "kind": "status",
+                    "status": {
+                        "taskId": task_id,
+                        "sessionId": "ses_new",
+                        "outcome": null,
+                        "permissions": [],
+                        "pendingQuestion": false,
+                        "error": null,
+                    },
+                })
+            );
+            drop(payloads);
+            stub.stop();
+        }
+    }
+
+    #[test]
+    fn archive_success_ends_the_flow_without_a_dispatch() {
+        let workdir = real_dir("auto-follow-archive-dir");
+        let server = TestServer::start("auto-follow-archive-server");
+        let (_project_id, task_id) = project_task_at(&server, "Garden", Some(&workdir), "done");
+        set_integration_enabled(&server.client, true).unwrap();
+        write_mapping(&server.client, task_id, "ses_old", &workdir, Some("archive")).unwrap();
+        let stub = Stub::start(vec![status_response(200, EMPTY_HISTORY)]);
+        let temp = TempRegistration::new(
+            "auto-follow-archive",
+            &registration_json(&stub.url, "pw"),
+        );
+        let recorder = RecorderSink::default();
+        let attention = test_attention();
+        let registry = Mutex::new(HashSet::new());
+        let follow = AutoFollow::default();
+
+        forward_event(
+            &recorder,
+            &server.client,
+            &temp.path,
+            &stream_frame("session.execution.succeeded", "ses_old"),
+            &attention,
+            &registry,
+            &follow,
+        )
+        .unwrap();
+
+        let requests = stub.requests();
+        assert_eq!(requests.len(), 1);
+        assert!(requests[0].path.starts_with("/api/session/ses_old/message?"));
+        assert_eq!(run_count(&server, task_id), 1);
+        assert!(stored_thread(&server, task_id).is_empty());
+        let mapping = read_mapping(&server.client, task_id).unwrap().unwrap();
+        assert_eq!(mapping.session_id, "ses_old");
+        assert_eq!(mapping.dispatch_status.as_deref(), Some("archive"));
+        assert_eq!(stored_status(&server, task_id), "done");
+        assert_eq!(recorder.0.lock().unwrap().len(), 1);
+        stub.stop();
+    }
+
+    #[test]
+    fn unchanged_status_bounce_and_arbitrary_jump_do_not_continue() {
+        for (origin, current) in [
+            ("explore", "explore"),
+            ("verify", "apply"),
+            ("propose", "verify"),
+        ] {
+            let workdir = real_dir(&format!("auto-follow-skip-dir-{origin}"));
+            let server = TestServer::start(&format!("auto-follow-skip-{origin}-server"));
+            let (_project_id, task_id) =
+                project_task_at(&server, "Garden", Some(&workdir), current);
+            set_integration_enabled(&server.client, true).unwrap();
+            write_mapping(&server.client, task_id, "ses_old", &workdir, Some(origin)).unwrap();
+            let stub = Stub::start(vec![status_response(200, EMPTY_HISTORY)]);
+            let temp = TempRegistration::new(
+                &format!("auto-follow-skip-{origin}"),
+                &registration_json(&stub.url, "pw"),
+            );
+            let recorder = RecorderSink::default();
+            let attention = test_attention();
+            let registry = Mutex::new(HashSet::new());
+            let follow = AutoFollow::default();
+
+            forward_event(
+                &recorder,
+                &server.client,
+                &temp.path,
+                &stream_frame("session.execution.succeeded", "ses_old"),
+                &attention,
+                &registry,
+                &follow,
+            )
+            .unwrap();
+
+            let requests = stub.requests();
+            assert_eq!(requests.len(), 1, "{origin} in {current}");
+            assert!(requests[0].path.starts_with("/api/session/ses_old/message?"));
+            assert_eq!(run_count(&server, task_id), 1);
+            let mapping = read_mapping(&server.client, task_id).unwrap().unwrap();
+            assert_eq!(mapping.session_id, "ses_old");
+            assert_eq!(stored_status(&server, task_id), current);
+            let payloads = recorder.0.lock().unwrap();
+            assert_eq!(payloads.len(), 1);
+            assert_eq!(payloads[0]["kind"], json!("event"));
+            drop(payloads);
+            stub.stop();
+        }
+    }
+
+    #[test]
+    fn a_manual_move_after_completion_never_starts_a_run() {
+        let workdir = real_dir("auto-follow-manual-dir");
+        let server = TestServer::start("auto-follow-manual-server");
+        let (_project_id, task_id) = project_task_at(&server, "Garden", Some(&workdir), "propose");
+        set_integration_enabled(&server.client, true).unwrap();
+        write_mapping(&server.client, task_id, "ses_old", &workdir, Some("propose")).unwrap();
+        let stub = Stub::start(vec![status_response(200, EMPTY_HISTORY)]);
+        let temp = TempRegistration::new(
+            "auto-follow-manual",
+            &registration_json(&stub.url, "pw"),
+        );
+        let recorder = RecorderSink::default();
+        let attention = test_attention();
+        let registry = Mutex::new(HashSet::new());
+        let follow = AutoFollow::default();
+
+        // The run succeeds while the card is still in its dispatched status.
+        forward_event(
+            &recorder,
+            &server.client,
+            &temp.path,
+            &stream_frame("session.execution.succeeded", "ses_old"),
+            &attention,
+            &registry,
+            &follow,
+        )
+        .unwrap();
+        assert_eq!(run_count(&server, task_id), 1);
+
+        // The user moves the card afterwards: no frame arrives, no dispatch.
+        server
+            .client
+            .call(
+                "task_move",
+                json!({ "task_id": task_id, "target_status": "apply", "target_index": 0 }),
+            )
+            .unwrap();
+        assert_eq!(stored_status(&server, task_id), "apply");
+        assert_eq!(stub.request_count(), 1);
+        assert_eq!(run_count(&server, task_id), 1);
+        let mapping = read_mapping(&server.client, task_id).unwrap().unwrap();
+        assert_eq!(mapping.session_id, "ses_old");
+        stub.stop();
+    }
+
+    #[test]
+    fn failed_and_interrupted_frames_never_continue() {
+        for event_type in ["session.execution.failed", "session.execution.interrupted"] {
+            let workdir = real_dir(&format!("auto-follow-terminal-dir-{event_type}"));
+            let server = TestServer::start(&format!("auto-follow-terminal-{event_type}-server"));
+            let (_project_id, task_id) =
+                project_task_at(&server, "Garden", Some(&workdir), "propose");
+            set_integration_enabled(&server.client, true).unwrap();
+            write_mapping(&server.client, task_id, "ses_old", &workdir, Some("explore")).unwrap();
+            let stub = Stub::start(vec![status_response(200, EMPTY_HISTORY)]);
+            let temp = TempRegistration::new(
+                &format!("auto-follow-terminal-{event_type}"),
+                &registration_json(&stub.url, "pw"),
+            );
+            let recorder = RecorderSink::default();
+            let attention = test_attention();
+            let registry = Mutex::new(HashSet::new());
+            let follow = AutoFollow::default();
+
+            forward_event(
+                &recorder,
+                &server.client,
+                &temp.path,
+                &stream_frame(event_type, "ses_old"),
+                &attention,
+                &registry,
+                &follow,
+            )
+            .unwrap();
+
+            let requests = stub.requests();
+            assert_eq!(requests.len(), 1);
+            assert!(requests[0].path.starts_with("/api/session/ses_old/message?"));
+            assert_eq!(run_count(&server, task_id), 1);
+            let mapping = read_mapping(&server.client, task_id).unwrap().unwrap();
+            assert_eq!(mapping.session_id, "ses_old");
+            let payloads = recorder.0.lock().unwrap();
+            assert_eq!(payloads.len(), 1);
+            assert_eq!(payloads[0]["event"], json!(event_type));
+            drop(payloads);
+            stub.stop();
+        }
+    }
+
+    #[test]
+    fn pending_ask_blocks_automatic_continuation() {
+        let workdir = real_dir("auto-follow-ask-dir");
+        let server = TestServer::start("auto-follow-ask-server");
+        let (_project_id, task_id) = project_task_at(&server, "Garden", Some(&workdir), "propose");
+        set_integration_enabled(&server.client, true).unwrap();
+        write_mapping(&server.client, task_id, "ses_old", &workdir, Some("explore")).unwrap();
+        let question_id = ask_question_of(&server, task_id, "Which roses?");
+        let context = read_follow_context(&server.client, task_id).unwrap();
+        assert_eq!(context.task.id, task_id);
+        assert_eq!(context.project_name, "Garden");
+        assert!(context.pending_question);
+        let stub = Stub::start(vec![status_response(200, EMPTY_HISTORY)]);
+        let temp =
+            TempRegistration::new("auto-follow-ask", &registration_json(&stub.url, "pw"));
+        let recorder = RecorderSink::default();
+        let attention = test_attention();
+        let registry = Mutex::new(HashSet::new());
+        let follow = AutoFollow::default();
+
+        forward_event(
+            &recorder,
+            &server.client,
+            &temp.path,
+            &stream_frame("session.execution.succeeded", "ses_old"),
+            &attention,
+            &registry,
+            &follow,
+        )
+        .unwrap();
+
+        let requests = stub.requests();
+        assert_eq!(requests.len(), 1);
+        assert_eq!(run_count(&server, task_id), 1);
+        let thread = stored_thread(&server, task_id);
+        assert_eq!(thread.len(), 1);
+        assert_eq!(thread[0].id, question_id);
+        assert_eq!(thread[0].answered_at, None);
+        assert_eq!(recorder.0.lock().unwrap().len(), 1);
+        stub.stop();
+    }
+
+    #[test]
+    fn integration_off_skips_and_reenabling_does_not_replay_completed_runs() {
+        let workdir = real_dir("auto-follow-off-dir");
+        let server = TestServer::start("auto-follow-off-server");
+        let (_project_id, task_id) = project_task_at(&server, "Garden", Some(&workdir), "propose");
+        write_mapping(&server.client, task_id, "ses_old", &workdir, Some("explore")).unwrap();
+        let stub = Stub::start(vec![
+            status_response(200, EMPTY_HISTORY),
+            status_response(200, r#"{"data":{"id":"ses_old","outcome":"succeeded"}}"#),
+            status_response(200, r#"{"data":[]}"#),
+            status_response(200, EMPTY_HISTORY),
+        ]);
+        let temp =
+            TempRegistration::new("auto-follow-off", &registration_json(&stub.url, "pw"));
+        let recorder = RecorderSink::default();
+        let attention = test_attention();
+        let registry = Mutex::new(HashSet::new());
+        let follow = AutoFollow::default();
+        let frame = stream_frame("session.execution.succeeded", "ses_old");
+
+        // The completion arrives while the integration is off: no dispatch.
+        forward_event(
+            &recorder,
+            &server.client,
+            &temp.path,
+            &frame,
+            &attention,
+            &registry,
+            &follow,
+        )
+        .unwrap();
+        assert_eq!(stub.request_count(), 1);
+        assert_eq!(run_count(&server, task_id), 1);
+
+        // Turning it on resynchronizes status only and never replays the
+        // already completed run; the duplicate frame is consumed too.
+        set_integration_enabled(&server.client, true).unwrap();
+        resync_statuses(&recorder, &server.client, &temp.path, &attention);
+        forward_event(
+            &recorder,
+            &server.client,
+            &temp.path,
+            &frame,
+            &attention,
+            &registry,
+            &follow,
+        )
+        .unwrap();
+
+        let requests = stub.requests();
+        assert_eq!(requests.len(), 4);
+        assert!(requests[0].path.starts_with("/api/session/ses_old/message?"));
+        assert_eq!(requests[1].path, "/api/session/ses_old");
+        assert_eq!(requests[2].path, "/api/session/ses_old/permission");
+        assert!(requests[3].path.starts_with("/api/session/ses_old/message?"));
+        assert!(requests
+            .iter()
+            .all(|request| request.path != "/api/session"));
+        assert!(requests
+            .iter()
+            .all(|request| !request.path.ends_with("/prompt")));
+        assert_eq!(run_count(&server, task_id), 1);
+        let mapping = read_mapping(&server.client, task_id).unwrap().unwrap();
+        assert_eq!(mapping.session_id, "ses_old");
+        let payloads = recorder.0.lock().unwrap();
+        assert_eq!(payloads.len(), 3, "unexpected payloads: {payloads:?}");
+        assert_eq!(payloads[0]["kind"], json!("event"));
+        assert_eq!(payloads[1]["kind"], json!("status"));
+        assert_eq!(payloads[1]["status"]["sessionId"], json!("ses_old"));
+        assert_eq!(payloads[1]["status"]["outcome"], json!("succeeded"));
+        assert_eq!(payloads[2]["kind"], json!("event"));
+        drop(payloads);
+        stub.stop();
+    }
+
+    #[test]
+    fn an_unimplemented_provider_blocks_automatic_continuation() {
+        let workdir = real_dir("auto-follow-provider-dir");
+        let server = TestServer::start("auto-follow-provider-server");
+        let (_project_id, task_id) = project_task_at(&server, "Garden", Some(&workdir), "propose");
+        set_integration_enabled(&server.client, true).unwrap();
+        write_setting(&server.client, PROVIDER_KEY, "mystery").unwrap();
+        write_mapping(&server.client, task_id, "ses_old", &workdir, Some("explore")).unwrap();
+        let stub = Stub::start(vec![status_response(200, EMPTY_HISTORY)]);
+        let temp = TempRegistration::new(
+            "auto-follow-provider",
+            &registration_json(&stub.url, "pw"),
+        );
+        let recorder = RecorderSink::default();
+        let attention = test_attention();
+        let registry = Mutex::new(HashSet::new());
+        let follow = AutoFollow::default();
+
+        forward_event(
+            &recorder,
+            &server.client,
+            &temp.path,
+            &stream_frame("session.execution.succeeded", "ses_old"),
+            &attention,
+            &registry,
+            &follow,
+        )
+        .unwrap();
+
+        let requests = stub.requests();
+        assert_eq!(requests.len(), 1);
+        assert!(requests[0].path.starts_with("/api/session/ses_old/message?"));
+        assert_eq!(run_count(&server, task_id), 1);
+        assert_eq!(recorder.0.lock().unwrap().len(), 1);
+        stub.stop();
+    }
+
+    #[test]
+    fn an_in_flight_dispatch_skips_automatic_continuation_silently() {
+        let workdir = real_dir("auto-follow-busy-dir");
+        let server = TestServer::start("auto-follow-busy-server");
+        let (_project_id, task_id) = project_task_at(&server, "Garden", Some(&workdir), "propose");
+        set_integration_enabled(&server.client, true).unwrap();
+        write_mapping(&server.client, task_id, "ses_old", &workdir, Some("explore")).unwrap();
+        let stub = Stub::start(vec![status_response(200, EMPTY_HISTORY)]);
+        let temp =
+            TempRegistration::new("auto-follow-busy", &registration_json(&stub.url, "pw"));
+        let recorder = RecorderSink::default();
+        let attention = test_attention();
+        let registry = Mutex::new(HashSet::from([task_id]));
+        let follow = AutoFollow::default();
+
+        forward_event(
+            &recorder,
+            &server.client,
+            &temp.path,
+            &stream_frame("session.execution.succeeded", "ses_old"),
+            &attention,
+            &registry,
+            &follow,
+        )
+        .unwrap();
+
+        let requests = stub.requests();
+        assert_eq!(requests.len(), 1);
+        assert!(requests[0].path.starts_with("/api/session/ses_old/message?"));
+        assert_eq!(run_count(&server, task_id), 1);
+        let mapping = read_mapping(&server.client, task_id).unwrap().unwrap();
+        assert_eq!(mapping.session_id, "ses_old");
+        let payloads = recorder.0.lock().unwrap();
+        assert_eq!(payloads.len(), 1, "busy skip is silent: {payloads:?}");
+        assert_eq!(payloads[0]["kind"], json!("event"));
+        drop(payloads);
+        stub.stop();
+    }
+
+    #[test]
+    fn a_missing_or_stale_workdir_surfaces_the_error_once_without_retry() {
+        for (tag, error_needle) in [
+            ("missing", "working directory"),
+            ("stale", "does not exist or is not a directory"),
+        ] {
+            let root = real_dir(&format!("auto-follow-fail-root-{tag}"));
+            let workdir = if tag == "missing" {
+                None
+            } else {
+                Some(format!("{root}-gone"))
+            };
+            let server = TestServer::start(&format!("auto-follow-fail-{tag}-server"));
+            let (_project_id, task_id) =
+                project_task_at(&server, "Garden", workdir.as_deref(), "propose");
+            set_integration_enabled(&server.client, true).unwrap();
+            write_mapping(&server.client, task_id, "ses_old", &root, Some("explore")).unwrap();
+            let stub = Stub::start(vec![
+                status_response(200, EMPTY_HISTORY),
+                status_response(200, EMPTY_HISTORY),
+            ]);
+            let temp = TempRegistration::new(
+                &format!("auto-follow-fail-{tag}"),
+                &registration_json(&stub.url, "pw"),
+            );
+            let recorder = RecorderSink::default();
+            let attention = test_attention();
+            let registry = Mutex::new(HashSet::new());
+            let follow = AutoFollow::default();
+            let frame = stream_frame("session.execution.succeeded", "ses_old");
+
+            forward_event(
+                &recorder,
+                &server.client,
+                &temp.path,
+                &frame,
+                &attention,
+                &registry,
+                &follow,
+            )
+            .unwrap();
+
+            let requests = stub.requests();
+            assert_eq!(requests.len(), 1, "{tag}: {requests:?}");
+            assert!(requests[0].path.starts_with("/api/session/ses_old/message?"));
+            assert_eq!(run_count(&server, task_id), 1);
+            assert!(stored_thread(&server, task_id).is_empty());
+            let payloads = recorder.0.lock().unwrap();
+            assert_eq!(payloads.len(), 2, "{tag}: {payloads:?}");
+            assert_eq!(payloads[0]["kind"], json!("event"));
+            assert_eq!(payloads[1]["kind"], json!("status"));
+            assert_eq!(payloads[1]["status"]["taskId"], json!(task_id));
+            assert_eq!(payloads[1]["status"]["sessionId"], json!("ses_old"));
+            assert_eq!(payloads[1]["status"]["outcome"], json!("succeeded"));
+            assert_eq!(payloads[1]["status"]["permissions"], json!([]));
+            assert_eq!(payloads[1]["status"]["pendingQuestion"], json!(false));
+            let message = payloads[1]["status"]["error"].as_str().unwrap();
+            assert!(message.contains(error_needle), "{tag}: {message}");
+            drop(payloads);
+
+            // The duplicate succeeded frame hits the consumed session id: it
+            // backfills again but never retries the failed automatic dispatch.
+            forward_event(
+                &recorder,
+                &server.client,
+                &temp.path,
+                &frame,
+                &attention,
+                &registry,
+                &follow,
+            )
+            .unwrap();
+            let requests = stub.requests();
+            assert_eq!(requests.len(), 2, "{tag}: {requests:?}");
+            assert!(requests[1].path.starts_with("/api/session/ses_old/message?"));
+            assert_eq!(run_count(&server, task_id), 1);
+            assert!(stored_thread(&server, task_id).is_empty());
+            let payloads = recorder.0.lock().unwrap();
+            assert_eq!(payloads.len(), 3, "{tag}: {payloads:?}");
+            assert_eq!(
+                payloads
+                    .iter()
+                    .filter(|payload| payload["kind"] == json!("status"))
+                    .count(),
+                1,
+                "{tag}: a failed attempt must not be retried"
+            );
+            drop(payloads);
+            assert_eq!(stored_status(&server, task_id), "propose");
+            stub.stop();
+        }
+    }
+
+    #[test]
+    fn a_session_create_failure_is_surfaced_on_the_card_without_a_retry() {
+        let workdir = real_dir("auto-follow-service-dir");
+        let server = TestServer::start("auto-follow-service-server");
+        let (_project_id, task_id) = project_task_at(&server, "Garden", Some(&workdir), "propose");
+        set_integration_enabled(&server.client, true).unwrap();
+        write_mapping(&server.client, task_id, "ses_old", &workdir, Some("explore")).unwrap();
+        let stub = Stub::start(vec![
+            status_response(200, EMPTY_HISTORY),
+            status_response(500, ""),
+        ]);
+        let temp =
+            TempRegistration::new("auto-follow-service", &registration_json(&stub.url, "pw"));
+        let recorder = RecorderSink::default();
+        let attention = test_attention();
+        let registry = Mutex::new(HashSet::new());
+        let follow = AutoFollow::default();
+
+        forward_event(
+            &recorder,
+            &server.client,
+            &temp.path,
+            &stream_frame("session.execution.succeeded", "ses_old"),
+            &attention,
+            &registry,
+            &follow,
+        )
+        .unwrap();
+
+        let requests = stub.requests();
+        assert_eq!(requests.len(), 2);
+        assert!(requests[0].path.starts_with("/api/session/ses_old/message?"));
+        assert_eq!(requests[1].path, "/api/session");
+        assert!(requests.iter().all(|request| !request.path.ends_with("/prompt")));
+        assert_eq!(run_count(&server, task_id), 1);
+        assert!(stored_thread(&server, task_id).is_empty());
+        let payloads = recorder.0.lock().unwrap();
+        assert_eq!(payloads.len(), 2);
+        let message = payloads[1]["status"]["error"].as_str().unwrap();
+        assert!(message.contains("HTTP 500"), "unexpected error: {message}");
+        assert_eq!(payloads[1]["status"]["sessionId"], json!("ses_old"));
+        assert_eq!(payloads[1]["status"]["outcome"], json!("succeeded"));
+        drop(payloads);
+        assert_eq!(stored_status(&server, task_id), "propose");
+        stub.stop();
+    }
+
+    #[test]
+    fn a_prompt_failure_adds_no_thread_prompt_and_keeps_a_late_pending_ask() {
+        let workdir = real_dir("auto-follow-prompt-fail-dir");
+        let server = TestServer::start("auto-follow-prompt-fail-server");
+        let (_project_id, task_id) = project_task_at(&server, "Garden", Some(&workdir), "propose");
+        set_integration_enabled(&server.client, true).unwrap();
+        write_mapping(&server.client, task_id, "ses_old", &workdir, Some("explore")).unwrap();
+        // The pending ask races in after the gate read: it is raised while
+        // the automatic dispatch is creating its fresh session.
+        let client = Arc::clone(&server.client);
+        let stub = Stub::start_with_hook(
+            vec![
+                status_response(200, EMPTY_HISTORY),
+                status_response(200, CREATED),
+                status_response(500, ""),
+            ],
+            Arc::new(move |count: usize| {
+                if count == 2 {
+                    client
+                        .call(
+                            "task_message_append",
+                            json!({
+                                "task_id": task_id,
+                                "role": "agent",
+                                "kind": "ask_question",
+                                "text": "Which pot?",
+                            }),
+                        )
+                        .unwrap();
+                }
+            }),
+        );
+        let temp = TempRegistration::new(
+            "auto-follow-prompt-fail",
+            &registration_json(&stub.url, "pw"),
+        );
+        let recorder = RecorderSink::default();
+        let attention = test_attention();
+        let registry = Mutex::new(HashSet::new());
+        let follow = AutoFollow::default();
+
+        forward_event(
+            &recorder,
+            &server.client,
+            &temp.path,
+            &stream_frame("session.execution.succeeded", "ses_old"),
+            &attention,
+            &registry,
+            &follow,
+        )
+        .unwrap();
+
+        let requests = stub.requests();
+        assert_eq!(requests.len(), 3);
+        assert_eq!(requests[2].path, "/api/session/ses_new/prompt");
+        // The thread carries only the pending ask: no automatic prompt was
+        // appended and the failed delivery left the question pending.
+        let thread = stored_thread(&server, task_id);
+        assert_eq!(thread.len(), 1);
+        assert_eq!(thread[0].kind.as_deref(), Some("ask_question"));
+        assert_eq!(thread[0].answered_at, None);
+        assert_eq!(recorder.0.lock().unwrap().len(), 2);
+        assert_eq!(stored_status(&server, task_id), "propose");
+        stub.stop();
+    }
+
+    #[test]
+    fn automatic_delivery_resolves_an_ask_raised_after_the_gate_read() {
+        let workdir = real_dir("auto-follow-ask-delivery-dir");
+        let server = TestServer::start("auto-follow-ask-delivery-server");
+        let (_project_id, task_id) = project_task_at(&server, "Garden", Some(&workdir), "propose");
+        set_integration_enabled(&server.client, true).unwrap();
+        write_mapping(&server.client, task_id, "ses_old", &workdir, Some("explore")).unwrap();
+        let client = Arc::clone(&server.client);
+        let stub = Stub::start_with_hook(
+            vec![
+                status_response(200, EMPTY_HISTORY),
+                status_response(200, CREATED),
+                status_response(200, PROMPTED),
+            ],
+            Arc::new(move |count: usize| {
+                if count == 2 {
+                    client
+                        .call(
+                            "task_message_append",
+                            json!({
+                                "task_id": task_id,
+                                "role": "agent",
+                                "kind": "ask_question",
+                                "text": "Which pot?",
+                            }),
+                        )
+                        .unwrap();
+                }
+            }),
+        );
+        let temp = TempRegistration::new(
+            "auto-follow-ask-delivery",
+            &registration_json(&stub.url, "pw"),
+        );
+        let recorder = RecorderSink::default();
+        let attention = test_attention();
+        let registry = Mutex::new(HashSet::new());
+        let follow = AutoFollow::default();
+
+        forward_event(
+            &recorder,
+            &server.client,
+            &temp.path,
+            &stream_frame("session.execution.succeeded", "ses_old"),
+            &attention,
+            &registry,
+            &follow,
+        )
+        .unwrap();
+
+        let thread = stored_thread(&server, task_id);
+        assert_eq!(thread.len(), 2, "unexpected thread: {thread:?}");
+        let question = thread
+            .iter()
+            .find(|message| message.kind.as_deref() == Some("ask_question"))
+            .unwrap();
+        assert!(
+            question.answered_at.is_some(),
+            "delivery must resolve the pending ask"
+        );
+        let prompt = thread
+            .iter()
+            .find(|message| message.kind.as_deref() == Some("prompt"))
+            .unwrap();
+        assert_eq!(prompt.role, "user");
+        assert_eq!(prompt.session_id.as_deref(), Some("ses_new"));
+        let payloads = recorder.0.lock().unwrap();
+        assert_eq!(payloads.len(), 2);
+        assert_eq!(payloads[1]["status"]["sessionId"], json!("ses_new"));
+        assert_eq!(payloads[1]["status"]["error"], json!(null));
+        drop(payloads);
+        stub.stop();
+    }
+
+    #[test]
+    fn duplicate_succeeded_frames_dispatch_the_next_phase_once() {
+        let workdir = real_dir("auto-follow-duplicate-dir");
+        let server = TestServer::start("auto-follow-duplicate-server");
+        let (_project_id, task_id) = project_task_at(&server, "Garden", Some(&workdir), "propose");
+        set_integration_enabled(&server.client, true).unwrap();
+        write_mapping(&server.client, task_id, "ses_old", &workdir, Some("explore")).unwrap();
+        let stub = Stub::start(vec![
+            status_response(200, EMPTY_HISTORY),
+            status_response(200, CREATED),
+            status_response(200, PROMPTED),
+        ]);
+        let temp = TempRegistration::new(
+            "auto-follow-duplicate",
+            &registration_json(&stub.url, "pw"),
+        );
+        let recorder = RecorderSink::default();
+        let attention = test_attention();
+        let registry = Mutex::new(HashSet::new());
+        let follow = AutoFollow::default();
+        let frame = stream_frame("session.execution.succeeded", "ses_old");
+
+        forward_event(
+            &recorder,
+            &server.client,
+            &temp.path,
+            &frame,
+            &attention,
+            &registry,
+            &follow,
+        )
+        .unwrap();
+        forward_event(
+            &recorder,
+            &server.client,
+            &temp.path,
+            &frame,
+            &attention,
+            &registry,
+            &follow,
+        )
+        .unwrap();
+
+        let requests = stub.requests();
+        assert_eq!(
+            requests
+                .iter()
+                .filter(|request| request.path == "/api/session")
+                .count(),
+            1
+        );
+        assert_eq!(
+            requests
+                .iter()
+                .filter(|request| request.path.ends_with("/prompt"))
+                .count(),
+            1
+        );
+        assert_eq!(run_count(&server, task_id), 2);
+        assert_eq!(stored_thread(&server, task_id).len(), 1);
+        let payloads = recorder.0.lock().unwrap();
+        assert_eq!(
+            payloads
+                .iter()
+                .filter(|payload| payload["kind"] == json!("status"))
+                .count(),
+            1
+        );
+        drop(payloads);
+        stub.stop();
+    }
+
+    #[test]
+    fn startup_and_reconnect_resync_with_phase_origin_never_trigger_a_dispatch() {
+        let workdir = real_dir("auto-follow-resync-dir");
+        let server = TestServer::start("auto-follow-resync-server");
+        let (_project_id, task_id) = project_task_at(&server, "Garden", Some(&workdir), "propose");
+        set_integration_enabled(&server.client, true).unwrap();
+        write_mapping(&server.client, task_id, "ses_old", &workdir, Some("explore")).unwrap();
+        let stub = Stub::start(vec![
+            status_response(200, r#"{"data":{"id":"ses_old","outcome":"succeeded"}}"#),
+            status_response(200, r#"{"data":[]}"#),
+            status_response(200, r#"{"data":{"id":"ses_old","outcome":"succeeded"}}"#),
+            status_response(200, r#"{"data":[]}"#),
+        ]);
+        let temp =
+            TempRegistration::new("auto-follow-resync", &registration_json(&stub.url, "pw"));
+        let recorder = RecorderSink::default();
+        let attention = test_attention();
+
+        resync_statuses(&recorder, &server.client, &temp.path, &attention);
+        resync_statuses(&recorder, &server.client, &temp.path, &attention);
+
+        let requests = stub.requests();
+        assert_eq!(requests.len(), 4);
+        assert!(requests
+            .iter()
+            .all(|request| request.path == "/api/session/ses_old"
+                || request.path == "/api/session/ses_old/permission"));
+        assert!(requests
+            .iter()
+            .all(|request| !request.path.ends_with("/prompt")));
+        assert_eq!(run_count(&server, task_id), 1);
+        assert!(stored_thread(&server, task_id).is_empty());
+        let mapping = read_mapping(&server.client, task_id).unwrap().unwrap();
+        assert_eq!(mapping.session_id, "ses_old");
+        let payloads = recorder.0.lock().unwrap();
+        assert_eq!(payloads.len(), 2);
+        for payload in payloads.iter() {
+            assert_eq!(payload["kind"], json!("status"));
+            assert_eq!(payload["status"]["sessionId"], json!("ses_old"));
+            assert_eq!(payload["status"]["outcome"], json!("succeeded"));
+        }
+        drop(payloads);
+        stub.stop();
+    }
+
+    #[test]
+    fn a_reattached_phase_run_completes_live_and_continues_once() {
+        let workdir = real_dir("auto-follow-reattach-dir");
+        let server = TestServer::start("auto-follow-reattach-server");
+        let (_project_id, task_id) =
+            project_task_at(&server, "Garden", Some(&workdir), "explore");
+        set_integration_enabled(&server.client, true).unwrap();
+        let stub = Stub::start(vec![
+            status_response(200, r#"{"data":{"id":"ses_old"}}"#),
+            status_response(200, PROMPTED),
+            status_response(200, EMPTY_HISTORY),
+            status_response(200, r#"{"data":{"id":"ses_next"}}"#),
+            status_response(200, PROMPTED),
+        ]);
+        let temp = TempRegistration::new(
+            "auto-follow-reattach",
+            &registration_json(&stub.url, "pw"),
+        );
+        let attention = test_attention();
+        let registry = Mutex::new(HashSet::new());
+
+        // A real phase dispatch persists its origin before the app restarts.
+        dispatch(
+            &server.client,
+            &temp.path,
+            task_id,
+            "explore phase prompt",
+            &attention,
+            &registry,
+        )
+        .unwrap();
+        let mapping = read_mapping(&server.client, task_id).unwrap().unwrap();
+        assert_eq!(mapping.session_id, "ses_old");
+        assert_eq!(mapping.dispatch_status.as_deref(), Some("explore"));
+
+        // While the session is still running the card moves to the next phase.
+        server
+            .client
+            .call(
+                "task_move",
+                json!({ "task_id": task_id, "target_status": "propose", "target_index": 0 }),
+            )
+            .unwrap();
+
+        // A fresh pipeline after the restart sees the live completion.
+        let follow = AutoFollow::default();
+        let recorder = RecorderSink::default();
+        forward_event(
+            &recorder,
+            &server.client,
+            &temp.path,
+            &stream_frame("session.execution.succeeded", "ses_old"),
+            &attention,
+            &registry,
+            &follow,
+        )
+        .unwrap();
+
+        let latest = read_mapping(&server.client, task_id).unwrap().unwrap();
+        assert_eq!(latest.session_id, "ses_next");
+        assert_eq!(latest.dispatch_status.as_deref(), Some("propose"));
+        assert_eq!(stored_status(&server, task_id), "propose");
+        let context = read_follow_context(&server.client, task_id).unwrap();
+        let expected =
+            phase_contracts::render("propose", &context.task, &context.project_name).unwrap();
+        let thread = stored_thread(&server, task_id);
+        assert_eq!(thread.len(), 2, "unexpected thread: {thread:?}");
+        assert_eq!(thread[0].text, "explore phase prompt");
+        assert_eq!(thread[0].session_id.as_deref(), Some("ses_old"));
+        assert_eq!(thread[1].text, expected);
+        assert_eq!(thread[1].session_id.as_deref(), Some("ses_next"));
+        let payloads = recorder.0.lock().unwrap();
+        assert_eq!(payloads.len(), 2);
+        assert_eq!(payloads[1]["status"]["sessionId"], json!("ses_next"));
+        assert_eq!(payloads[1]["status"]["error"], json!(null));
+        drop(payloads);
+        stub.stop();
+    }
+
+    #[test]
+    fn a_run_without_a_recorded_phase_origin_does_not_continue() {
+        let workdir = real_dir("auto-follow-legacy-dir");
+        let server = TestServer::start("auto-follow-legacy-server");
+        let (_project_id, task_id) = project_task_at(&server, "Garden", Some(&workdir), "propose");
+        set_integration_enabled(&server.client, true).unwrap();
+        // A legacy or follow-up-created run carries no dispatch status.
+        write_mapping(&server.client, task_id, "ses_old", &workdir, None).unwrap();
+        let stub = Stub::start(vec![status_response(200, EMPTY_HISTORY)]);
+        let temp =
+            TempRegistration::new("auto-follow-legacy", &registration_json(&stub.url, "pw"));
+        let recorder = RecorderSink::default();
+        let attention = test_attention();
+        let registry = Mutex::new(HashSet::new());
+        let follow = AutoFollow::default();
+
+        forward_event(
+            &recorder,
+            &server.client,
+            &temp.path,
+            &stream_frame("session.execution.succeeded", "ses_old"),
+            &attention,
+            &registry,
+            &follow,
+        )
+        .unwrap();
+
+        let requests = stub.requests();
+        assert_eq!(requests.len(), 1);
+        assert!(requests[0].path.starts_with("/api/session/ses_old/message?"));
+        assert_eq!(run_count(&server, task_id), 1);
+        let mapping = read_mapping(&server.client, task_id).unwrap().unwrap();
+        assert_eq!(mapping.session_id, "ses_old");
+        assert_eq!(mapping.dispatch_status, None);
+        let payloads = recorder.0.lock().unwrap();
+        assert_eq!(payloads.len(), 1);
+        assert_eq!(payloads[0]["kind"], json!("event"));
+        drop(payloads);
+        stub.stop();
+    }
+
+    #[test]
+    fn a_card_in_another_project_continues_with_its_own_project_name() {
+        let workdir = real_dir("auto-follow-other-project-dir");
+        let server = TestServer::start("auto-follow-other-project-server");
+        let (_garden, _other_task) =
+            project_task_at(&server, "Garden", None, "backlog");
+        let (_depot, task_id) =
+            project_task_at(&server, "Depot", Some(&workdir), "propose");
+        set_integration_enabled(&server.client, true).unwrap();
+        write_mapping(&server.client, task_id, "ses_old", &workdir, Some("explore")).unwrap();
+        let stub = Stub::start(vec![
+            status_response(200, EMPTY_HISTORY),
+            status_response(200, CREATED),
+            status_response(200, PROMPTED),
+        ]);
+        let temp = TempRegistration::new(
+            "auto-follow-other-project",
+            &registration_json(&stub.url, "pw"),
+        );
+        let recorder = RecorderSink::default();
+        let attention = test_attention();
+        let registry = Mutex::new(HashSet::new());
+        let follow = AutoFollow::default();
+
+        forward_event(
+            &recorder,
+            &server.client,
+            &temp.path,
+            &stream_frame("session.execution.succeeded", "ses_old"),
+            &attention,
+            &registry,
+            &follow,
+        )
+        .unwrap();
+
+        let context = read_follow_context(&server.client, task_id).unwrap();
+        let expected =
+            phase_contracts::render("propose", &context.task, &context.project_name).unwrap();
+        assert!(expected.contains("in project Depot."));
+        let requests = stub.requests();
+        assert_eq!(requests.len(), 3);
+        let sent: Value = serde_json::from_slice(&requests[2].body).unwrap();
+        assert_eq!(sent["text"], json!(expected));
+        let mapping = read_mapping(&server.client, task_id).unwrap().unwrap();
+        assert_eq!(mapping.session_id, "ses_new");
+        assert_eq!(mapping.dispatch_status.as_deref(), Some("propose"));
+        let payloads = recorder.0.lock().unwrap();
+        assert_eq!(payloads.len(), 2);
+        assert_eq!(payloads[1]["status"]["sessionId"], json!("ses_new"));
+        drop(payloads);
+        stub.stop();
     }
 }

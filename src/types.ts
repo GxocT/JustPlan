@@ -19,6 +19,29 @@ export interface TaskDto {
   position: number;
 }
 
+// App state driving the task detail overlay: view an existing task (the view
+// card, read-oriented) or create a new one in the column the "+" or the board
+// context menu named (the create card, the old form). The two modes route to
+// separate components — there is no shared editing form.
+export type DetailState =
+  | { mode: "view"; task: TaskDto }
+  | { mode: "create"; targetStatus: string };
+
+// One stored task attachment as its metadata travels: identity, the sniffed
+// content type, the stored size and the order. Image content never rides
+// along — the bytes travel solely through the on-demand read.
+export interface AttachmentDto {
+  id: number;
+  taskId: number;
+  mime: string;
+  byteSize: number;
+  // The position in the task's image order, 0-based and gap-free.
+  position: number;
+  // NULL until a later change decodes images and fills them in.
+  width: number | null;
+  height: number | null;
+}
+
 // One row of the `statuses` table: the board order, the stored key and the
 // language-catalog entry the column header resolves.
 export interface StatusDto {
@@ -39,21 +62,6 @@ export interface BoardColumnDto {
 // The board payload: one column per status row, in table order.
 export interface BoardDto {
   columns: BoardColumnDto[];
-}
-
-export interface WeekTaskDto {
-  id: number;
-  projectId: number;
-  title: string;
-}
-
-export interface DayColumnDto {
-  date: string;
-  tasks: WeekTaskDto[];
-}
-
-export interface WeekViewDto {
-  days: DayColumnDto[];
 }
 
 export interface DatabaseInfoDto {
@@ -102,13 +110,18 @@ export interface AgentPermissionDto {
 // One mapped task's current agent state, resolved from the service. The
 // execution state is derived, never stored: `outcome` is the session's
 // terminal result once it reached one (`succeeded`, `failed` or
-// `interrupted`), `permissions` the requests the session is waiting on, and
-// `error` why the state could not be resolved.
+// `interrupted`), `permissions` the requests the session is waiting on,
+// `pendingQuestion` the task's unanswered agent question and `error` why
+// the state could not be resolved.
 export interface AgentStatusDto {
   taskId: number;
   sessionId: string;
   outcome: string | null;
   permissions: AgentPermissionDto[];
+  // The task carries a pending `ask_question` in its thread: the
+  // waiting-for-answer state, derived from the database alongside the
+  // session state.
+  pendingQuestion: boolean;
   error: string | null;
 }
 
@@ -136,3 +149,32 @@ export interface AgentConnectionDto {
 export type AgentEventPayload =
   | { kind: "event"; taskId: number; event: string; data: Record<string, unknown> }
   | { kind: "status"; status: AgentStatusDto };
+
+// Runtime-only unseen attention counts: non-zero per-project counts keyed by
+// project id and their sum (the Windows taskbar total).
+export interface AgentAttentionSnapshotDto {
+  counts: Record<string, number>;
+  total: number;
+}
+
+// Payload of the `agent-attention` event. `chime` means a qualifying
+// attention transition occurred, not that a count changed.
+export type AgentAttentionEventPayload = AgentAttentionSnapshotDto & {
+  chime: boolean;
+};
+
+// One row of a task's agent-chat thread, as the server stores and the Agents
+// tab renders it: the role and the optional kind, the text and the creation
+// time. `sessionId` names the session a message came from; local-only rows
+// carry none. An `ask_question` carries its pending lifecycle in
+// `answeredAt`: null while the question waits for the user's answer.
+export interface TaskMessageDto {
+  id: string;
+  taskId: number;
+  sessionId: string | null;
+  role: "user" | "agent" | "system";
+  kind: "prompt" | "reply" | "question" | "error" | "ask_question" | null;
+  text: string;
+  answeredAt: number | null;
+  createdAt: number;
+}

@@ -17,15 +17,13 @@
   --color-accent: light-dark(#3d5f56, #6ba093);
   --color-on-accent: light-dark(#ffffff, #15171c);
   --color-danger: light-dark(#b3261e, #ef7167);
+  /* Fixed attention red (red in both themes) for rail badges; the white count
+     text clears AA contrast on it and it matches the Windows overlay badge. */
+  --color-attention: #c62828;
   /* Agent execution status tones: the card's status dot carries the colour;
      the light theme keeps AA-dark values, the dark theme brightens them. */
   --color-success: light-dark(#257a46, #7fc9a2);
   --color-warning: light-dark(#9a6700, #e0b45c);
-  /* Week-strip date tones: the light theme keeps the AA-compliant muted/danger
-     values; the dark theme brightens them so small date text reads stronger on
-     the sunken header band. */
-  --color-date-weekday: light-dark(#666b74, #b7bdc7);
-  --color-date-weekend: light-dark(#b3261e, #f6908a);
 
   --color-chip-0: light-dark(#f8d3d7, #5b2a35);
   --color-chip-1: light-dark(#f7e1c2, #57452a);
@@ -165,9 +163,9 @@ dialog :where(input, textarea, select, button):focus-visible {
 
 /* The same thin tonal edge for every control OUTSIDE a floating dialog: the
    board column "+", the card robot/interrupt buttons, context-menu items, the
-   rail buttons, the week-strip controls and the settings screen. Unlayered so
+   rail buttons and the settings screen. Unlayered so
    it outranks the browser's default ring everywhere, :where()-scoped so
-   component classes keep override rights (.select-base, .clamp-slider and the
+   component classes keep override rights (.select-base and the
    project swatches keep their accent focus styles); dialog-internal controls
    stay with the rule above. */
 :where(button, input, textarea, select, [role="menuitem"], a):not(dialog *):focus-visible {
@@ -184,55 +182,50 @@ dialog::backdrop {
   overscroll-behavior: contain;
 }
 
-/* Card description typography token: the fixed 18px line box the 13px
-   description type sits on. A fixed leading keeps the clamp box a whole
-   multiple of the line height (see .card-clamp below). */
-:root {
-  --card-desc-leading: 18px;
+/* Dialog entry animation: dialogs mount closed and showModal() opens them,
+   so the fade — and the card dialogs' scale — run from @starting-style when
+   [open] first applies. The transition list carries display and overlay with
+   allow-discrete as the top-layer shape requires; the exit half stays inert
+   here because React unmounts these dialogs on close, but the rule keeps
+   every dialog animatable if one is ever kept mounted across a close (the
+   delete confirmation already is). The scale rides only on the card dialogs:
+   the lightbox fills the viewport, where scaling would pull its darkened
+   edges in from the viewport border for the duration of the entry, so it
+   fades alone. Reduced motion drops the scale and shortens the fade. */
+dialog {
+  opacity: 0;
+  transition-property: opacity, transform, display, overlay;
+  transition-duration: 0.15s;
+  transition-timing-function: ease-out;
+  transition-behavior: allow-discrete;
 }
 
-/* Board card descriptions clamp to the configured line count; the board root
-   carries `--card-clamp-lines` (`none` when the setting is off). The fixed
-   `--card-desc-leading` line-height keeps whole lines, never half-line slivers. */
-.card-clamp {
-  display: -webkit-box;
-  -webkit-box-orient: vertical;
-  -webkit-line-clamp: var(--card-clamp-lines, 4);
-  overflow: hidden;
-  /* Exact-height backstop: the box caps at exactly N line boxes, so the clip
-     edge lands on the line-N boundary whichever edge the engine cuts at. The
-     element carries no vertical padding (the spacing lives in margins), so
-     the cap equals N whole lines. `none` makes the calc invalid at
-     computed-value time, dropping max-height to `none` — clamping off, full
-     description. */
-  max-height: calc(var(--card-clamp-lines, 4) * var(--card-desc-leading));
+dialog[open] {
+  opacity: 1;
+
+  @starting-style {
+    opacity: 0;
+  }
 }
 
-/* Clamp lines slider: theme tokens, WebKit pseudo-elements only — the target
-   runtime is latest Chromium WebView2, so no other vendor block and no
-   fallbacks. The focus outline stays visible after `appearance: none`. */
-.clamp-slider {
-  appearance: none;
-  block-size: 1rem;
-  background: transparent;
-  cursor: pointer;
+@media (prefers-reduced-motion: no-preference) {
+  dialog:not(.lightbox) {
+    transform: scale(0.96);
+  }
+
+  dialog:not(.lightbox)[open] {
+    transform: scale(1);
+
+    @starting-style {
+      transform: scale(0.96);
+    }
+  }
 }
-.clamp-slider::-webkit-slider-runnable-track {
-  block-size: 0.5rem;
-  border-radius: 9999px;
-  background: var(--color-line);
-}
-.clamp-slider::-webkit-slider-thumb {
-  appearance: none;
-  margin-block-start: -0.25rem;
-  inline-size: 1rem;
-  block-size: 1rem;
-  border-radius: 9999px;
-  background: var(--color-accent);
-}
-.clamp-slider:focus-visible {
-  outline: 2px solid var(--color-accent);
-  outline-offset: 2px;
+
+@media (prefers-reduced-motion: reduce) {
+  dialog {
+    transition-duration: 0.1s;
+  }
 }
 
 /* Rail chip list: centering is done by the list's flex `items-center` — no
@@ -261,4 +254,117 @@ dialog::backdrop {
    `--col-glow`, so one rule covers every glowing slot and both themes. */
 .col-glow {
   box-shadow: 0 0 8px color-mix(in oklab, var(--col-glow) 50%, transparent);
+}
+
+/* The carousel keeps native scrolling but hides the scrollbar visual:
+   position is communicated by the marker row and the edge arrows. */
+.board-scroller {
+  scrollbar-width: none;
+}
+.board-scroller::-webkit-scrollbar {
+  display: none;
+}
+
+/* The board viewport is focusable only for native arrow-key scrolling; the
+   viewport itself never draws a frame around the dashboard. */
+.board-scroller:focus-visible {
+  outline: none;
+}
+
+/* Active drag-scroll: live panning drives scrollLeft directly with snapping
+   and smooth scrolling off, text selection suppressed and a grabbing cursor. */
+.board-scroller.board-dragging {
+  scroll-snap-type: none;
+  scroll-behavior: auto;
+  user-select: none;
+  cursor: grabbing;
+}
+.board-scroller.board-dragging * {
+  cursor: grabbing;
+}
+
+/* The board carousel scrolls its control jumps smoothly; reduced motion
+   keeps every scroll instant. The initial target and the column-only reveal
+   set their scroll properties with behavior "instant" and stay unaffected. */
+@media (prefers-reduced-motion: no-preference) {
+  .board-scroller {
+    scroll-behavior: smooth;
+  }
+}
+
+/* Card agent control: a compact rounded-square glyph button whose state tone
+   (accent for PLAY, danger for STOP) drives the glyph colour, the faint tint
+   and the 1px inset ring. Hover deepens the tint and ring, adds a soft tonal
+   shadow and a slight lift, and washes the glyph with the tone; press scales
+   the button down. Reduced motion keeps every state change instant. */
+.agent-control {
+  --agent-tone: var(--color-accent);
+  color: var(--agent-tone);
+  background: color-mix(in oklab, var(--agent-tone) 5%, transparent);
+  box-shadow: inset 0 0 0 1px color-mix(in oklab, var(--agent-tone) 46%, transparent);
+  transition:
+    transform 0.16s ease-out,
+    background 0.16s ease-out,
+    box-shadow 0.16s ease-out;
+}
+.agent-control.is-stop {
+  --agent-tone: var(--color-danger);
+}
+.agent-control svg {
+  transition: transform 0.16s ease-out;
+}
+.agent-control:hover {
+  background: color-mix(in oklab, var(--agent-tone) 14%, transparent);
+  box-shadow:
+    inset 0 0 0 1px color-mix(in oklab, var(--agent-tone) 72%, transparent),
+    0 2px 6px color-mix(in oklab, var(--agent-tone) 24%, transparent);
+  transform: translateY(-1px);
+}
+.agent-control:hover svg {
+  transform: scale(1.06);
+}
+.agent-control:hover path,
+.agent-control:hover rect {
+  fill: color-mix(in oklab, var(--agent-tone) 26%, transparent);
+}
+.agent-control:active {
+  transform: scale(0.92);
+}
+
+/* Control presence: a card moving between columns (or its state gate
+   changing) grows the button in or shrinks it out quickly. The animations use
+   the individual `scale` property so the hover lift and press scale on
+   `transform` stay independent. */
+@keyframes agent-control-in {
+  from {
+    opacity: 0;
+    scale: 0.6;
+  }
+}
+@keyframes agent-control-out {
+  to {
+    opacity: 0;
+    scale: 0.6;
+  }
+}
+.agent-control.is-entering {
+  animation: agent-control-in 0.16s ease-out;
+}
+.agent-control.is-leaving {
+  pointer-events: none;
+  animation: agent-control-out 0.12s ease-in forwards;
+}
+
+@media (prefers-reduced-motion: reduce) {
+  .agent-control,
+  .agent-control svg {
+    transition: none;
+  }
+  .agent-control.is-entering,
+  .agent-control.is-leaving {
+    animation: none;
+  }
+  .agent-control.is-leaving {
+    opacity: 0;
+  }
 }

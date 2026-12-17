@@ -30,6 +30,7 @@ justplan-core = { path = "core" }
 justplan-protocol = { path = "protocol" }
 tauri = { version = "2", features = [] }
 tauri-plugin-opener = "2"
+serde = { version = "1", features = ["derive"] }
 serde_json = "1"
 rusqlite = { version = "0.43", features = ["bundled"] }
 chrono = "0.4"
@@ -39,6 +40,16 @@ tauri-plugin-dialog = "2"
 # The raw Win32 service API the mode detection queries; the server crate
 # builds its service lifecycle on the same declarations.
 justplan-scm = { path = "scm" }
+# The taskbar overlay badge: ITaskbarList3 plus the GDI icon drawing. Already
+# in Cargo.lock transitively through Tauri, so no new crate enters the tree.
+windows = { version = "0.62", features = [
+  "Win32_Foundation",
+  "Win32_Graphics_Gdi",
+  "Win32_System_Com",
+  "Win32_UI_HiDpi",
+  "Win32_UI_Shell",
+  "Win32_UI_WindowsAndMessaging",
+] }
 
 [dev-dependencies]
 # `db::temp_dir` is a test helper; the feature keeps it out of production

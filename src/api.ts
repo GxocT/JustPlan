@@ -1,12 +1,15 @@
 import { getVersion } from "@tauri-apps/api/app";
 import { invoke } from "@tauri-apps/api/core";
 import { listen } from "@tauri-apps/api/event";
-import { downscaleImage, pickImageFile } from "./image";
+import { downscaleImage, pickAttachmentFiles, pickImageFile, prepareAttachment } from "./image";
 import type {
+  AgentAttentionEventPayload,
+  AgentAttentionSnapshotDto,
   AgentConnectionDto,
   AgentEventPayload,
   AgentIntegrationDto,
   AgentStatusDto,
+  AttachmentDto,
   BoardDto,
   DatabaseInfoDto,
   McpChangedEvent,
@@ -15,33 +18,14 @@ import type {
   ServerStatusDto,
   StatusDto,
   TaskDto,
-  WeekViewDto,
+  TaskMessageDto,
 } from "./types";
 
 export const SETTINGS_KEYS = {
   lastActiveProject: "last_active_project",
   theme: "theme",
   language: "language",
-  clampEnabled: "board.clamp.enabled",
-  clampLines: "board.clamp.lines",
-  agentPrompt: "board.agent.prompt",
-  agentDispatchPrompt: "board.agent.dispatch.prompt",
 } as const;
-
-// Built-in fallback for the agent prompt template: used whenever the stored
-// value is missing or empty, so a fresh database still copies a useful command.
-export const DEFAULT_AGENT_PROMPT =
-  "Execute the task with task_id: [task_id] from JustPlan, project [project_name]";
-
-// Built-in fallback for the dispatch prompt template: the task fields plus the
-// write-back instruction. The agent reads the board with `task_list` and moves
-// the task with `task_move`; no specific status key or column count is named,
-// so the default stays valid on every board.
-export const DEFAULT_AGENT_DISPATCH_PROMPT =
-  "Execute the task with task_id: [task_id] from JustPlan, project [project_name]. " +
-  "Title: [title]. Description: [description]. Current status: [status]. " +
-  "When the work is done, write the outcome back to JustPlan: read the board with task_list, " +
-  "then move the task to the status matching its result with task_move.";
 
 // Browser test harness: without the Tauri IPC the command layer is served by
 // the in-memory mock (src/mockApi.ts). Under Tauri - dev or release - the mock
@@ -109,10 +93,18 @@ export const api = {
     const selected = await open({ directory: true, multiple: false });
     return typeof selected === "string" ? selected : null;
   },
-  addTask: (projectId: number, status: string, title: string, description: string) =>
+  // The optional image batch rides along with the creation: the task and
+  // its images commit as one operation. Absent means none.
+  addTask: (
+    projectId: number,
+    status: string,
+    title: string,
+    description: string,
+    images: string[] = [],
+  ) =>
     hasTauriIpc
-      ? invoke<TaskDto>("add_task", { projectId, status, title, description })
-      : (mock(m => m.addTask(projectId, status, title, description)) as Promise<TaskDto>),
+      ? invoke<TaskDto>("add_task", { projectId, status, title, description, images })
+      : (mock(m => m.addTask(projectId, status, title, description, images)) as Promise<TaskDto>),
   updateTask: (id: number, title: string, description: string) =>
     hasTauriIpc
       ? invoke<TaskDto>("update_task", { id, title, description })
@@ -121,6 +113,57 @@ export const api = {
     hasTauriIpc
       ? invoke<void>("delete_task", { id })
       : (mock(m => m.deleteTask(id)) as Promise<void>),
+  // The task attachments: a listing carries metadata only; the bytes travel
+  // solely through the on-demand read. The mutating pair is all-or-nothing,
+  // and the rejection travels back unchanged for the view to name it.
+  listTaskAttachments: (taskId: number) =>
+    hasTauriIpc
+      ? invoke<AttachmentDto[]>("task_attachment_list", { taskId })
+      : (mock(m => m.listTaskAttachments(taskId)) as Promise<AttachmentDto[]>),
+  getTaskAttachment: (taskId: number, attachmentId: number) =>
+    hasTauriIpc
+      ? invoke<string>("task_attachment_get", { taskId, attachmentId })
+      : (mock(m => m.getTaskAttachment(taskId, attachmentId)) as Promise<string>),
+  addTaskAttachments: (taskId: number, images: string[]) =>
+    hasTauriIpc
+      ? invoke<AttachmentDto[]>("task_attachment_add", { taskId, images })
+      : (mock(m => m.addTaskAttachments(taskId, images)) as Promise<AttachmentDto[]>),
+  deleteTaskAttachment: (taskId: number, attachmentId: number) =>
+    hasTauriIpc
+      ? invoke<void>("task_attachment_delete", { taskId, attachmentId })
+      : (mock(m => m.deleteTaskAttachment(taskId, attachmentId)) as Promise<void>),
+  // Platform picker for attachment images: a native multi-select under
+  // Tauri, a file input in the browser harness; both feed the same prepare
+  // ladder, so the rejection happens locally before anything is sent.
+  // Resolves with null when the user cancels.
+  pickAttachmentImages: async (): Promise<string[] | null> => {
+    if (!hasTauriIpc) {
+      const sources = await pickAttachmentFiles();
+      if (!sources) return null;
+      const prepared: string[] = [];
+      for (const source of sources) prepared.push(await prepareAttachment(source));
+      return prepared;
+    }
+    const { open } = await import("@tauri-apps/plugin-dialog");
+    const selected = await open({
+      multiple: true,
+      directory: false,
+      filters: [{ name: "Images", extensions: ["png", "jpg", "jpeg", "webp"] }],
+    });
+    const paths =
+      selected === null
+        ? []
+        : Array.isArray(selected)
+          ? selected
+          : [selected];
+    if (paths.length === 0) return null;
+    const prepared: string[] = [];
+    for (const path of paths) {
+      const source = await invoke<string>("read_project_image", { path });
+      prepared.push(await prepareAttachment(source));
+    }
+    return prepared;
+  },
   getBoard: (projectId: number) =>
     hasTauriIpc
       ? invoke<BoardDto>("get_board", { projectId })
@@ -129,16 +172,16 @@ export const api = {
     hasTauriIpc
       ? invoke<TaskDto>("move_task", { taskId, targetStatus, targetIndex })
       : (mock(m => m.moveTask(taskId, targetStatus, targetIndex)) as Promise<TaskDto>),
+  moveProject: (projectId: number, targetIndex: number) =>
+    hasTauriIpc
+      ? invoke<ProjectDto>("move_project", { projectId, targetIndex })
+      : (mock(m => m.moveProject(projectId, targetIndex)) as Promise<ProjectDto>),
   // Status creation goes straight to the backend: the capacity limit lives
   // only in the database trigger and the rejection travels back unchanged.
   // No screen calls it yet; the browser harness exercises statuses through
   // its own mock hook.
   addStatus: (key: string, position: number, labelKey: string) =>
     invoke<StatusDto>("status_create", { key, position, labelKey }),
-  getWeekView: () =>
-    hasTauriIpc
-      ? invoke<WeekViewDto>("get_week_view")
-      : (mock(m => m.getWeekView()) as Promise<WeekViewDto>),
   getSetting: (key: string) =>
     hasTauriIpc
       ? invoke<string | null>("get_setting", { key })
@@ -205,6 +248,25 @@ export const api = {
     hasTauriIpc
       ? invoke<AgentStatusDto[]>("agent_statuses")
       : (mock(m => m.agentStatuses()) as Promise<AgentStatusDto[]>),
+  // Runtime-only attention counts: the state read after subscribing, the
+  // active view/focus clearing report, the database-switch reset and the
+  // taskbar overlay handoff (no-op in the browser harness).
+  agentAttentionState: () =>
+    hasTauriIpc
+      ? invoke<AgentAttentionSnapshotDto>("agent_attention_state")
+      : (mock(m => m.agentAttentionState()) as Promise<AgentAttentionSnapshotDto>),
+  agentAttentionSetView: (activeProjectId: number | null, boardVisible: boolean) =>
+    hasTauriIpc
+      ? invoke<void>("agent_attention_set_view", { activeProjectId, boardVisible })
+      : (mock(m => m.agentAttentionSetView(activeProjectId, boardVisible)) as Promise<void>),
+  agentAttentionReset: () =>
+    hasTauriIpc
+      ? invoke<void>("agent_attention_reset")
+      : (mock(m => m.agentAttentionReset()) as Promise<void>),
+  agentAttentionSetTaskbarBadge: (count: number, description: string) =>
+    hasTauriIpc
+      ? invoke<void>("agent_attention_set_taskbar_badge", { count, description })
+      : (mock(m => m.agentAttentionSetTaskbarBadge(count, description)) as Promise<void>),
   // The approval overlay's decision: `allow` maps to `once`/`reject`. A
   // request already resolved elsewhere resolves silently (stale, not an
   // error); the status resync tells the card what happened.
@@ -214,6 +276,24 @@ export const api = {
       : mock(m => {
           m.agentReplyPermission(requestId, allow ? "once" : "reject");
         }),
+  // The task chat thread: the listing carries role, kind, text and time per
+  // message; the composer sends a follow-up — send first, persist second,
+  // the refusal travels back unchanged for the view to show.
+  listTaskMessages: (taskId: number) =>
+    hasTauriIpc
+      ? invoke<TaskMessageDto[]>("task_message_list", { taskId })
+      : (mock(m => m.taskMessageList(taskId)) as Promise<TaskMessageDto[]>),
+  agentSendFollowUp: (taskId: number, text: string) =>
+    hasTauriIpc
+      ? invoke<void>("agent_send_follow_up", { taskId, text })
+      : (mock(m => m.agentSendFollowUp(taskId, text)) as Promise<void>),
+  // The ask lifecycle's answer: the text goes out through the follow-up
+  // route and the question is marked answered only once the delivery
+  // succeeded — an undeliverable answer leaves it pending.
+  agentAnswerQuestion: (questionId: string, text: string) =>
+    hasTauriIpc
+      ? invoke<void>("agent_answer_question", { questionId, text })
+      : (mock(m => m.agentAnswerQuestion(questionId, text)) as Promise<void>),
   // The integration settings: the stored preference pair behind the Agent
   // Integration group, and the one-shot connection test whose failure
   // travels as a machine code the UI maps to its catalog.
@@ -263,6 +343,25 @@ export function onMcpChanged(handler: (event: McpChangedEvent) => void): () => v
   const subscribe: Promise<() => void> = hasTauriIpc
     ? listen<McpChangedEvent>("mcp:changed", (event) => handler(event.payload))
     : (mock(m => m.onMcpChanged(handler)) as Promise<() => void>);
+  void subscribe.then((fn) => {
+    // The subscription may resolve after an immediate unmount.
+    if (cancelled) fn();
+    else unlisten = fn;
+  });
+  return () => {
+    cancelled = true;
+    unlisten?.();
+  };
+}
+
+// Subscribes to the runtime attention channel — snapshot updates and
+// chime-qualified transitions — and returns the unsubscribe function.
+export function onAgentAttention(handler: (payload: AgentAttentionEventPayload) => void): () => void {
+  let cancelled = false;
+  let unlisten: (() => void) | undefined;
+  const subscribe: Promise<() => void> = hasTauriIpc
+    ? listen<AgentAttentionEventPayload>("agent-attention", (event) => handler(event.payload))
+    : (mock(m => m.onAgentAttention(handler)) as Promise<() => void>);
   void subscribe.then((fn) => {
     // The subscription may resolve after an immediate unmount.
     if (cancelled) fn();

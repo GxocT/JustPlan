@@ -1,35 +1,33 @@
 import { useEffect, useRef, useState } from "react";
 import { useT } from "../i18n";
-import type { TaskDto } from "../types";
-import { TrashIcon } from "./Icons";
+import {
+  AttachmentStrip,
+  mapAttachmentError,
+  type AttachmentStripHandle,
+} from "./AttachmentStrip";
 
-// App state driving the overlay: edit an existing task, or create a new one
-// in the column the "+" or the board context menu named. There is no close
-// control; Escape and a backdrop click dismiss through the dialog, and a
-// successful save closes it (App).
-export type DetailState =
-  | { mode: "edit"; task: TaskDto }
-  | { mode: "create"; targetStatus: string };
-
-interface TaskDetailProps {
-  detail: DetailState;
+interface TaskCreateProps {
   onClose(): void;
-  // Returns false when a layer rejected the save; the view stays open.
-  onSave(title: string, description: string): Promise<boolean>;
-  onDelete(): void;
+  // Resolves with null on success; otherwise the rejection's message, which
+  // the view renders below the strip. The view stays open when the save is
+  // refused (App closes it on success).
+  onSave(title: string, description: string, images: string[]): Promise<string | null>;
 }
 
-// Detail is an overlay: closing it always returns to the view it was opened from.
-export function TaskDetail({ detail, onClose, onSave, onDelete }: TaskDetailProps) {
+// The create card: today's detail form verbatim — title input, description
+// textarea, the attachment strip, Save with its always-visible hint, and the
+// two keys (Ctrl+Enter saves, Enter moves to the description). Creation is
+// the only job here; an existing task opens the view card instead.
+export function TaskCreate({ onClose, onSave }: TaskCreateProps) {
   const t = useT();
   const dialogRef = useRef<HTMLDialogElement>(null);
-  const confirmRef = useRef<HTMLDialogElement>(null);
   const descRef = useRef<HTMLTextAreaElement>(null);
-  const editing = detail.mode === "edit";
-  const [title, setTitle] = useState(editing ? detail.task.title : "");
-  const [description, setDescription] = useState(
-    editing ? (detail.task.description ?? "") : "",
-  );
+  const stripRef = useRef<AttachmentStripHandle>(null);
+  const [title, setTitle] = useState("");
+  const [description, setDescription] = useState("");
+  // A refused creation (or a rejected image) names its reason below the
+  // strip; the card stays open with its fields and pending images.
+  const [imageError, setImageError] = useState<string | null>(null);
 
   useEffect(() => {
     dialogRef.current?.showModal();
@@ -46,22 +44,36 @@ export function TaskDetail({ detail, onClose, onSave, onDelete }: TaskDetailProp
     if (!canSave) return;
     const trimmedTitle = title.trim();
     const trimmedDescription = description.trim();
-    // A blank description falls back to the title (create and edit modes), so
-    // every stored task keeps content and the backend's non-empty-description
-    // invariant holds without any backend change.
+    // A blank description falls back to the title, so every stored task
+    // keeps content and the backend's non-empty-description invariant holds
+    // without any backend change. The images are the strip's pending batch:
+    // they commit together with the task.
+    const images = stripRef.current?.pendingUrls() ?? [];
     void onSave(
       trimmedTitle,
       trimmedDescription !== "" ? trimmedDescription : trimmedTitle,
-    );
+      images,
+    ).then((failure) => {
+      // A refused save keeps the view open; an image rejection names its
+      // reason below the strip.
+      if (failure !== null) setImageError(mapAttachmentError(failure, t));
+    });
   }
 
   return (
     <dialog
       ref={dialogRef}
       onClose={onClose}
+      // The engine delivers the cancel event to every open modal dialog, so
+      // while the preview is stacked on top the detail refuses it: Escape
+      // belongs to the lightbox, and the detail stays put underneath.
+      onCancel={(e) => {
+        if (stripRef.current?.previewOpen()) e.preventDefault();
+      }}
       // Light dismiss: backdrop clicks close the dialog natively.
       {...({ closedby: "any" } as object)}
       aria-labelledby="detail-title-label"
+      onPaste={(e) => stripRef.current?.paste(e)}
       className="m-auto w-[39rem] max-w-[90vw] rounded-2xl border border-line bg-sunken p-4 text-ink shadow-xl backdrop:bg-black/40"
     >
       <form
@@ -105,12 +117,9 @@ export function TaskDetail({ detail, onClose, onSave, onDelete }: TaskDetailProp
           {t("detail.descriptionField")}
         </label>
         {/* The scroll lives here, outside the text zone: this wrapper is the
-            scroll view (sunken, like the dialog card), and the textarea grows
-            with its content (field-sizing) so no scrollbar ever appears inside
-            it. Right gutter pr-0.5 mirrors the dashboard column scroller
-            (p-0.5): the same gap between the scrollbar and the content card.
-            Left stays flush (no padding) so the field aligns with the other
-            fields, like the dashboard cards align with the column header. */}
+            scroll view (sunken, like the dialog card), the textarea grows with
+            its content (field-sizing) and the image strip sits inside it, so a
+            long description and the thumbnails scroll together. */}
         <div className="max-h-72 overflow-y-auto rounded-lg bg-sunken py-0.5 pr-0.5">
           <textarea
             ref={descRef}
@@ -119,22 +128,18 @@ export function TaskDetail({ detail, onClose, onSave, onDelete }: TaskDetailProp
             onChange={(e) => setDescription(e.target.value)}
             className="detail-focus block min-h-30 w-full resize-none rounded-lg border border-line bg-raised px-3 py-2 text-sm text-ink field-sizing-content"
           />
+          <AttachmentStrip taskId={null} onError={setImageError} ref={stripRef} />
         </div>
+        {/* The error renders below the strip: nothing above moves when a
+            message appears, so the fields stay put. */}
+        {imageError && (
+          <p className="mt-2 text-xs text-danger" role="alert">
+            {imageError}
+          </p>
+        )}
 
         <div className="mt-4 flex items-end justify-between">
-          {editing ? (
-            <button
-              type="button"
-              onClick={() => confirmRef.current?.showModal()}
-              aria-label={t("detail.delete")}
-              title={t("detail.delete")}
-              className="grid size-10 place-items-center rounded-xl border border-line text-danger hover:bg-sunken"
-            >
-              <TrashIcon className="size-5" />
-            </button>
-          ) : (
-            <span />
-          )}
+          <span />
           {/* The hint is always rendered, so toggling the save control's active
               state never moves the layout. */}
           <div className="flex flex-col items-end gap-1">
@@ -149,39 +154,6 @@ export function TaskDetail({ detail, onClose, onSave, onDelete }: TaskDetailProp
           </div>
         </div>
       </form>
-
-      {editing && (
-        <dialog
-          ref={confirmRef}
-          aria-labelledby="detail-confirm-title"
-          className="m-auto w-80 rounded-2xl border border-line bg-raised p-4 text-ink shadow-xl backdrop:bg-black/40"
-        >
-          <h2 id="detail-confirm-title" className="mb-2 text-base font-semibold">
-            {t("dialog.deleteTask.title")}
-          </h2>
-          <p className="text-sm text-muted">{t("dialog.deleteTask.body")}</p>
-          <div className="mt-4 flex justify-end gap-2">
-            <button
-              type="button"
-              autoFocus
-              onClick={() => confirmRef.current?.close()}
-              className="detail-focus rounded-lg border border-line px-3 py-1.5 text-sm"
-            >
-              {t("dialog.action.cancel")}
-            </button>
-            <button
-              type="button"
-              onClick={() => {
-                confirmRef.current?.close();
-                onDelete();
-              }}
-              className="detail-focus rounded-lg bg-danger px-3 py-1.5 text-sm font-medium text-white"
-            >
-              {t("dialog.deleteTask.confirm")}
-            </button>
-          </div>
-        </dialog>
-      )}
     </dialog>
   );
 }

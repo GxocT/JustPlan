@@ -1,5 +1,7 @@
+mod agent_attention;
 mod agent_dispatch;
 mod opencode;
+mod phase_contracts;
 mod revision_poll;
 pub mod server_client;
 mod server_http;
@@ -7,6 +9,7 @@ mod server_process;
 mod server_update;
 mod service_install;
 mod service_mode;
+mod taskbar_overlay;
 
 #[cfg(test)]
 mod server_test_harness;
@@ -21,11 +24,14 @@ use tauri::{AppHandle, Emitter, Manager, State};
 
 use justplan_core::{db, projects};
 use justplan_protocol::{
-    AgentConnectionDto, AgentIntegrationDto, AgentStatusDto, BoardDto, DatabaseInfoDto,
-    McpStatusDto, ProjectDto, ServerStatusDto, StatusDto, TaskDto, WeekViewDto,
+    AgentConnectionDto, AgentIntegrationDto, AgentStatusDto, AttachmentDto, BoardDto,
+    DatabaseInfoDto, McpStatusDto, ProjectDto, ServerStatusDto, StatusDto, TaskDto,
+    TaskMessageDto,
 };
+use crate::agent_attention::{AgentAttentionSnapshotDto, AttentionTracker};
 use crate::opencode::events::EventHandle;
 use crate::server_client::{ConnectionState, Mode, ServerClient};
+use crate::taskbar_overlay::TaskbarBadge;
 
 pub struct AppState {
     /// The single-flight registry for agent dispatches: one dispatch in
@@ -34,6 +40,11 @@ pub struct AppState {
     /// The connection service every data command goes through; the server
     /// owns the planner database now.
     server: Arc<ServerClient>,
+    /// Runtime-only agent attention counts and transition observations.
+    attention: Arc<AttentionTracker>,
+    /// The taskbar overlay seam: the Windows worker in production, a
+    /// recording fake in tests.
+    taskbar: Arc<dyn TaskbarBadge>,
 }
 
 impl AppState {
@@ -41,6 +52,45 @@ impl AppState {
     /// through (design D12).
     pub(crate) fn server(&self) -> &Arc<ServerClient> {
         &self.server
+    }
+
+    pub(crate) fn attention(&self) -> &Arc<AttentionTracker> {
+        &self.attention
+    }
+
+    pub(crate) fn agent_in_flight(&self) -> &agent_dispatch::InFlight {
+        &self.agent_in_flight
+    }
+
+    fn agent_attention_state(&self) -> AgentAttentionSnapshotDto {
+        self.attention.snapshot()
+    }
+
+    fn agent_attention_set_view(&self, active_project_id: Option<i64>, board_visible: bool) {
+        self.attention.set_view(active_project_id, board_visible);
+    }
+
+    fn agent_attention_reset(&self) {
+        self.attention.reset();
+    }
+
+    fn agent_attention_set_taskbar_badge(&self, count: u32, description: String) {
+        self.taskbar.set_badge(count, &description);
+    }
+
+    /// Persists the integration switch before the pipeline slot is synced.
+    fn persist_integration_enabled(&self, enabled: bool) -> Result<(), String> {
+        agent_dispatch::set_integration_enabled(&self.server, enabled)
+    }
+
+    /// Settles the switch after the pipeline slot synced: turning the
+    /// integration off clears every runtime attention count and observation.
+    fn finish_integration_toggle(&self, enabled: bool) -> Result<AgentIntegrationDto, String> {
+        if !enabled {
+            self.attention.reset();
+        }
+        let (enabled, provider) = agent_dispatch::read_integration(&self.server)?;
+        Ok(AgentIntegrationDto { enabled, provider })
     }
 }
 
@@ -123,9 +173,20 @@ impl AppState {
         // No registration means nothing to interrupt.
         let registration = crate::opencode::service::registration_path().ok();
         if let Some(path) = registration.as_deref() {
-            agent_dispatch::before_project_delete(&self.server, path, id);
+            agent_dispatch::before_project_delete(&self.server, path, id, &self.attention);
         }
-        api_call!(self.server, "project_delete", json!({ "id": id }), ())
+        api_call!(self.server, "project_delete", json!({ "id": id }), ())?;
+        self.attention.drop_project(id);
+        Ok(())
+    }
+
+    fn move_project(&self, project_id: i64, target_index: i64) -> Result<ProjectDto, String> {
+        api_call!(
+            self.server,
+            "project_move",
+            json!({ "project_id": project_id, "target_index": target_index }),
+            ProjectDto
+        )
     }
 
     fn add_task(
@@ -134,6 +195,7 @@ impl AppState {
         status: String,
         title: String,
         description: String,
+        images: Option<Vec<String>>,
     ) -> Result<TaskDto, String> {
         api_call!(
             self.server,
@@ -143,8 +205,66 @@ impl AppState {
                 "status": status,
                 "title": title,
                 "description": description,
+                "images": images.unwrap_or_default(),
             }),
             TaskDto
+        )
+    }
+
+    /// The task's image metadata, in stored order — never the bytes.
+    fn task_attachment_list(&self, task_id: i64) -> Result<Vec<AttachmentDto>, String> {
+        api_call!(
+            self.server,
+            "task_attachment_list",
+            json!({ "task_id": task_id }),
+            Vec<AttachmentDto>
+        )
+    }
+
+    /// One image's content as its stored data URL; the read names both the
+    /// task and the image.
+    fn task_attachment_get(&self, task_id: i64, attachment_id: i64) -> Result<String, String> {
+        api_call!(
+            self.server,
+            "task_attachment_get",
+            json!({ "task_id": task_id, "attachment_id": attachment_id }),
+            String
+        )
+    }
+
+    /// Adds a batch of prepared image data URLs; the server validates every
+    /// element and the call is all-or-nothing.
+    fn task_attachment_add(
+        &self,
+        task_id: i64,
+        images: Vec<String>,
+    ) -> Result<Vec<AttachmentDto>, String> {
+        api_call!(
+            self.server,
+            "task_attachment_add",
+            json!({ "task_id": task_id, "images": images }),
+            Vec<AttachmentDto>
+        )
+    }
+
+    fn task_attachment_delete(&self, task_id: i64, attachment_id: i64) -> Result<(), String> {
+        api_call!(
+            self.server,
+            "task_attachment_delete",
+            json!({ "task_id": task_id, "attachment_id": attachment_id }),
+            ()
+        )
+    }
+
+    /// The task's agent-chat thread in order: role, kind, text and time per
+    /// message. The frontend refreshes it on agent events; chat rows never
+    /// move the planner revision (server API), so this is a plain read.
+    fn task_message_list(&self, task_id: i64) -> Result<Vec<TaskMessageDto>, String> {
+        api_call!(
+            self.server,
+            "task_message_list",
+            json!({ "task_id": task_id }),
+            Vec<TaskMessageDto>
         )
     }
 
@@ -167,7 +287,7 @@ impl AppState {
         // delete: local interruption, then the server cascade (design D12).
         let registration = crate::opencode::service::registration_path().ok();
         if let Some(path) = registration.as_deref() {
-            agent_dispatch::before_task_delete(&self.server, path, id);
+            agent_dispatch::before_task_delete(&self.server, path, id, &self.attention);
         }
         api_call!(self.server, "task_delete", json!({ "id": id }), ())
     }
@@ -213,10 +333,6 @@ impl AppState {
             json!({ "key": key, "position": position, "label_key": label_key }),
             StatusDto
         )
-    }
-
-    fn get_week_view(&self) -> Result<WeekViewDto, String> {
-        api_call!(self.server, "week_view_get", json!({}), WeekViewDto)
     }
 
     fn get_setting(&self, key: String) -> Result<Option<String>, String> {
@@ -296,14 +412,66 @@ fn delete_project(state: State<AppState>, id: i64) -> Result<(), String> {
 }
 
 #[tauri::command]
+fn move_project(
+    state: State<AppState>,
+    project_id: i64,
+    target_index: i64,
+) -> Result<ProjectDto, String> {
+    state.move_project(project_id, target_index)
+}
+
+#[tauri::command]
 fn add_task(
     state: State<AppState>,
     project_id: i64,
     status: String,
     title: String,
     description: String,
+    images: Option<Vec<String>>,
 ) -> Result<TaskDto, String> {
-    state.add_task(project_id, status, title, description)
+    state.add_task(project_id, status, title, description, images)
+}
+
+/// The task's image metadata, in stored order; no image content travels.
+#[tauri::command]
+fn task_attachment_list(state: State<AppState>, task_id: i64) -> Result<Vec<AttachmentDto>, String> {
+    state.task_attachment_list(task_id)
+}
+
+/// One image's content as its stored data URL.
+#[tauri::command]
+fn task_attachment_get(
+    state: State<AppState>,
+    task_id: i64,
+    attachment_id: i64,
+) -> Result<String, String> {
+    state.task_attachment_get(task_id, attachment_id)
+}
+
+/// Adds a batch of prepared image data URLs to an existing task.
+#[tauri::command]
+fn task_attachment_add(
+    state: State<AppState>,
+    task_id: i64,
+    images: Vec<String>,
+) -> Result<Vec<AttachmentDto>, String> {
+    state.task_attachment_add(task_id, images)
+}
+
+#[tauri::command]
+fn task_attachment_delete(
+    state: State<AppState>,
+    task_id: i64,
+    attachment_id: i64,
+) -> Result<(), String> {
+    state.task_attachment_delete(task_id, attachment_id)
+}
+
+/// The task's agent-chat thread: role, kind, text and time per message, in
+/// order. Empty for a task that was never dispatched.
+#[tauri::command]
+fn task_message_list(state: State<AppState>, task_id: i64) -> Result<Vec<TaskMessageDto>, String> {
+    state.task_message_list(task_id)
 }
 
 #[tauri::command]
@@ -344,11 +512,6 @@ fn status_create(
     label_key: String,
 ) -> Result<StatusDto, String> {
     state.status_create(key, position, label_key)
-}
-
-#[tauri::command]
-fn get_week_view(state: State<AppState>) -> Result<WeekViewDto, String> {
-    state.get_week_view()
 }
 
 #[tauri::command]
@@ -463,13 +626,12 @@ fn agent_set_integration_enabled(
     pipeline: State<Mutex<Option<EventHandle>>>,
     enabled: bool,
 ) -> Result<AgentIntegrationDto, String> {
-    agent_dispatch::set_integration_enabled(&state.server, enabled)?;
+    state.persist_integration_enabled(enabled)?;
     let mut slot = pipeline.lock().map_err(|e| e.to_string())?;
     agent_dispatch::sync_pipeline_slot(&mut slot, enabled, || {
         agent_dispatch::spawn_event_pipeline(app.clone())
     });
-    let (enabled, provider) = agent_dispatch::read_integration(&state.server)?;
-    Ok(AgentIntegrationDto { enabled, provider })
+    state.finish_integration_toggle(enabled)
 }
 
 /// Persists the selected provider. The selector offers the implemented
@@ -523,7 +685,59 @@ fn agent_dispatch(
                 registration,
                 task_id,
                 &prompt_text,
+                &state.attention,
                 &state.agent_in_flight,
+            )
+        },
+    )
+}
+
+/// Sends a follow-up into the task's latest session and persists it in the
+/// thread: send first, persist second, with a fresh idempotency id — an
+/// undeliverable send enters nothing. A 404 (the session is gone) creates a
+/// fresh unseeded session in the project's working directory and sends there
+/// (spec). Same integration gate as the dispatch (design D3).
+#[tauri::command]
+fn agent_send_follow_up(
+    state: State<AppState>,
+    task_id: i64,
+    text: String,
+) -> Result<(), String> {
+    agent_dispatch::gated_call(
+        &state.server,
+        || crate::opencode::service::registration_path().map_err(|error| error.to_string()),
+        |registration| {
+            agent_dispatch::send_follow_up(
+                &state.server,
+                registration,
+                task_id,
+                &text,
+                &state.attention,
+            )
+        },
+    )
+}
+
+/// Answers one pending ask question of a task: the answer goes out through
+/// the follow-up route and the question is marked answered only once the
+/// delivery succeeded — an undeliverable answer leaves it pending. Same
+/// integration gate as the dispatch (design D3).
+#[tauri::command]
+fn agent_answer_question(
+    state: State<AppState>,
+    question_id: String,
+    text: String,
+) -> Result<(), String> {
+    agent_dispatch::gated_call(
+        &state.server,
+        || crate::opencode::service::registration_path().map_err(|error| error.to_string()),
+        |registration| {
+            agent_dispatch::answer_question(
+                &state.server,
+                registration,
+                &question_id,
+                &text,
+                &state.attention,
             )
         },
     )
@@ -537,8 +751,44 @@ fn agent_interrupt(state: State<AppState>, task_id: i64) -> Result<(), String> {
     agent_dispatch::gated_call(
         &state.server,
         || crate::opencode::service::registration_path().map_err(|error| error.to_string()),
-        |registration| agent_dispatch::interrupt(&state.server, registration, task_id),
+        |registration| {
+            agent_dispatch::interrupt(&state.server, registration, task_id, &state.attention)
+        },
     )
+}
+
+/// The runtime attention snapshot the frontend reads after subscribing.
+#[tauri::command]
+fn agent_attention_state(state: State<AppState>) -> AgentAttentionSnapshotDto {
+    state.agent_attention_state()
+}
+
+/// Reports the frontend's active project and whether its board is visible;
+/// the backend owns the focus/clearing decision.
+#[tauri::command]
+fn agent_attention_set_view(
+    state: State<AppState>,
+    active_project_id: Option<i64>,
+    board_visible: bool,
+) {
+    state.agent_attention_set_view(active_project_id, board_visible);
+}
+
+/// Clears all runtime attention state (database switch).
+#[tauri::command]
+fn agent_attention_reset(state: State<AppState>) {
+    state.agent_attention_reset();
+}
+
+/// Hands the taskbar total and its localized accessible description to the
+/// Windows overlay worker.
+#[tauri::command]
+fn agent_attention_set_taskbar_badge(
+    state: State<AppState>,
+    count: u32,
+    description: String,
+) {
+    state.agent_attention_set_taskbar_badge(count, description);
 }
 
 /// Sends the user's decision for one of a task's pending permission requests.
@@ -590,6 +840,35 @@ pub fn run() {
             // the fallback log location for the server-start failure below.
             let fallback = app.path().app_data_dir()?;
             let server = Arc::new(ServerClient::start());
+            // The runtime attention tracker: emits `agent-attention` on the
+            // Tauri event bus; counts are never persisted.
+            let attention = Arc::new(AttentionTracker::new(Arc::new(
+                crate::agent_attention::AppAttentionSink(app.handle().clone()),
+            )));
+            // The Windows taskbar overlay worker: captures the main window's
+            // HWND as an opaque isize; other platforms get a no-op stub.
+            let taskbar: Arc<dyn TaskbarBadge> = {
+                let window = app.get_webview_window("main");
+                #[cfg(windows)]
+                {
+                    match window.as_ref().and_then(|window| window.hwnd().ok()) {
+                        Some(hwnd) => {
+                            Arc::new(taskbar_overlay::TaskbarWorker::spawn(hwnd.0 as isize))
+                        }
+                        None => {
+                            eprintln!(
+                                "taskbar_overlay: the main window handle is unavailable"
+                            );
+                            Arc::new(taskbar_overlay::NoopTaskbarBadge)
+                        }
+                    }
+                }
+                #[cfg(not(windows))]
+                {
+                    let _ = window;
+                    Arc::new(taskbar_overlay::NoopTaskbarBadge)
+                }
+            };
             // The agent event pipeline slot (design D4): managed before the
             // transition hook, because the hook's spawn decision touches it.
             app.manage(Mutex::new(None::<EventHandle>));
@@ -621,12 +900,29 @@ pub fn run() {
             app.manage(AppState {
                 agent_in_flight: Mutex::new(HashSet::new()),
                 server: Arc::clone(&server),
+                attention: Arc::clone(&attention),
+                taskbar,
             });
+            // Main-window focus drives the attention clearing rule: focus
+            // gained clears only the active project, focus lost accumulates.
+            if let Some(window) = app.get_webview_window("main") {
+                let focus_attention = Arc::clone(&attention);
+                window.on_window_event(move |event| {
+                    if let tauri::WindowEvent::Focused(focused) = event {
+                        focus_attention.set_focused(*focused);
+                    }
+                });
+            }
             // Change notification (design D6): an agent mutating data
             // through MCP, or a second client, must reach this one without
             // a restart — the poll emits the existing frontend event when
-            // the revision moves.
-            revision_poll::spawn(app.handle().clone(), Arc::clone(&server));
+            // the revision moves. Each successful round also feeds the
+            // attention sync for pending ask questions and project pruning.
+            let sync_server = Arc::clone(&server);
+            let sync_attention = Arc::clone(&attention);
+            revision_poll::spawn(app.handle().clone(), Arc::clone(&server), move |mode| {
+                agent_dispatch::sync_attention(&sync_server, &sync_attention, mode);
+            });
             // Bring the server up in the background (design D8): a running
             // server is reused, an absent portable one is started detached
             // from the client folder. A failure stays in the connection
@@ -665,13 +961,18 @@ pub fn run() {
             update_project,
             read_project_image,
             delete_project,
+            move_project,
             add_task,
+            task_attachment_list,
+            task_attachment_get,
+            task_attachment_add,
+            task_attachment_delete,
+            task_message_list,
             update_task,
             delete_task,
             get_board,
             move_task,
             status_create,
-            get_week_view,
             get_setting,
             set_setting,
             get_database_info,
@@ -682,9 +983,15 @@ pub fn run() {
             uninstall_service,
             update_server,
             agent_dispatch,
+            agent_send_follow_up,
+            agent_answer_question,
             agent_interrupt,
             agent_reply_permission,
             agent_statuses,
+            agent_attention_state,
+            agent_attention_set_view,
+            agent_attention_reset,
+            agent_attention_set_taskbar_badge,
             agent_integration_status,
             agent_set_integration_enabled,
             agent_set_provider,
@@ -702,36 +1009,39 @@ mod tests {
     use std::time::{Duration, Instant};
 
     use crate::revision_poll::{poll_once, Round};
-    use crate::server_client::{mode_cell, Mode};
+    use crate::server_client::{mode_cell, Mode, Resolve};
     use crate::server_test_harness::{client_folder, resolver_for, shutdown, TestServer};
+    use crate::server_test_stub::{Behavior, Stub, response};
+    use justplan_core::server_config::ServerConfig;
+    use std::path::PathBuf;
 
     #[test]
     fn status_create_surfaces_the_database_rejection_through_the_api() {
-        // The capacity trigger is the only authority: insert until it
-        // rejects, and the rejection is the database message, unchanged
-        // through the API (design D4).
+        // The capacity trigger is the only authority: the seeded set sits at
+        // the cap, so free an unreferenced row first; the next insert past
+        // the cap is then rejected, and the rejection is the database
+        // message, unchanged through the API (design D4).
         let server = TestServer::start("status-create");
         let app_state = app_state_with(Arc::clone(&server.client));
 
+        let db_path = server.dir.join("data").join(justplan_core::db::DB_FILE_NAME);
+        {
+            let conn = rusqlite::Connection::open(&db_path).unwrap();
+            conn.execute("DELETE FROM statuses WHERE key = 'archive'", [])
+                .unwrap();
+        }
+
         let created = app_state
-            .status_create("review".to_string(), 4, "column.review".to_string())
+            .status_create("review".to_string(), 7, "column.review".to_string())
             .unwrap();
         assert_eq!(created.key, "review");
-        assert_eq!(created.position, 4);
+        assert_eq!(created.position, 7);
         assert_eq!(created.label_key, "column.review");
 
-        let mut rejection = None;
-        for index in 0..64 {
-            if let Err(error) = app_state.status_create(
-                format!("extra-{index}"),
-                index,
-                "column.extra".to_string(),
-            ) {
-                rejection = Some(error);
-                break;
-            }
-        }
-        let error = rejection.expect("the capacity trigger must reject an insert past the limit");
+        // The table is at the cap again: the next insert is rejected.
+        let error = app_state
+            .status_create("extra".to_string(), 100, "column.extra".to_string())
+            .unwrap_err();
         assert!(
             error.contains("status limit reached"),
             "unexpected error: {error}"
@@ -778,11 +1088,51 @@ mod tests {
     /// An `AppState` wired to the given server client. The client owns no
     /// database file any more (design D14): every data command goes through
     /// the server API, so there is no local connection to open.
-    fn app_state_with(server: Arc<ServerClient>) -> AppState {
+    /// The recording taskbar fake: the command tests assert the total and
+    /// the localized description reach the seam unchanged.
+    struct RecordingTaskbar {
+        updates: Mutex<Vec<(u32, String)>>,
+    }
+
+    impl RecordingTaskbar {
+        fn new() -> Self {
+            Self {
+                updates: Mutex::new(Vec::new()),
+            }
+        }
+
+        fn updates(&self) -> Vec<(u32, String)> {
+            self.updates.lock().unwrap().clone()
+        }
+    }
+
+    impl TaskbarBadge for RecordingTaskbar {
+        fn set_badge(&self, count: u32, description: &str) {
+            self.updates
+                .lock()
+                .unwrap()
+                .push((count, description.to_string()));
+        }
+    }
+
+    fn app_state_with_attention(
+        server: Arc<ServerClient>,
+        attention: Arc<AttentionTracker>,
+        taskbar: Arc<RecordingTaskbar>,
+    ) -> AppState {
         AppState {
             agent_in_flight: Mutex::new(HashSet::new()),
             server,
+            attention,
+            taskbar,
         }
+    }
+
+    fn app_state_with(server: Arc<ServerClient>) -> AppState {
+        let sink = Arc::new(crate::agent_attention::RecordingSink::new());
+        let attention = Arc::new(AttentionTracker::new(sink));
+        let taskbar = Arc::new(RecordingTaskbar::new());
+        app_state_with_attention(server, attention, taskbar)
     }
 
     #[test]
@@ -800,12 +1150,24 @@ mod tests {
         assert_eq!(updated.name, "Yard");
         assert_eq!(updated.color_index, 2);
 
+        // The rail reorder: a second project joins, then moves to the front;
+        // the listing answers in the stored order.
+        let second = app_state.add_project("Depot".to_string()).unwrap();
+        let moved = app_state.move_project(second.id, 0).unwrap();
+        assert_eq!(moved.id, second.id);
+        let listed = app_state.list_projects().unwrap();
+        assert_eq!(
+            listed.iter().map(|p| p.id).collect::<Vec<_>>(),
+            vec![second.id, project.id]
+        );
+
         let task = app_state
             .add_task(
                 project.id,
-                "todo".to_string(),
+                "propose".to_string(),
                 "Water".to_string(),
                 "The roses".to_string(),
+                None,
             )
             .unwrap();
         let board = app_state.get_board(project.id).unwrap();
@@ -828,11 +1190,12 @@ mod tests {
 
         app_state.delete_task(task.id).unwrap();
         app_state.delete_project(project.id).unwrap();
+        app_state.delete_project(second.id).unwrap();
         assert!(app_state.list_projects().unwrap().is_empty());
     }
 
     #[test]
-    fn settings_week_view_and_database_info_come_from_the_server() {
+    fn settings_and_database_info_come_from_the_server() {
         let server = TestServer::start("command-settings");
         let app_state = app_state_with(Arc::clone(&server.client));
 
@@ -844,10 +1207,6 @@ mod tests {
             app_state.get_setting("theme".to_string()).unwrap().as_deref(),
             Some("dark")
         );
-
-        // The week view arrives in the shape the frontend expects.
-        let week = app_state.get_week_view().unwrap();
-        assert!(serde_json::to_value(&week).is_ok());
 
         // The database info names the server's file, not the client's
         // transitional local one.
@@ -874,16 +1233,174 @@ mod tests {
         // reject identically, before any project lookup.
         let dir = temp_dir("domain-failure-local");
         let conn = open_database(&dir, &dir).unwrap().conn;
-        let expected = tasks::add_task(&conn, project.id, "todo", "  ", "D").unwrap_err();
+        let expected = tasks::add_task(&conn, project.id, "propose", "  ", "D", &[]).unwrap_err();
         let error = app_state
             .add_task(
                 project.id,
-                "todo".to_string(),
+                "propose".to_string(),
                 "  ".to_string(),
                 "D".to_string(),
+                None,
             )
             .unwrap_err();
         assert_eq!(error, expected);
+    }
+
+    // ---- attachment commands against a recording stub (task 4.2) ----
+
+    /// A client wired to a stub, so a test can see the exact JSON every
+    /// command posts and answer with the shapes the server produces. The
+    /// probe interval is long: only the startup probe fires, and it is a
+    /// GET the assertions filter out.
+    fn stubbed_app_state(stub: &Stub) -> AppState {
+        let port = stub.port();
+        let resolve: Resolve = Arc::new(move || -> Result<ServerConfig, String> {
+            Ok(ServerConfig {
+                token: "test-token".to_string(),
+                database_path: PathBuf::from("planner.db"),
+                port,
+            })
+        });
+        let client = ServerClient::spawn_in(
+            mode_cell(Mode::Portable),
+            resolve,
+            Duration::from_secs(3600),
+            None,
+        );
+        app_state_with(Arc::new(client))
+    }
+
+    /// The POST requests the stub received, in order.
+    fn posts(stub: &Stub) -> Vec<String> {
+        stub.requests()
+            .into_iter()
+            .filter(|request| request.starts_with("POST"))
+            .collect()
+    }
+
+    /// A minimal PNG data URL: the 8-byte PNG signature.
+    const PNG_URL: &str = "data:image/png;base64,iVBORw0KGgo=";
+
+    #[test]
+    fn every_attachment_command_posts_its_operation_and_arguments() {
+        let stub = Stub::start(Behavior::Respond(response(200, "[]")));
+        let app_state = stubbed_app_state(&stub);
+
+        app_state.task_attachment_list(3).unwrap();
+        app_state
+            .task_attachment_add(3, vec![PNG_URL.to_string()])
+            .unwrap();
+        let requests = posts(&stub);
+        assert_eq!(requests.len(), 2);
+        assert!(
+            requests[0].starts_with("POST /api/task_attachment_list HTTP/1.1"),
+            "{}",
+            requests[0]
+        );
+        assert!(requests[0].contains(r#""task_id":3"#), "{}", requests[0]);
+        assert!(
+            requests[1].starts_with("POST /api/task_attachment_add HTTP/1.1"),
+            "{}",
+            requests[1]
+        );
+        assert!(requests[1].contains(r#""task_id":3"#), "{}", requests[1]);
+        assert!(
+            requests[1].contains(&format!(r#""images":["{PNG_URL}"]"#)),
+            "{}",
+            requests[1]
+        );
+
+        // The get answers with the stored data URL, the delete with null.
+        stub.set_behavior(Behavior::Respond(response(
+            200,
+            r#""data:image/png;base64,iVBORw0KGgo=""#,
+        )));
+        let url = app_state.task_attachment_get(3, 7).unwrap();
+        assert_eq!(url, PNG_URL);
+        stub.set_behavior(Behavior::Respond(response(200, "null")));
+        app_state.task_attachment_delete(3, 7).unwrap();
+        let requests = posts(&stub);
+        assert_eq!(requests.len(), 4);
+        assert!(
+            requests[2].starts_with("POST /api/task_attachment_get HTTP/1.1"),
+            "{}",
+            requests[2]
+        );
+        assert!(requests[2].contains(r#""attachment_id":7"#), "{}", requests[2]);
+        assert!(requests[2].contains(r#""task_id":3"#), "{}", requests[2]);
+        assert!(
+            requests[3].starts_with("POST /api/task_attachment_delete HTTP/1.1"),
+            "{}",
+            requests[3]
+        );
+        assert!(requests[3].contains(r#""attachment_id":7"#), "{}", requests[3]);
+        assert!(requests[3].contains(r#""task_id":3"#), "{}", requests[3]);
+
+        drop(app_state);
+        stub.stop();
+    }
+
+    #[test]
+    fn add_task_posts_the_image_batch_with_the_task() {
+        let stub = Stub::start(Behavior::Respond(response(
+            200,
+            r#"{"id":1,"projectId":2,"title":"Water","description":null,"status":"propose","position":0}"#,
+        )));
+        let app_state = stubbed_app_state(&stub);
+
+        app_state
+            .add_task(
+                2,
+                "propose".to_string(),
+                "Water".to_string(),
+                "Can".to_string(),
+                Some(vec![PNG_URL.to_string()]),
+            )
+            .unwrap();
+        let requests = posts(&stub);
+        assert_eq!(requests.len(), 1);
+        assert!(requests[0].starts_with("POST /api/task_add HTTP/1.1"));
+        assert!(requests[0].contains(r#""project_id":2"#), "{}", requests[0]);
+        assert!(
+            requests[0].contains(&format!(r#""images":["{PNG_URL}"]"#)),
+            "{}",
+            requests[0]
+        );
+
+        // Without images the batch travels empty: today's callers keep
+        // working unchanged.
+        app_state
+            .add_task(
+                2,
+                "propose".to_string(),
+                "Mow".to_string(),
+                "Lawn".to_string(),
+                None,
+            )
+            .unwrap();
+        let requests = posts(&stub);
+        assert_eq!(requests.len(), 2);
+        assert!(requests[1].contains(r#""images":[]"#), "{}", requests[1]);
+
+        drop(app_state);
+        stub.stop();
+    }
+
+    #[test]
+    fn an_attachment_rejection_reaches_the_caller_unchanged() {
+        let stub = Stub::start(Behavior::Respond(response(
+            400,
+            r#"{"error":"image 3 is larger than 1 MiB"}"#,
+        )));
+        let app_state = stubbed_app_state(&stub);
+
+        let error = app_state
+            .task_attachment_add(3, vec![PNG_URL.to_string(); 3])
+            .unwrap_err();
+        assert_eq!(error, "image 3 is larger than 1 MiB");
+
+        drop(app_state);
+        stub.stop();
     }
 
     #[test]
@@ -1004,35 +1521,35 @@ mod tests {
         assert_eq!(again, last);
     }
 
-    // ---- agent integration wiring (tasks 1.2, 3.1) ----
+    // ---- command wiring (tasks 1.2, 3.1; widened after task-agent-chat) ----
 
     #[test]
-    fn every_agent_command_is_registered_in_the_invoke_handler() {
+    fn every_command_is_registered_in_the_invoke_handler() {
         // The handler list is the only wiring that makes a command reachable
         // from the frontend: a defined-but-unregistered command is invisible
         // to the app (a runtime "unknown command"). The check stays
         // structural on purpose — the compiler cannot check registration —
         // but both sets derive from the source, so no hardcoded list can
-        // drift (design D4).
+        // drift (design D4). It covers every command, not just the agent
+        // ones: an unregistered `task_message_list` once shipped an Agent
+        // tab whose thread fetch rejected silently.
         let source = include_str!("lib.rs");
         let lines: Vec<&str> = source.lines().collect();
-        // Every `#[tauri::command]` function named `agent_*`: the attribute
-        // line is immediately followed by the signature in this file.
+        // Every `#[tauri::command]` function: the attribute line is
+        // immediately followed by the signature in this file.
         let defined: Vec<String> = lines
             .iter()
             .enumerate()
             .filter(|(_, line)| line.trim() == "#[tauri::command]")
-            .filter_map(|(index, _)| lines.get(index + 1)?.trim_start().strip_prefix("fn agent_"))
+            .filter_map(|(index, _)| lines.get(index + 1)?.trim_start().strip_prefix("fn "))
             .map(|rest| {
-                let name: String = rest
-                    .chars()
+                rest.chars()
                     .take_while(|c| c.is_ascii_alphanumeric() || *c == '_')
-                    .collect();
-                format!("agent_{name}")
+                    .collect()
             })
             .collect();
-        assert!(!defined.is_empty(), "no agent commands found in the source");
-        // Every `agent_*` entry of the handler list.
+        assert!(!defined.is_empty(), "no commands found in the source");
+        // Every entry of the handler list.
         let start = source
             .find("tauri::generate_handler![")
             .expect("the invoke handler");
@@ -1042,9 +1559,10 @@ mod tests {
             .expect("the handler list");
         let registered: Vec<String> = source[start..end]
             .lines()
+            .skip(1)
             .map(str::trim)
             .map(|line| line.trim_end_matches(','))
-            .filter(|entry| entry.starts_with("agent_"))
+            .filter(|entry| !entry.is_empty())
             .map(str::to_string)
             .collect();
         for name in &defined {
@@ -1064,7 +1582,7 @@ mod tests {
     #[test]
     fn every_agent_command_routes_through_its_gate_seam() {
         // `State` cannot be built outside the Tauri runtime, so the wiring
-        // stays structural: each of the four service commands routes through
+        // stays structural: each of the six service commands routes through
         // the shared `gated_call` seam and the connection test through the
         // provider seam. The seams' behavior is covered by the agent_dispatch
         // tests; this check is a one-line containment per command, not body
@@ -1087,6 +1605,8 @@ mod tests {
         };
         for command in [
             "fn agent_dispatch(",
+            "fn agent_send_follow_up(",
+            "fn agent_answer_question(",
             "fn agent_interrupt(",
             "fn agent_reply_permission(",
             "fn agent_statuses(",
@@ -1094,5 +1614,115 @@ mod tests {
             check(command, "agent_dispatch::gated_call");
         }
         check("fn agent_test_connection(", "require_supported_provider");
+    }
+
+    // ---- attention state, taskbar seam and reset wiring ----
+
+    fn bump_attention(app: &AppState, project_id: i64, task_id: i64, session: &str) {
+        let mapping = justplan_protocol::AgentMappingDto {
+            task_id,
+            project_id,
+            session_id: session.to_string(),
+            directory: "C:\\work".to_string(),
+            dispatch_status: None,
+        };
+        let frame = crate::opencode::client::EventFrame {
+            id: "evt_1".to_string(),
+            event_type: "session.execution.succeeded".to_string(),
+            data: json!({ "sessionID": session }),
+        };
+        app.attention().apply_frame(&mapping, &frame);
+    }
+
+    #[test]
+    fn attention_state_view_focus_delete_and_reset_clearing() {
+        let server = TestServer::start("agent-attention-state");
+        let sink = Arc::new(crate::agent_attention::RecordingSink::new());
+        let attention = Arc::new(AttentionTracker::new(sink.clone()));
+        let taskbar = Arc::new(RecordingTaskbar::new());
+        let app_state = app_state_with_attention(
+            Arc::clone(&server.client),
+            Arc::clone(&attention),
+            Arc::clone(&taskbar),
+        );
+        let first = app_state.add_project("Garden".to_string()).unwrap();
+        let second = app_state.add_project("Depot".to_string()).unwrap();
+
+        bump_attention(&app_state, first.id, 101, "ses_a");
+        bump_attention(&app_state, second.id, 202, "ses_b");
+        let snapshot = app_state.agent_attention_state();
+        assert_eq!(snapshot.total, 2);
+        assert_eq!(snapshot.counts.get(&first.id.to_string()), Some(&1));
+        assert_eq!(snapshot.counts.get(&second.id.to_string()), Some(&1));
+
+        // Selecting the active board clears only that project.
+        app_state.agent_attention_set_view(Some(first.id), true);
+        let snapshot = app_state.agent_attention_state();
+        assert_eq!(snapshot.total, 1);
+        assert_eq!(snapshot.counts.get(&second.id.to_string()), Some(&1));
+        assert!(!sink.events().last().unwrap().chime);
+
+        // While unfocused events accumulate for the active project too.
+        attention.set_focused(false);
+        bump_attention(&app_state, first.id, 102, "ses_c");
+        assert_eq!(app_state.agent_attention_state().total, 2);
+
+        // Focus gained clears the active project only.
+        attention.set_focused(true);
+        let snapshot = app_state.agent_attention_state();
+        assert_eq!(snapshot.total, 1);
+        assert_eq!(snapshot.counts.get(&second.id.to_string()), Some(&1));
+        assert!(!sink.events().last().unwrap().chime);
+
+        // The taskbar command forwards the total and description unchanged,
+        // including the zero clear.
+        app_state.agent_attention_set_taskbar_badge(1, "1 agent notification".to_string());
+        app_state.agent_attention_set_taskbar_badge(0, String::new());
+        assert_eq!(
+            taskbar.updates(),
+            vec![
+                (1, "1 agent notification".to_string()),
+                (0, String::new()),
+            ]
+        );
+
+        // Deleting a project drops its counts while the other keeps its own.
+        attention.set_focused(false);
+        bump_attention(&app_state, first.id, 103, "ses_d");
+        assert_eq!(app_state.agent_attention_state().total, 2);
+        app_state.delete_project(first.id).unwrap();
+        let snapshot = app_state.agent_attention_state();
+        assert_eq!(snapshot.total, 1);
+        assert_eq!(snapshot.counts.get(&second.id.to_string()), Some(&1));
+        assert!(!sink.events().last().unwrap().chime);
+
+        // The database-switch reset clears everything silently.
+        app_state.agent_attention_reset();
+        assert_eq!(app_state.agent_attention_state().total, 0);
+        let last = sink.events().last().unwrap().clone();
+        assert_eq!(last.total, 0);
+        assert!(!last.chime);
+    }
+
+    #[test]
+    fn integration_off_clears_attention_counts() {
+        let server = TestServer::start("agent-attention-integration-off");
+        let sink = Arc::new(crate::agent_attention::RecordingSink::new());
+        let attention = Arc::new(AttentionTracker::new(sink.clone()));
+        let taskbar = Arc::new(RecordingTaskbar::new());
+        let app_state =
+            app_state_with_attention(Arc::clone(&server.client), attention, taskbar);
+        app_state.persist_integration_enabled(true).unwrap();
+        let project = app_state.add_project("Garden".to_string()).unwrap();
+        bump_attention(&app_state, project.id, 101, "ses_a");
+        assert_eq!(app_state.agent_attention_state().total, 1);
+
+        app_state.persist_integration_enabled(false).unwrap();
+        let integration = app_state.finish_integration_toggle(false).unwrap();
+        assert!(!integration.enabled);
+        assert_eq!(app_state.agent_attention_state().total, 0);
+        let last = sink.events().last().unwrap().clone();
+        assert_eq!(last.total, 0);
+        assert!(!last.chime);
     }
 }

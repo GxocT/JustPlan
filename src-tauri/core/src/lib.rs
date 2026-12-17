@@ -6,6 +6,7 @@
 //! live in `justplan-protocol` and are re-exported as [`dto`].
 
 pub mod agent_mappings;
+pub mod attachments;
 pub mod config;
 pub mod db;
 pub mod mcp;
@@ -15,8 +16,8 @@ pub mod projects;
 pub mod revision;
 pub mod server_config;
 pub mod settings;
+pub mod task_messages;
 pub mod tasks;
-pub mod week;
 
 #[cfg(test)]
 mod migrations;

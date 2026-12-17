@@ -39,7 +39,7 @@ export function setLanguage(next: Language): void {
 // useT() so they re-render when the language changes.
 export function t(key: MessageKey, ...args: string[]): string {
   const entry = catalogs[language][key];
-  return typeof entry === "function" ? entry(args[0] ?? "") : entry;
+  return typeof entry === "function" ? entry(...args) : entry;
 }
 
 // Whether the active catalog defines `key`. Server-driven column label keys

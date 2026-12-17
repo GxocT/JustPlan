@@ -102,7 +102,8 @@ fn validate_image_data_url(value: &str) -> Result<(), String> {
 }
 
 /// Identifies a raster image by its magic bytes; the extension is not trusted.
-fn sniff_image_mime(data: &[u8]) -> Option<&'static str> {
+/// Shared with the attachment rules, which narrow the accepted set.
+pub(crate) fn sniff_image_mime(data: &[u8]) -> Option<&'static str> {
     if data.starts_with(b"\x89PNG\r\n\x1a\n") {
         Some("image/png")
     } else if data.starts_with(b"\xFF\xD8\xFF") {
@@ -118,7 +119,7 @@ fn sniff_image_mime(data: &[u8]) -> Option<&'static str> {
     }
 }
 
-fn base64_encode(data: &[u8]) -> String {
+pub(crate) fn base64_encode(data: &[u8]) -> String {
     const ALPHABET: &[u8; 64] = b"ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789+/";
     let mut out = String::with_capacity(data.len().div_ceil(3) * 4);
     for chunk in data.chunks(3) {
@@ -184,8 +185,11 @@ fn project_row(conn: &Connection, id: i64) -> Result<ProjectDto, String> {
 pub fn add_project(conn: &Connection, name: &str) -> Result<ProjectDto, String> {
     let name = validate_name(name)?;
     let color_index: i64 = rand::rng().random_range(0..PALETTE_LEN);
+    // The chip joins the end of the rail: the position is the stored maximum
+    // plus one, never the column default.
     conn.execute(
-        "INSERT INTO projects (name, color_index, created_at) VALUES (?1, ?2, ?3)",
+        "INSERT INTO projects (name, color_index, position, created_at)
+         SELECT ?1, ?2, COALESCE(MAX(position) + 1, 0), ?3 FROM projects",
         params![name, color_index, now_iso()],
     )
     .map_err(|e| e.to_string())?;
@@ -231,7 +235,7 @@ pub fn get_project(conn: &Connection, id: i64) -> Result<ProjectDto, String> {
 
 pub fn list_projects(conn: &Connection) -> Result<Vec<ProjectDto>, String> {
     let mut stmt = conn
-        .prepare("SELECT id, name, color_index, icon_image, workdir FROM projects ORDER BY id")
+        .prepare("SELECT id, name, color_index, icon_image, workdir FROM projects ORDER BY position, id")
         .map_err(|e| e.to_string())?;
     let rows = stmt
         .query_map([], |row| {
@@ -260,6 +264,62 @@ pub fn delete_project(conn: &Connection, id: i64) -> Result<(), String> {
     conn.execute("DELETE FROM projects WHERE id = ?1", params![id])
         .map_err(|e| e.to_string())?;
     Ok(())
+}
+
+/// Moves a project to `target_index` in the rail, renumbering every project
+/// fully (0..n) inside one transaction. The position is the rail order's only
+/// ordering, so a drop anywhere rewrites the whole list.
+pub fn move_project(
+    conn: &Connection,
+    project_id: i64,
+    target_index: i64,
+) -> Result<ProjectDto, String> {
+    // A caller that already opened a transaction (the revision-bumping
+    // dispatch) owns the commit and the rollback; otherwise this call is the
+    // whole unit of work.
+    if !conn.is_autocommit() {
+        return move_project_in(conn, project_id, target_index);
+    }
+    let tx = conn.unchecked_transaction().map_err(|e| e.to_string())?;
+    let project = move_project_in(&tx, project_id, target_index)?;
+    tx.commit().map_err(|e| e.to_string())?;
+    Ok(project)
+}
+
+fn move_project_in(
+    conn: &Connection,
+    project_id: i64,
+    target_index: i64,
+) -> Result<ProjectDto, String> {
+    let mut ordered: Vec<i64> = project_ids(conn)?;
+    if !ordered.contains(&project_id) {
+        return Err(format!("project {project_id} not found"));
+    }
+    // Exclude the project itself: a same-list drop still carries its old
+    // position, so the target indexes the list without the moved project.
+    ordered.retain(|id| *id != project_id);
+    let index = target_index.clamp(0, ordered.len() as i64) as usize;
+    ordered.insert(index, project_id);
+    for (index, id) in ordered.iter().enumerate() {
+        conn.execute(
+            "UPDATE projects SET position = ?1 WHERE id = ?2",
+            params![index as i64, id],
+        )
+        .map_err(|e| e.to_string())?;
+    }
+    project_row(conn, project_id)
+}
+
+/// The project ids in rail order: `position` first, `id` as the
+/// deterministic tie-break for a hand-edited table.
+fn project_ids(conn: &Connection) -> Result<Vec<i64>, String> {
+    let mut stmt = conn
+        .prepare("SELECT id FROM projects ORDER BY position, id")
+        .map_err(|e| e.to_string())?;
+    stmt.query_map([], |row| row.get::<_, i64>(0))
+        .map_err(|e| e.to_string())?
+        .collect::<Result<Vec<_>, _>>()
+        .map_err(|e| e.to_string())
 }
 
 #[cfg(test)]
@@ -356,9 +416,9 @@ mod tests {
     fn deleting_a_project_cascades_to_its_tasks() {
         let conn = seeded_db("projects-cascade");
         let project = add_project(&conn, "Garden").unwrap();
-        crate::tasks::add_task(&conn, project.id, "todo", "Water plants", "Morning routine")
+        crate::tasks::add_task(&conn, project.id, "propose", "Water plants", "Morning routine", &[])
             .unwrap();
-        crate::tasks::add_task(&conn, project.id, "done", "Buy soil", "Garden store").unwrap();
+        crate::tasks::add_task(&conn, project.id, "done", "Buy soil", "Garden store", &[]).unwrap();
 
         delete_project(&conn, project.id).unwrap();
 
@@ -370,6 +430,104 @@ mod tests {
             .unwrap();
         assert_eq!(task_rows, 0);
         assert_eq!(project_rows, 0);
+    }
+
+    #[test]
+    fn the_list_keeps_the_stored_order_and_new_projects_join_the_end() {
+        let conn = seeded_db("projects-order");
+        let a = add_project(&conn, "Alpha").unwrap();
+        let b = add_project(&conn, "Bravo").unwrap();
+        let c = add_project(&conn, "Charlie").unwrap();
+        // Hand-edit the stored order the way a previous reorder leaves it.
+        conn.execute(
+            "UPDATE projects SET position = 0 WHERE id = ?1",
+            params![c.id],
+        )
+        .unwrap();
+        conn.execute(
+            "UPDATE projects SET position = 1 WHERE id = ?1",
+            params![a.id],
+        )
+        .unwrap();
+        conn.execute(
+            "UPDATE projects SET position = 2 WHERE id = ?1",
+            params![b.id],
+        )
+        .unwrap();
+        let listed: Vec<i64> = list_projects(&conn)
+            .unwrap()
+            .into_iter()
+            .map(|p| p.id)
+            .collect();
+        assert_eq!(listed, vec![c.id, a.id, b.id]);
+
+        // A new project joins the end: the append reads the stored maximum.
+        let d = add_project(&conn, "Delta").unwrap();
+        let listed: Vec<i64> = list_projects(&conn)
+            .unwrap()
+            .into_iter()
+            .map(|p| p.id)
+            .collect();
+        assert_eq!(listed, vec![c.id, a.id, b.id, d.id]);
+    }
+
+    #[test]
+    fn moving_a_project_reorders_the_list_and_renumbers() {
+        let conn = seeded_db("projects-move");
+        let a = add_project(&conn, "Alpha").unwrap();
+        let b = add_project(&conn, "Bravo").unwrap();
+        let c = add_project(&conn, "Charlie").unwrap();
+
+        let moved = move_project(&conn, a.id, 2).unwrap();
+        assert_eq!(moved.id, a.id);
+        let listed: Vec<i64> = list_projects(&conn)
+            .unwrap()
+            .into_iter()
+            .map(|p| p.id)
+            .collect();
+        assert_eq!(listed, vec![b.id, c.id, a.id]);
+        // The renumbering is gap-free from 0.
+        let positions: Vec<i64> = conn
+            .prepare("SELECT position FROM projects ORDER BY position, id")
+            .unwrap()
+            .query_map([], |row| row.get(0))
+            .unwrap()
+            .collect::<Result<Vec<_>, _>>()
+            .unwrap();
+        assert_eq!(positions, vec![0, 1, 2]);
+    }
+
+    #[test]
+    fn moving_a_project_clamps_out_of_range_targets() {
+        let conn = seeded_db("projects-move-clamp");
+        let a = add_project(&conn, "Alpha").unwrap();
+        let b = add_project(&conn, "Bravo").unwrap();
+        let c = add_project(&conn, "Charlie").unwrap();
+
+        // Beyond the end (the list excluding self has two slots): stays last.
+        move_project(&conn, c.id, 99).unwrap();
+        let listed: Vec<i64> = list_projects(&conn)
+            .unwrap()
+            .into_iter()
+            .map(|p| p.id)
+            .collect();
+        assert_eq!(listed, vec![a.id, b.id, c.id]);
+
+        // Below the start: lands first.
+        move_project(&conn, c.id, -5).unwrap();
+        let listed: Vec<i64> = list_projects(&conn)
+            .unwrap()
+            .into_iter()
+            .map(|p| p.id)
+            .collect();
+        assert_eq!(listed, vec![c.id, a.id, b.id]);
+    }
+
+    #[test]
+    fn moving_an_unknown_project_fails_with_the_project_not_found_error() {
+        let conn = seeded_db("projects-move-unknown");
+        let error = move_project(&conn, 9999, 0).unwrap_err();
+        assert_eq!(error, "project 9999 not found");
     }
 
     #[test]
