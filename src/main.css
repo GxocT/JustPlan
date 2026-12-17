@@ -257,9 +257,19 @@ dialog[open] {
 }
 
 /* The carousel keeps native scrolling but hides the scrollbar visual:
-   position is communicated by the marker row and the edge arrows. */
+   position is communicated by the marker row, the edge arrows and the peek
+   slices. Two flex pseudo-spacers each add a 16px slice plus the normal 12px
+   gap, so columns snap 28px from the scrollport edge; scroll-padding makes
+   snap-start and scrollIntoView honor that same lane. */
 .board-scroller {
   scrollbar-width: none;
+  scroll-padding-inline: var(--board-viewport-reserve);
+}
+.board-scroller::before,
+.board-scroller::after {
+  content: "";
+  flex: none;
+  inline-size: var(--board-peek-slice);
 }
 .board-scroller::-webkit-scrollbar {
   display: none;
