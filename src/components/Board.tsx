@@ -187,8 +187,9 @@ const collisionDetection: CollisionDetection = (args) => {
 };
 
 // Board carousel geometry and gesture constants. The gap mirrors the column
-// track's `gap-3`; five full columns fill the viewport between two peek lanes,
-// each a 16px neighbor slice plus the normal column gap.
+// track's `gap-3`; five full columns fit the viewport between two peek lanes,
+// each a 16px neighbor slice plus the normal column gap. At the board ends the
+// outer lane collapses so the edge column sits flush with the viewport.
 const BOARD_COLUMN_GAP = 12;
 const BOARD_VISIBLE_COLUMNS = 5;
 const BOARD_PEEK_SLICE = 16;
@@ -278,8 +279,32 @@ function measureBoardGeometry(scroller: HTMLElement): BoardGeometry {
   };
 }
 
+// Interior aligned columns sit one peek lane (16px slice + 12px gap) from the
+// scrollport edge; the scroll range clamps both board ends flush so no empty
+// gutter is left beside the first or last column. Shared by snap-independent
+// measurement, initial/resize anchoring and the wheel/drag/arrow step helpers.
+function alignedTargetLeft(geometry: BoardGeometry, index: number): number {
+  const targetIndex = clamp(index, 0, geometry.maxIndex);
+  return clamp(
+    targetIndex * geometry.pitch - BOARD_VIEWPORT_RESERVE,
+    0,
+    geometry.maxScrollLeft,
+  );
+}
+
 function alignedIndexFor(scroller: HTMLElement, geometry: BoardGeometry): number {
-  return clamp(Math.round(scroller.scrollLeft / geometry.pitch), 0, geometry.maxIndex);
+  let nearestIndex = 0;
+  let nearestDistance = Number.POSITIVE_INFINITY;
+  for (let index = 0; index <= geometry.maxIndex; index += 1) {
+    const distance = Math.abs(
+      scroller.scrollLeft - alignedTargetLeft(geometry, index),
+    );
+    if (distance < nearestDistance) {
+      nearestIndex = index;
+      nearestDistance = distance;
+    }
+  }
+  return nearestIndex;
 }
 
 // One aligned target for drag and wheel steps; explicit behavior overrides the
@@ -290,7 +315,7 @@ function scrollToAlignedIndex(
 ): { behavior: ScrollBehavior; targetLeft: number } {
   const geometry = measureBoardGeometry(scroller);
   const targetIndex = clamp(index, 0, geometry.maxIndex);
-  const targetLeft = clamp(targetIndex * geometry.pitch, 0, geometry.maxScrollLeft);
+  const targetLeft = alignedTargetLeft(geometry, targetIndex);
   const reducedMotion = window.matchMedia("(prefers-reduced-motion: reduce)").matches;
   const behavior: ScrollBehavior = reducedMotion ? "instant" : "smooth";
   scroller.scrollTo({ left: targetLeft, behavior });
@@ -418,6 +443,11 @@ export function Board({
   // ---- carousel: the fixed-width columns live in one natively scrolling,
   // snap-aligned container; arrows and markers drive it, keys scroll natively
   const scrollerRef = useRef<HTMLDivElement>(null);
+  // Last laid-out scroller width and aligned index. The observer compares the
+  // width to ignore the browser's transient scroll clamp during a resize, and
+  // remembers whether the pre-resize viewport was aligned before relayout.
+  const viewportWidthRef = useRef(0);
+  const alignedIndexRef = useRef<number | null>(null);
   const columnRefs = useRef(new Map<string, HTMLDivElement>());
   const leftArrowRef = useRef<HTMLButtonElement>(null);
   const rightArrowRef = useRef<HTMLButtonElement>(null);
@@ -562,6 +592,19 @@ export function Board({
     setVisibleColumns(new Set(visible));
   }, [board.columns]);
 
+  // Track whether the resting scroll position matches an aligned target; the
+  // ResizeObserver re-anchors only from a known aligned index. Scroll events
+  // fired while the viewport width is changing are the browser clamping the
+  // old track, so they must not overwrite the remembered index.
+  const refreshAlignedIndex = useCallback((el: HTMLElement) => {
+    if (viewportWidthRef.current !== el.clientWidth) return;
+    const geometry = measureBoardGeometry(el);
+    const index = alignedIndexFor(el, geometry);
+    const aligned =
+      Math.abs(el.scrollLeft - alignedTargetLeft(geometry, index)) <= 1;
+    alignedIndexRef.current = aligned ? index : null;
+  }, []);
+
   // The column width is set in px from the scroller's own width: five full
   // columns plus the four 12px gaps (gap-3) fill the space between the two peek
   // lanes, the remaining columns stay off-screen. Assigning it from JS keeps
@@ -584,21 +627,21 @@ export function Board({
     const el = scrollerRef.current;
     if (!el) return;
     const observer = new ResizeObserver(() => {
-      const geometry = measureBoardGeometry(el);
-      const alignedIndex = alignedIndexFor(el, geometry);
-      const wasAligned =
-        Math.abs(el.scrollLeft - alignedIndex * geometry.pitch) <= 1;
+      const alignedIndex = alignedIndexRef.current;
       const wasInteracting =
         dragRef.current?.active === true || settleRef.current !== null;
       layoutColumns();
-      if (wasAligned && !wasInteracting) {
+      viewportWidthRef.current = el.clientWidth;
+      if (alignedIndex !== null && !wasInteracting) {
         const nextGeometry = measureBoardGeometry(el);
-        const targetLeft = clamp(
-          alignedIndex * nextGeometry.pitch,
-          0,
-          nextGeometry.maxScrollLeft,
-        );
-        el.scrollTo({ left: targetLeft, behavior: "instant" });
+        const targetIndex = clamp(alignedIndex, 0, nextGeometry.maxIndex);
+        el.scrollTo({
+          left: alignedTargetLeft(nextGeometry, targetIndex),
+          behavior: "instant",
+        });
+        alignedIndexRef.current = targetIndex;
+      } else {
+        alignedIndexRef.current = null;
       }
       syncEdges();
       syncVisibleColumns();
@@ -611,6 +654,9 @@ export function Board({
   // width and the initial scroll target below measures the real geometry.
   useLayoutEffect(() => {
     layoutColumns();
+    if (scrollerRef.current) {
+      viewportWidthRef.current = scrollerRef.current.clientWidth;
+    }
     syncVisibleColumns();
   }, [layoutColumns, syncVisibleColumns]);
 
@@ -627,11 +673,18 @@ export function Board({
     const scroller = scrollerRef.current;
     if (!scroller || board.columns.length < 2) return;
     const geometry = measureBoardGeometry(scroller);
-    const targetLeft = clamp(geometry.pitch, 0, geometry.maxScrollLeft);
+    const targetLeft = alignedTargetLeft(geometry, 1);
     scroller.scrollTo({ left: targetLeft, behavior: "instant" });
+    refreshAlignedIndex(scroller);
     syncEdges();
     syncVisibleColumns();
-  }, [columnOrder, board.columns, syncEdges, syncVisibleColumns]);
+  }, [
+    columnOrder,
+    board.columns,
+    refreshAlignedIndex,
+    syncEdges,
+    syncVisibleColumns,
+  ]);
 
   // Native non-passive wheel listener: React's delegated wheel handling is
   // passive, so only this one can cancel the arbitrary native scroll. Deltas
@@ -1049,11 +1102,12 @@ export function Board({
             ref={scrollerRef}
             style={
               {
-                "--board-peek-slice": `${BOARD_PEEK_SLICE}px`,
                 "--board-viewport-reserve": `${BOARD_VIEWPORT_RESERVE}px`,
               } as React.CSSProperties
             }
             onScroll={() => {
+              const el = scrollerRef.current;
+              if (el) refreshAlignedIndex(el);
               syncEdges();
               syncVisibleColumns();
             }}
