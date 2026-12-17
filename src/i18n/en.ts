@@ -29,7 +29,7 @@ const catalog = {
   "agent.status.succeeded": "Succeeded",
   "agent.status.failed": "Failed",
   "agent.status.interrupted": "Interrupted",
-  "agent.status.notDispatched": "Launch agent",
+  "agent.status.notDispatched": "Ready to start",
   "agent.approval.title": "Permission request",
   "agent.approval.action": "Action",
   "agent.approval.resources": "Resources",

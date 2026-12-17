@@ -32,7 +32,7 @@ export const ru: Catalog = {
   "agent.status.succeeded": "Успешно завершено",
   "agent.status.failed": "Завершено с ошибкой",
   "agent.status.interrupted": "Прервано",
-  "agent.status.notDispatched": "Запустить агент",
+  "agent.status.notDispatched": "Готова к запуску",
   "agent.approval.title": "Запрос разрешения",
   "agent.approval.action": "Действие",
   "agent.approval.resources": "Ресурсы",
