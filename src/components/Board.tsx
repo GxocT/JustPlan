@@ -100,6 +100,23 @@ function agentView(
   }
 }
 
+type AgentControl = "play" | "stop";
+
+// The card's single agent control from its status and execution display.
+// Running precedes the contract gate: STOP stays available to interrupt a run
+// even when the card sits in a contractless status. Integration off removes
+// the control in every state.
+function resolveAgentControl(
+  task: TaskDto,
+  agentIntegrationEnabled: boolean,
+  agentStatus?: AgentStatusDto,
+  agentError?: string,
+): AgentControl | null {
+  if (!agentIntegrationEnabled) return null;
+  if (agentView(agentStatus, agentError).state === "running") return "stop";
+  return phaseContract(task.status) !== undefined ? "play" : null;
+}
+
 // The status dot tone per state; the label text stays muted except the two
 // failure states, which read in the danger tone.
 const AGENT_DOT_CLASSES: Record<AgentViewState, string> = {
@@ -871,6 +888,19 @@ export function Board({
     onMove(activeId, target.status, targetIndex);
   }
 
+  // The control the dragged card showed before the drop. The landing card
+  // renders it only when its new status has no control, so the button plays
+  // its exit animation when the card is revealed in the contractless column.
+  const landingExitControl =
+    landingId !== null && activeTask !== null && activeTask.id === landingId
+      ? resolveAgentControl(
+          activeTask,
+          agentIntegrationEnabled,
+          agentStatuses[activeTask.id],
+          agentErrors[activeTask.id],
+        )
+      : null;
+
   return (
     <DndContext
       sensors={sensors}
@@ -928,6 +958,7 @@ export function Board({
                   tasks={column.tasks}
                   canAdd={index === 0}
                   landingId={landingId}
+                  landingExitControl={landingExitControl}
                   agentIntegrationEnabled={agentIntegrationEnabled}
                   agentStatuses={agentStatuses}
                   agentErrors={agentErrors}
@@ -1104,6 +1135,9 @@ interface ColumnProps {
   tasks: TaskDto[];
   canAdd: boolean;
   landingId: number | null;
+  // The control the dragged card carried before the drop; only the landing
+  // card reads it to play the exit animation when the new column drops it.
+  landingExitControl: AgentControl | null;
   agentIntegrationEnabled: boolean;
   agentStatuses: Record<number, AgentStatusDto>;
   agentErrors: Record<number, string>;
@@ -1124,6 +1158,7 @@ function BoardColumn({
   tasks,
   canAdd,
   landingId,
+  landingExitControl,
   agentIntegrationEnabled,
   agentStatuses,
   agentErrors,
@@ -1202,6 +1237,7 @@ function BoardColumn({
                 key={task.id}
                 task={task}
                 isLanding={task.id === landingId}
+                exitControl={task.id === landingId ? landingExitControl : null}
                 agentIntegrationEnabled={agentIntegrationEnabled}
                 agentStatus={agentStatuses[task.id]}
                 agentError={agentErrors[task.id]}
@@ -1224,6 +1260,9 @@ interface CardProps {
   task: TaskDto;
   // Hidden (but still laid out) while the drag preview flies into its slot.
   isLanding?: boolean;
+  // The control the card carried before a drop that lands it in a column
+  // without one; the exit animation plays once the card is revealed.
+  exitControl?: AgentControl | null;
   agentIntegrationEnabled: boolean;
   agentStatus?: AgentStatusDto;
   agentError?: string;
@@ -1244,31 +1283,57 @@ interface TaskCardSurfaceProps {
   // The execution display; the preview passes it for parity without handlers.
   agentStatus?: AgentStatusDto;
   agentError?: string;
+  // Hidden while the drag preview flies into its slot: the control's entry
+  // animation waits until the card is revealed.
+  isLanding?: boolean;
+  // The control the card carried before a cross-column drop: a landing card
+  // that lost its control plays the exit animation once it is revealed.
+  exitControl?: AgentControl | null;
   // Agent wiring; the drag preview copy omits the handlers, so the control
   // renders for visual parity but stays inert.
   onAgentPlay?(): void;
   onAgentInterrupt?(): void;
 }
 
+// Matches the .agent-control.is-leaving animation duration in main.css.
+const AGENT_CONTROL_EXIT_MS = 120;
+
 function TaskCardSurface({
   task,
   agentIntegrationEnabled,
   agentStatus,
   agentError,
+  isLanding = false,
+  exitControl = null,
   onAgentPlay,
   onAgentInterrupt,
 }: TaskCardSurfaceProps) {
   const view = agentView(agentStatus, agentError);
-  // Running precedes the contract gate: STOP must stay available to interrupt
-  // a run even when the card sits in a contractless status. Integration off
-  // removes the control in every state.
-  const control = !agentIntegrationEnabled
-    ? null
-    : view.state === "running"
-      ? "stop"
-      : phaseContract(task.status) !== undefined
-        ? "play"
-        : null;
+  const control = resolveAgentControl(task, agentIntegrationEnabled, agentStatus, agentError);
+  // The button stays mounted briefly when the control goes away so the exit
+  // animation can play. A landing card stays hidden until the drop animation
+  // ends, so its exit (or entry) waits for the reveal.
+  const [heldControl, setHeldControl] = useState<AgentControl | null>(control);
+  const pendingExit = useRef<AgentControl | null>(null);
+  if (isLanding && exitControl && !control) pendingExit.current = exitControl;
+  useEffect(() => {
+    if (control) {
+      setHeldControl(control);
+      return;
+    }
+    if (heldControl === null) {
+      if (!isLanding && pendingExit.current) {
+        setHeldControl(pendingExit.current);
+        pendingExit.current = null;
+      }
+      return;
+    }
+    if (isLanding) return;
+    const timer = setTimeout(() => setHeldControl(null), AGENT_CONTROL_EXIT_MS);
+    return () => clearTimeout(timer);
+  }, [control, heldControl, isLanding]);
+  const shownControl = control ?? heldControl;
+  const leaving = control === null && heldControl !== null;
   return (
     <>
       <div className="-mx-3 -mt-3 flex items-center gap-2 border-b border-line bg-sunken px-3 py-1.5 text-sm font-semibold text-ink">
@@ -1293,26 +1358,32 @@ function TaskCardSurface({
         {/* The single agent control lives at the right end of the status row:
             PLAY dispatches directly, STOP replaces it while a session runs.
             The preview copy renders the mark inert. */}
-        {control && (
+        {shownControl && (
           <button
             type="button"
             aria-label={
-              control === "stop" ? t("board.agent.interrupt") : t("board.agent.play")
+              shownControl === "stop" ? t("board.agent.interrupt") : t("board.agent.play")
             }
+            aria-hidden={leaving || undefined}
+            tabIndex={leaving ? -1 : undefined}
+            inert={leaving || undefined}
             // The pointer press must not reach the card's drag listeners, and
             // the click must not open the task detail.
             onPointerDown={(e) => e.stopPropagation()}
             onClick={(e) => {
               e.stopPropagation();
+              if (leaving) return;
               if (control === "stop") onAgentInterrupt?.();
               else onAgentPlay?.();
             }}
             className={cn(
               "agent-control ml-auto grid size-6 shrink-0 cursor-pointer place-items-center rounded-lg",
-              control === "stop" && "is-stop",
+              shownControl === "stop" && "is-stop",
+              !isLanding && !leaving && "is-entering",
+              leaving && "is-leaving",
             )}
           >
-            {control === "stop" ? (
+            {shownControl === "stop" ? (
               <StopIcon className="size-4" />
             ) : (
               <PlayIcon className="size-4" />
@@ -1327,6 +1398,7 @@ function TaskCardSurface({
 function TaskCard({
   task,
   isLanding = false,
+  exitControl = null,
   agentIntegrationEnabled,
   agentStatus,
   agentError,
@@ -1379,6 +1451,8 @@ function TaskCard({
         agentIntegrationEnabled={agentIntegrationEnabled}
         agentStatus={agentStatus}
         agentError={agentError}
+        isLanding={isLanding}
+        exitControl={exitControl}
         onAgentPlay={onAgentPlay}
         onAgentInterrupt={onAgentInterrupt}
       />
