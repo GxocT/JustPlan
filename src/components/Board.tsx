@@ -147,6 +147,21 @@ const COLUMN_DOT_CLASSES = [
   "bg-col-10",
 ];
 
+// SVG fills for the scroll-marker bars, mirroring COLUMN_DOT_CLASSES so the
+// Tailwind source scan still sees every palette slot literally.
+const COLUMN_FILL_CLASSES = [
+  "fill-col-1",
+  "fill-col-2",
+  "fill-col-3",
+  "fill-col-4",
+  "fill-col-5",
+  "fill-col-6",
+  "fill-col-7",
+  "fill-col-8",
+  "fill-col-9",
+  "fill-col-10",
+];
+
 // Slot 1's header line is fainter (25%) than the rest (30%).
 const COLUMN_LINE_CLASSES = [
   "border-col-1/25",
@@ -1132,25 +1147,38 @@ export function Board({
                   onClick={() => jumpToColumn(column.status)}
                   className="grid size-6 shrink-0 cursor-pointer place-items-center rounded-lg hover:bg-sunken"
                 >
-                  <span
+                  {/* Ring and bar share one SVG coordinate system so their
+                      visible inset stays symmetric at fractional scales and
+                      positions instead of each CSS box snapping separately. */}
+                  <svg
                     aria-hidden="true"
-                    className={cn(
-                      "grid h-[19px] w-[14px] shrink-0 place-items-center rounded-[4px] border",
-                      fullyVisible ? "border-marker-ring" : "border-transparent",
-                    )}
+                    width="14"
+                    height="19"
+                    viewBox="0 0 14 19"
+                    className="block overflow-visible"
                   >
-                    <span
-                      aria-hidden="true"
-                      className={cn(
-                        "h-[13px] w-2 shrink-0 rounded-[3px]",
-                        COLUMN_DOT_CLASSES[index],
-                        glow && "col-glow",
-                      )}
+                    <rect
+                      x="0.5"
+                      y="0.5"
+                      width="13"
+                      height="18"
+                      rx="3.5"
+                      fill="none"
+                      strokeWidth="1"
+                      className={fullyVisible ? "stroke-marker-ring" : "stroke-none"}
+                    />
+                    <rect
+                      x="3"
+                      y="3"
+                      width="8"
+                      height="13"
+                      rx="3"
+                      className={cn(COLUMN_FILL_CLASSES[index], glow && "col-bar-glow")}
                       style={
                         glow ? ({ "--col-glow": glow } as React.CSSProperties) : undefined
                       }
                     />
-                  </span>
+                  </svg>
                 </button>
               );
             })}
