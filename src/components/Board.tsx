@@ -1116,7 +1116,7 @@ export function Board({
           )}
           {/* One jump button per column, each a vertical bar in the column's
               palette-slot color; bars of fully visible columns carry the
-              subtle rounded-rectangle ring. */}
+              subtle rounded-rectangle ring in the dedicated brighter ring tone. */}
           <div className="col-start-2 row-start-1 flex items-center justify-center gap-1">
             {board.columns.map((column, index) => {
               const glow = COLUMN_GLOW_VARS[index];
@@ -1136,7 +1136,7 @@ export function Board({
                     aria-hidden="true"
                     className={cn(
                       "grid h-[19px] w-[14px] shrink-0 place-items-center rounded-[4px] border",
-                      fullyVisible ? "border-line" : "border-transparent",
+                      fullyVisible ? "border-marker-ring" : "border-transparent",
                     )}
                   >
                     <span

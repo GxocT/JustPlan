@@ -12,6 +12,9 @@
   --color-sunken: light-dark(#eceef2, #1a1d23);
   --color-input: light-dark(#ffffff, #272a32);
   --color-line: light-dark(#d7dae1, #3a3f49);
+  /* Brighter dedicated ring tone for fully visible column markers: clearer than
+     `line` on the panel surface, quieter than the palette bars and text. */
+  --color-marker-ring: light-dark(#9da4b0, #505a6a);
   --color-ink: light-dark(#1b1d22, #e9ebef);
   --color-muted: light-dark(#666b74, #9aa1ac);
   --color-accent: light-dark(#3d5f56, #6ba093);
