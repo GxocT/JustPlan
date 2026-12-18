@@ -12,6 +12,9 @@
   --color-sunken: light-dark(#eceef2, #1a1d23);
   --color-input: light-dark(#ffffff, #272a32);
   --color-line: light-dark(#d7dae1, #3a3f49);
+  /* Brighter dedicated ring tone for fully visible column markers: clearer than
+     `line` on the panel surface, quieter than the palette bars and text. */
+  --color-marker-ring: light-dark(#9da4b0, #505a6a);
   --color-ink: light-dark(#1b1d22, #e9ebef);
   --color-muted: light-dark(#666b74, #9aa1ac);
   --color-accent: light-dark(#3d5f56, #6ba093);
@@ -256,10 +259,21 @@ dialog[open] {
   box-shadow: 0 0 8px color-mix(in oklab, var(--col-glow) 50%, transparent);
 }
 
+/* The marker bar paints in an inline SVG, where box-shadow does not apply;
+   the drop-shadow keeps the same soft, centered halo around the bar. */
+.col-bar-glow {
+  filter: drop-shadow(0 0 8px color-mix(in oklab, var(--col-glow) 50%, transparent));
+}
+
 /* The carousel keeps native scrolling but hides the scrollbar visual:
-   position is communicated by the marker row and the edge arrows. */
+   position is communicated by the marker row, the edge arrows and the peek
+   slices. scroll-padding makes snap-start and scrollIntoView align an interior
+   column 28px (a 16px neighbor slice plus the normal 12px gap) from the
+   scrollport edge; the scroll range clamps the outer columns flush with the
+   board ends, so no empty gutter is shown there. */
 .board-scroller {
   scrollbar-width: none;
+  scroll-padding-inline: var(--board-viewport-reserve);
 }
 .board-scroller::-webkit-scrollbar {
   display: none;

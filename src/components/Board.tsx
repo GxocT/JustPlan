@@ -147,6 +147,21 @@ const COLUMN_DOT_CLASSES = [
   "bg-col-10",
 ];
 
+// SVG fills for the scroll-marker bars, mirroring COLUMN_DOT_CLASSES so the
+// Tailwind source scan still sees every palette slot literally.
+const COLUMN_FILL_CLASSES = [
+  "fill-col-1",
+  "fill-col-2",
+  "fill-col-3",
+  "fill-col-4",
+  "fill-col-5",
+  "fill-col-6",
+  "fill-col-7",
+  "fill-col-8",
+  "fill-col-9",
+  "fill-col-10",
+];
+
 // Slot 1's header line is fainter (25%) than the rest (30%).
 const COLUMN_LINE_CLASSES = [
   "border-col-1/25",
@@ -187,15 +202,20 @@ const collisionDetection: CollisionDetection = (args) => {
 };
 
 // Board carousel geometry and gesture constants. The gap mirrors the column
-// track's `gap-3`; five columns fill the viewport exactly.
+// track's `gap-3`; five full columns fit the viewport between two peek lanes,
+// each a 16px neighbor slice plus the normal column gap. At the board ends the
+// outer lane collapses so the edge column sits flush with the viewport.
 const BOARD_COLUMN_GAP = 12;
 const BOARD_VISIBLE_COLUMNS = 5;
+const BOARD_PEEK_SLICE = 16;
+const BOARD_VIEWPORT_RESERVE = BOARD_PEEK_SLICE + BOARD_COLUMN_GAP;
 const DRAG_ACTIVATION_DISTANCE = 6;
 const WHEEL_STEP_THRESHOLD = 40;
 const WHEEL_QUIET_MS = 120;
 const SCROLL_SETTLE_TIMEOUT_MS = 800;
-// Horizontal overlap above which a column counts as visible in the viewport.
-const VISIBLE_COLUMN_EPSILON = 1;
+// Subpixel tolerance for the full-containment test: a column counts as fully
+// visible only when its entire box lies within the viewport horizontally.
+const FULLY_VISIBLE_COLUMN_EPSILON = 1;
 // dnd-kit's own auto-scroll (and its layout-shift compensation) is disabled:
 // its edge band and scroll intent moved the whole board while a card was
 // merely dragged towards a neighbouring column. The custom loop below scrolls
@@ -237,6 +257,17 @@ interface BoardGeometry {
   maxScrollLeft: number;
 }
 
+// Five full columns share the viewport left over after both peek lanes and the
+// four inter-column gaps. Shared by the column sizing and the geometry fallback.
+function boardColumnWidth(viewportWidth: number): number {
+  return (
+    (viewportWidth -
+      2 * BOARD_VIEWPORT_RESERVE -
+      (BOARD_VISIBLE_COLUMNS - 1) * BOARD_COLUMN_GAP) /
+    BOARD_VISIBLE_COLUMNS
+  );
+}
+
 // Measure the live layout rather than recomputing it: the rendered column
 // wrappers carry the viewport-derived width the layout effect assigned.
 function measureBoardGeometry(scroller: HTMLElement): BoardGeometry {
@@ -255,9 +286,7 @@ function measureBoardGeometry(scroller: HTMLElement): BoardGeometry {
     pitch =
       wrappers.length > 0
         ? wrappers[0].getBoundingClientRect().width + BOARD_COLUMN_GAP
-        : (scroller.clientWidth - (BOARD_VISIBLE_COLUMNS - 1) * BOARD_COLUMN_GAP) /
-            BOARD_VISIBLE_COLUMNS +
-          BOARD_COLUMN_GAP;
+        : boardColumnWidth(scroller.clientWidth) + BOARD_COLUMN_GAP;
   }
   return {
     pitch,
@@ -266,8 +295,32 @@ function measureBoardGeometry(scroller: HTMLElement): BoardGeometry {
   };
 }
 
+// Interior aligned columns sit one peek lane (16px slice + 12px gap) from the
+// scrollport edge; the scroll range clamps both board ends flush so no empty
+// gutter is left beside the first or last column. Shared by snap-independent
+// measurement, initial/resize anchoring and the wheel/drag/arrow step helpers.
+function alignedTargetLeft(geometry: BoardGeometry, index: number): number {
+  const targetIndex = clamp(index, 0, geometry.maxIndex);
+  return clamp(
+    targetIndex * geometry.pitch - BOARD_VIEWPORT_RESERVE,
+    0,
+    geometry.maxScrollLeft,
+  );
+}
+
 function alignedIndexFor(scroller: HTMLElement, geometry: BoardGeometry): number {
-  return clamp(Math.round(scroller.scrollLeft / geometry.pitch), 0, geometry.maxIndex);
+  let nearestIndex = 0;
+  let nearestDistance = Number.POSITIVE_INFINITY;
+  for (let index = 0; index <= geometry.maxIndex; index += 1) {
+    const distance = Math.abs(
+      scroller.scrollLeft - alignedTargetLeft(geometry, index),
+    );
+    if (distance < nearestDistance) {
+      nearestIndex = index;
+      nearestDistance = distance;
+    }
+  }
+  return nearestIndex;
 }
 
 // One aligned target for drag and wheel steps; explicit behavior overrides the
@@ -278,7 +331,7 @@ function scrollToAlignedIndex(
 ): { behavior: ScrollBehavior; targetLeft: number } {
   const geometry = measureBoardGeometry(scroller);
   const targetIndex = clamp(index, 0, geometry.maxIndex);
-  const targetLeft = clamp(targetIndex * geometry.pitch, 0, geometry.maxScrollLeft);
+  const targetLeft = alignedTargetLeft(geometry, targetIndex);
   const reducedMotion = window.matchMedia("(prefers-reduced-motion: reduce)").matches;
   const behavior: ScrollBehavior = reducedMotion ? "instant" : "smooth";
   scroller.scrollTo({ left: targetLeft, behavior });
@@ -406,16 +459,24 @@ export function Board({
   // ---- carousel: the fixed-width columns live in one natively scrolling,
   // snap-aligned container; arrows and markers drive it, keys scroll natively
   const scrollerRef = useRef<HTMLDivElement>(null);
+  // Last laid-out scroller width and aligned index. The observer compares the
+  // width to ignore the browser's transient scroll clamp during a resize, and
+  // remembers whether the pre-resize viewport was aligned before relayout.
+  const viewportWidthRef = useRef(0);
+  const alignedIndexRef = useRef<number | null>(null);
   const columnRefs = useRef(new Map<string, HTMLDivElement>());
   const leftArrowRef = useRef<HTMLButtonElement>(null);
   const rightArrowRef = useRef<HTMLButtonElement>(null);
   // Which end of the board the viewport touches; the arrow on that end hides.
   const [edges, setEdges] = useState({ atStart: true, atEnd: false });
-  // Columns whose wrapper currently intersects the viewport horizontally; the
-  // marker dots of this set carry the ring. The key guards against re-rendering
-  // on continuous scroll events that do not change the visible set.
-  const [visibleColumns, setVisibleColumns] = useState<Set<string>>(() => new Set());
-  const visibleColumnsKeyRef = useRef("");
+  // Columns whose wrapper currently lies entirely inside the viewport
+  // horizontally; the marker bars of this set carry the ring. The key guards
+  // against re-rendering on continuous scroll events that do not change the
+  // fully visible set.
+  const [fullyVisibleColumns, setFullyVisibleColumns] = useState<Set<string>>(
+    () => new Set(),
+  );
+  const fullyVisibleColumnsKeyRef = useRef("");
   // Board drag-scroll state: the armed/active pointer gesture, the pending
   // settle cleanup, and the CSS dragging class flag.
   const cardDragActiveRef = useRef(false);
@@ -525,83 +586,125 @@ export function Board({
     );
   }, []);
 
-  // Live scroller geometry: a column is visible while its wrapper overlaps the
-  // viewport horizontally by more than the subpixel epsilon. Subpixel rounding
+  // Live scroller geometry: a column is fully visible while its wrapper lies
+  // entirely within the viewport horizontally (with a subpixel epsilon), so
+  // peek slices and partially visible columns stay unringed. Subpixel rounding
   // at an aligned edge therefore cannot keep a just-hidden column ringed.
-  const syncVisibleColumns = useCallback(() => {
+  const syncFullyVisibleColumns = useCallback(() => {
     const el = scrollerRef.current;
     if (!el) return;
     const viewport = el.getBoundingClientRect();
-    const visible: string[] = [];
+    const fullyVisible: string[] = [];
     for (const column of board.columns) {
       const node = columnRefs.current.get(column.status);
       if (!node) continue;
       const rect = node.getBoundingClientRect();
       if (
-        rect.right > viewport.left + VISIBLE_COLUMN_EPSILON &&
-        rect.left < viewport.right - VISIBLE_COLUMN_EPSILON
+        rect.left >= viewport.left - FULLY_VISIBLE_COLUMN_EPSILON &&
+        rect.right <= viewport.right + FULLY_VISIBLE_COLUMN_EPSILON
       ) {
-        visible.push(column.status);
+        fullyVisible.push(column.status);
       }
     }
-    const key = visible.join("\n");
-    if (key === visibleColumnsKeyRef.current) return;
-    visibleColumnsKeyRef.current = key;
-    setVisibleColumns(new Set(visible));
+    const key = fullyVisible.join("\n");
+    if (key === fullyVisibleColumnsKeyRef.current) return;
+    fullyVisibleColumnsKeyRef.current = key;
+    setFullyVisibleColumns(new Set(fullyVisible));
   }, [board.columns]);
 
-  // The column width is set in px from the scroller's own width: five columns
-  // plus the four 12px gaps (gap-3) fill the viewport exactly, the remaining
-  // two columns stay off-screen. Assigning it from JS keeps the geometry
-  // independent of how percentage resolution behaves inside the scroll
-  // container on each platform.
+  // Track whether the resting scroll position matches an aligned target; the
+  // ResizeObserver re-anchors only from a known aligned index. Scroll events
+  // fired while the viewport width is changing are the browser clamping the
+  // old track, so they must not overwrite the remembered index.
+  const refreshAlignedIndex = useCallback((el: HTMLElement) => {
+    if (viewportWidthRef.current !== el.clientWidth) return;
+    const geometry = measureBoardGeometry(el);
+    const index = alignedIndexFor(el, geometry);
+    const aligned =
+      Math.abs(el.scrollLeft - alignedTargetLeft(geometry, index)) <= 1;
+    alignedIndexRef.current = aligned ? index : null;
+  }, []);
+
+  // The column width is set in px from the scroller's own width: five full
+  // columns plus the four 12px gaps (gap-3) fill the space between the two peek
+  // lanes, the remaining columns stay off-screen. Assigning it from JS keeps
+  // the geometry independent of how percentage resolution behaves inside the
+  // scroll container on each platform.
   const layoutColumns = useCallback(() => {
     const el = scrollerRef.current;
     if (!el) return;
-    const width = (el.clientWidth - 4 * 12) / 5;
+    const width = boardColumnWidth(el.clientWidth);
     for (const node of columnRefs.current.values()) {
       node.style.width = `${width}px`;
     }
   }, []);
 
   // Resize listener: the window (and the content inside it) can change the
-  // geometry without a scroll event.
+  // geometry without a scroll event. A previously aligned viewport re-anchors
+  // instantly to the same aligned index under the new pitch; a mid-drag or
+  // mid-settle viewport is only relaid out and left to the gesture settle.
   useEffect(() => {
     const el = scrollerRef.current;
     if (!el) return;
     const observer = new ResizeObserver(() => {
+      const alignedIndex = alignedIndexRef.current;
+      const wasInteracting =
+        dragRef.current?.active === true || settleRef.current !== null;
       layoutColumns();
+      viewportWidthRef.current = el.clientWidth;
+      if (alignedIndex !== null && !wasInteracting) {
+        const nextGeometry = measureBoardGeometry(el);
+        const targetIndex = clamp(alignedIndex, 0, nextGeometry.maxIndex);
+        el.scrollTo({
+          left: alignedTargetLeft(nextGeometry, targetIndex),
+          behavior: "instant",
+        });
+        alignedIndexRef.current = targetIndex;
+      } else {
+        alignedIndexRef.current = null;
+      }
       syncEdges();
-      syncVisibleColumns();
+      syncFullyVisibleColumns();
     });
     observer.observe(el);
     return () => observer.disconnect();
-  }, [layoutColumns, syncEdges, syncVisibleColumns]);
+  }, [layoutColumns, syncEdges, syncFullyVisibleColumns]);
 
   // Widths land before the first paint, so columns never flash at content
   // width and the initial scroll target below measures the real geometry.
   useLayoutEffect(() => {
     layoutColumns();
-    syncVisibleColumns();
-  }, [layoutColumns, syncVisibleColumns]);
+    if (scrollerRef.current) {
+      viewportWidthRef.current = scrollerRef.current.clientWidth;
+    }
+    syncFullyVisibleColumns();
+  }, [layoutColumns, syncFullyVisibleColumns]);
 
-  // The initial scroll target: the second stored column aligns to the start,
-  // so the seeded window shows Explore through Archive. Derived from the
-  // stored order, and re-applied when the order changes — never on plain
-  // board updates, which must not move the viewport.
+  // The initial scroll target: the second stored column aligns after the left
+  // peek lane, so the seeded window shows Backlog's right slice, Explore
+  // through Archive in full and Done's left slice. Derived from the stored
+  // order, and re-applied when the order changes — never on plain board
+  // updates, which must not move the viewport.
   const columnOrder = board.columns.map((column) => column.status).join(",");
   const appliedOrderRef = useRef<string | null>(null);
   useLayoutEffect(() => {
     if (appliedOrderRef.current === columnOrder) return;
     appliedOrderRef.current = columnOrder;
     const scroller = scrollerRef.current;
-    const target = columnRefs.current.get(board.columns[1]?.status ?? "");
-    if (!scroller || !target) return;
-    const delta = target.getBoundingClientRect().left - scroller.getBoundingClientRect().left;
-    scroller.scrollTo({ left: scroller.scrollLeft + delta, behavior: "instant" });
+    if (!scroller || board.columns.length < 2) return;
+    const geometry = measureBoardGeometry(scroller);
+    const targetLeft = alignedTargetLeft(geometry, 1);
+    scroller.scrollTo({ left: targetLeft, behavior: "instant" });
+    refreshAlignedIndex(scroller);
     syncEdges();
-    syncVisibleColumns();
-  }, [columnOrder, board.columns, syncEdges, syncVisibleColumns]);
+    syncFullyVisibleColumns();
+  }, [
+    columnOrder,
+    board.columns,
+    refreshAlignedIndex,
+    syncEdges,
+    syncFullyVisibleColumns,
+  ]);
 
   // Native non-passive wheel listener: React's delegated wheel handling is
   // passive, so only this one can cancel the arbitrary native scroll. Deltas
@@ -799,7 +902,7 @@ export function Board({
     el.scrollLeft = clamp(gesture.startScrollLeft - dx, 0, gesture.maxScrollLeft);
     // Refresh right here as well as on the scroll event so rings follow the
     // pan frame without waiting for the event.
-    syncVisibleColumns();
+    syncFullyVisibleColumns();
   }
 
   function handleBoardPointerUp(e: React.PointerEvent<HTMLDivElement>) {
@@ -1011,15 +1114,103 @@ export function Board({
         setLandingId(null);
       }}    >
       <div className="flex min-h-0 flex-1 flex-col">
+        {/* The top navigation panel: the column markers centered between the
+            edge arrows at the panel ends. Sibling of the viewport, so it stays
+            outside scroll, snap, wheel and drag-scroll handling. */}
+        <div className="grid shrink-0 grid-cols-[1fr_auto_1fr] items-center gap-2 px-3 pt-2">
+          {!edges.atStart && (
+            <button
+              ref={leftArrowRef}
+              type="button"
+              aria-label={t("board.scroll.left")}
+              onClick={() => scrollByViewport(-1)}
+              className="col-start-1 row-start-1 grid size-8 cursor-pointer place-items-center justify-self-start rounded-full border border-line bg-raised text-ink shadow-md hover:bg-sunken"
+            >
+              <ChevronIcon direction="left" className="size-4" />
+            </button>
+          )}
+          {/* One jump button per column, each a vertical bar in the column's
+              palette-slot color; bars of fully visible columns carry the
+              subtle rounded-rectangle ring in the dedicated brighter ring tone. */}
+          <div className="col-start-2 row-start-1 flex items-center justify-center gap-1">
+            {board.columns.map((column, index) => {
+              const glow = COLUMN_GLOW_VARS[index];
+              const fullyVisible = fullyVisibleColumns.has(column.status);
+              return (
+                <button
+                  key={column.status}
+                  type="button"
+                  // The accessible name is the column label; the bar is decoration.
+                  aria-label={
+                    hasMessageKey(column.labelKey) ? t(column.labelKey) : column.status
+                  }
+                  onClick={() => jumpToColumn(column.status)}
+                  className="grid size-6 shrink-0 cursor-pointer place-items-center rounded-lg hover:bg-sunken"
+                >
+                  {/* Ring and bar share one SVG coordinate system so their
+                      visible inset stays symmetric at fractional scales and
+                      positions instead of each CSS box snapping separately. */}
+                  <svg
+                    aria-hidden="true"
+                    width="14"
+                    height="19"
+                    viewBox="0 0 14 19"
+                    className="block overflow-visible"
+                  >
+                    <rect
+                      x="0.5"
+                      y="0.5"
+                      width="13"
+                      height="18"
+                      rx="3.5"
+                      fill="none"
+                      strokeWidth="1"
+                      className={fullyVisible ? "stroke-marker-ring" : "stroke-none"}
+                    />
+                    <rect
+                      x="3"
+                      y="3"
+                      width="8"
+                      height="13"
+                      rx="3"
+                      className={cn(COLUMN_FILL_CLASSES[index], glow && "col-bar-glow")}
+                      style={
+                        glow ? ({ "--col-glow": glow } as React.CSSProperties) : undefined
+                      }
+                    />
+                  </svg>
+                </button>
+              );
+            })}
+          </div>
+          {!edges.atEnd && (
+            <button
+              ref={rightArrowRef}
+              type="button"
+              aria-label={t("board.scroll.right")}
+              onClick={() => scrollByViewport(1)}
+              className="col-start-3 row-start-1 grid size-8 cursor-pointer place-items-center justify-self-end rounded-full border border-line bg-raised text-ink shadow-md hover:bg-sunken"
+            >
+              <ChevronIcon direction="right" className="size-4" />
+            </button>
+          )}
+        </div>
         {/* The viewport: a native horizontal scroller of fixed-width columns.
             Focusable, so arrow keys scroll through native container scrolling
             — no keydown handler. */}
         <div className="min-h-0 flex-1 p-3">
           <div
             ref={scrollerRef}
+            style={
+              {
+                "--board-viewport-reserve": `${BOARD_VIEWPORT_RESERVE}px`,
+              } as React.CSSProperties
+            }
             onScroll={() => {
+              const el = scrollerRef.current;
+              if (el) refreshAlignedIndex(el);
               syncEdges();
-              syncVisibleColumns();
+              syncFullyVisibleColumns();
             }}
             tabIndex={0}
             onPointerDown={handleBoardPointerDown}
@@ -1066,73 +1257,6 @@ export function Board({
               </div>
             ))}
           </div>
-        </div>
-        {/* The bottom navigation panel: the column markers centered between the
-            edge arrows at the panel ends. Sibling of the viewport, so it stays
-            outside scroll, snap, wheel and drag-scroll handling. */}
-        <div className="grid shrink-0 grid-cols-[1fr_auto_1fr] items-center gap-2 px-3 pb-2">
-          {!edges.atStart && (
-            <button
-              ref={leftArrowRef}
-              type="button"
-              aria-label={t("board.scroll.left")}
-              onClick={() => scrollByViewport(-1)}
-              className="col-start-1 row-start-1 grid size-8 cursor-pointer place-items-center justify-self-start rounded-full border border-line bg-raised text-ink shadow-md hover:bg-sunken"
-            >
-              <ChevronIcon direction="left" className="size-4" />
-            </button>
-          )}
-          {/* One jump button per column, each a dot in the column's palette-slot
-              color; dots of columns in the viewport carry the subtle ring. */}
-          <div className="col-start-2 row-start-1 flex items-center justify-center gap-1">
-            {board.columns.map((column, index) => {
-              const glow = COLUMN_GLOW_VARS[index];
-              const visible = visibleColumns.has(column.status);
-              return (
-                <button
-                  key={column.status}
-                  type="button"
-                  // The accessible name is the column label; the dot is decoration.
-                  aria-label={
-                    hasMessageKey(column.labelKey) ? t(column.labelKey) : column.status
-                  }
-                  onClick={() => jumpToColumn(column.status)}
-                  className="grid size-6 shrink-0 cursor-pointer place-items-center rounded-lg hover:bg-sunken"
-                >
-                  <span
-                    aria-hidden="true"
-                    className={cn(
-                      "grid size-5 shrink-0 place-items-center rounded-full border",
-                      visible ? "border-line" : "border-transparent",
-                    )}
-                  >
-                    <span
-                      aria-hidden="true"
-                      className={cn(
-                        "size-2 shrink-0 rounded-full",
-                        COLUMN_DOT_CLASSES[index],
-                        glow && "col-glow",
-                      )}
-                      style={
-                        glow ? ({ "--col-glow": glow } as React.CSSProperties) : undefined
-                      }
-                    />
-                  </span>
-                </button>
-              );
-            })}
-          </div>
-          {!edges.atEnd && (
-            <button
-              ref={rightArrowRef}
-              type="button"
-              aria-label={t("board.scroll.right")}
-              onClick={() => scrollByViewport(1)}
-              className="col-start-3 row-start-1 grid size-8 cursor-pointer place-items-center justify-self-end rounded-full border border-line bg-raised text-ink shadow-md hover:bg-sunken"
-            >
-              <ChevronIcon direction="right" className="size-4" />
-            </button>
-          )}
         </div>
       </div>
       <span className="chip-anchor" ref={menuAnchorRef} />
