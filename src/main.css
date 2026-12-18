@@ -259,6 +259,12 @@ dialog[open] {
   box-shadow: 0 0 8px color-mix(in oklab, var(--col-glow) 50%, transparent);
 }
 
+/* The marker bar paints in an inline SVG, where box-shadow does not apply;
+   the drop-shadow keeps the same soft, centered halo around the bar. */
+.col-bar-glow {
+  filter: drop-shadow(0 0 8px color-mix(in oklab, var(--col-glow) 50%, transparent));
+}
+
 /* The carousel keeps native scrolling but hides the scrollbar visual:
    position is communicated by the marker row, the edge arrows and the peek
    slices. scroll-padding makes snap-start and scrollIntoView align an interior
